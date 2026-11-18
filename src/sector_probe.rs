@@ -1,24 +1,28 @@
-//! 底层容器识别、扇区体检（0x1FE 签名检查）、512 字节备份 DBR 扫描与 BPB 数学换算模块
+//! 底层容器识别、扇区体检（0x1FE 签名检查）、备份 DBR 扫描（含 FAT32/NTFS 备份修复）、
+//! MBR/EBR 扩展链、4Kn GPT 识别与 BPB 数学换算模块。
 //! 严格遵守只读原则：所有容器句柄仅以只读方式打开，重定位仅在内存中更新虚拟偏移起点。
 
+use crate::block_dev::{crc32_ieee, open_image_device, DeviceAsImageStream};
 use crate::types::{
-    BpbMetrics, CandidateDbr, ContainerInfo, KeyValuePair, PartitionInfo, SectorSegment,
-    VolumeAnalysis,
+    BpbMetrics, CandidateDbr, ContainerInfo, ExtentKind, ExtentMap, KeyValuePair, PartitionInfo,
+    SectorSegment, VolumeAnalysis,
 };
-use ewf::EwfReader;
-use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 
 pub const SECTOR_SIZE: u64 = 512;
 
-/// 只读抽象镜像流接口：屏蔽 RAW/DD、Fixed/Dynamic VHD 与 E01 压缩取证容器差异
+/// 只读抽象镜像流接口：屏蔽 RAW/4Kn、Fixed/Dynamic/Differencing VHD、VHDX 与 E01/Ex01 容器差异
 pub trait ImageStream: Send + Sync {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
     fn logical_size(&self) -> u64;
     fn container_info(&self) -> &ContainerInfo;
+
+    /// 可选稀疏区间映射，允许流式扫描器跳过已知零空洞，避免无效读盘。
+    fn extent_map(&self) -> Option<&ExtentMap> {
+        None
+    }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut done = 0usize;
@@ -89,366 +93,11 @@ impl<'a> Seek for PartitionSlice<'a> {
     }
 }
 
-fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut total = 0usize;
-        while total < buf.len() {
-            match file.seek_read(&mut buf[total..], offset + total as u64) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(total)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        let mut total = 0usize;
-        while total < buf.len() {
-            match file.read_at(&mut buf[total..], offset + total as u64) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(total)
-    }
-}
-
-struct RawStream {
-    file: File,
-    logical_size: u64,
-    info: ContainerInfo,
-}
-
-impl ImageStream for RawStream {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        if offset >= self.logical_size || buf.is_empty() {
-            return Ok(0);
-        }
-        let max_len = ((self.logical_size - offset) as usize).min(buf.len());
-        positioned_read(&self.file, offset, &mut buf[..max_len])
-    }
-
-    fn logical_size(&self) -> u64 {
-        self.logical_size
-    }
-
-    fn container_info(&self) -> &ContainerInfo {
-        &self.info
-    }
-}
-
-struct DynamicVhdMeta {
-    block_size: u32,
-    bitmap_bytes: u32,
-    bat: Vec<u32>,
-}
-
-struct VhdStream {
-    file: File,
-    logical_size: u64,
-    dynamic: Option<DynamicVhdMeta>,
-    info: ContainerInfo,
-}
-
-impl ImageStream for VhdStream {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        if offset >= self.logical_size || buf.is_empty() {
-            return Ok(0);
-        }
-        let to_read = ((self.logical_size - offset) as usize).min(buf.len());
-        let Some(dyn_meta) = &self.dynamic else {
-            // Fixed VHD: 数据区从文件偏移 0 连续映射到逻辑字节 [0..logical_size)
-            return positioned_read(&self.file, offset, &mut buf[..to_read]);
-        };
-
-        let mut done = 0usize;
-        let block_size = dyn_meta.block_size as u64;
-        while done < to_read {
-            let cur = offset + done as u64;
-            let block_idx = (cur / block_size) as usize;
-            let in_block = cur % block_size;
-            let chunk_len = ((block_size - in_block) as usize).min(to_read - done);
-
-            if block_idx >= dyn_meta.bat.len() || dyn_meta.bat[block_idx] == u32::MAX {
-                buf[done..done + chunk_len].fill(0);
-                done += chunk_len;
-                continue;
-            }
-
-            let block_file_base = (dyn_meta.bat[block_idx] as u64) * SECTOR_SIZE;
-            // Dynamic VHD 每个数据块前有一个扇区对齐的位图区
-            let mut sector_offset_in_chunk = 0usize;
-            while sector_offset_in_chunk < chunk_len {
-                let abs_in_block = in_block + sector_offset_in_chunk as u64;
-                let sec_in_block = (abs_in_block / SECTOR_SIZE) as usize;
-                let off_in_sec = (abs_in_block % SECTOR_SIZE) as usize;
-                let piece = (SECTOR_SIZE as usize - off_in_sec)
-                    .min(chunk_len - sector_offset_in_chunk);
-
-                let mut bm_byte = [0u8; 1];
-                let bm_byte_idx = sec_in_block / 8;
-                let bm_bit_mask = 1u8 << (7 - (sec_in_block % 8));
-                if (bm_byte_idx as u32) < dyn_meta.bitmap_bytes {
-                    let _ = positioned_read(&self.file, block_file_base + bm_byte_idx as u64, &mut bm_byte)?;
-                }
-                if (bm_byte[0] & bm_bit_mask) == 0 {
-                    buf[done + sector_offset_in_chunk..done + sector_offset_in_chunk + piece].fill(0);
-                } else {
-                    let data_pos = block_file_base
-                        + dyn_meta.bitmap_bytes as u64
-                        + (sec_in_block as u64) * SECTOR_SIZE
-                        + off_in_sec as u64;
-                    let n = positioned_read(
-                        &self.file,
-                        data_pos,
-                        &mut buf[done + sector_offset_in_chunk..done + sector_offset_in_chunk + piece],
-                    )?;
-                    if n < piece {
-                        buf[done + sector_offset_in_chunk + n..done + sector_offset_in_chunk + piece]
-                            .fill(0);
-                    }
-                }
-                sector_offset_in_chunk += piece;
-            }
-            done += chunk_len;
-        }
-        Ok(to_read)
-    }
-
-    fn logical_size(&self) -> u64 {
-        self.logical_size
-    }
-
-    fn container_info(&self) -> &ContainerInfo {
-        &self.info
-    }
-}
-
-struct EwfStream {
-    reader: Arc<EwfReader>,
-    logical_size: u64,
-    info: ContainerInfo,
-}
-
-impl ImageStream for EwfStream {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        if offset >= self.logical_size || buf.is_empty() {
-            return Ok(0);
-        }
-        let max_len = ((self.logical_size - offset) as usize).min(buf.len());
-        self.reader
-            .read_at(&mut buf[..max_len], offset)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("E01 读取失败: {e}")))
-    }
-
-    fn logical_size(&self) -> u64 {
-        self.logical_size
-    }
-
-    fn container_info(&self) -> &ContainerInfo {
-        &self.info
-    }
-}
-
-/// 严格以只读方式识别并打开 RAW/DD/IMG、Fixed/Dynamic VHD 或 E01 取证容器。
+/// 严格以只读方式识别并打开 RAW/4Kn、Fixed/Dynamic/Differencing VHD、VHDX 或 E01/Ex01 取证容器。
+/// 底层通过 `block_dev::open_image_device` 挂载统一虚拟块设备。
 pub fn open_image_stream(path: &Path) -> Result<Box<dyn ImageStream>, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(false)
-        .open(path)
-        .map_err(|e| format!("只读打开证据镜像失败 ({}): {e}", path.display()))?;
-
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("读取镜像文件大小失败: {e}"))?;
-    let file_len = meta.len();
-    if file_len == 0 {
-        return Err("证据文件长度为 0 字节，无法挂载解析。".to_string());
-    }
-
-    let mut head = [0u8; 16];
-    let head_len = positioned_read(&file, 0, &mut head)
-        .map_err(|e| format!("读取镜像头部字节失败: {e}"))?;
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    // 1. 识别 EWF / E01 容器（EVF 头签名 `EVF 09 0D 0A FF 00`）
-    let is_evf_sig = head_len >= 8
-        && (&head[..8] == b"EVF\x09\x0d\x0a\xff\x00"
-            || &head[..8] == b"LVF\x09\x0d\x0a\xff\x00"
-            || &head[..8] == b"EVF2\x0d\x0a\x81\x00");
-    if is_evf_sig || matches!(ext.as_str(), "e01" | "ex01" | "l01") {
-        if !is_evf_sig {
-            return Err("扩展名为 EWF 取证镜像，但未检测到有效的 EVF 文件头签名（文件可能已损坏或非 E01 容器）。".to_string());
-        }
-        let reader = EwfReader::open(path)
-            .map_err(|e| format!("E01 容器解析失败（文件可能被截断或校验损坏）: {e}"))?;
-        let logical_size = reader.total_size();
-        if logical_size < SECTOR_SIZE {
-            return Err("E01 容器内嵌逻辑磁盘大小异常（不足 512 字节）。".to_string());
-        }
-        let stored = reader.stored_hashes();
-        let embedded_md5 = stored.md5.map(hex::encode);
-        let (md5_verified, status_text) = match reader.verify() {
-            Ok(vr) => match vr.md5_match {
-                Some(true) => (
-                    Some(true),
-                    format!("采集 MD5 一致通过 ({})", hex::encode(vr.computed_md5)),
-                ),
-                Some(false) => (
-                    Some(false),
-                    format!(
-                        "采集 MD5 校验不一致（内嵌 {}, 实算 {}）",
-                        embedded_md5.as_deref().unwrap_or("-"),
-                        hex::encode(vr.computed_md5)
-                    ),
-                ),
-                None => (
-                    None,
-                    format!(
-                        "E01 未内嵌采集 MD5（实算 {}）",
-                        hex::encode(vr.computed_md5)
-                    ),
-                ),
-            },
-            Err(e) => (None, format!("E01 内嵌哈希核对受限: {e}")),
-        };
-        return Ok(Box::new(EwfStream {
-            reader: Arc::new(reader),
-            logical_size,
-            info: ContainerInfo {
-                format_name: "EWF (.E01)".to_string(),
-                logical_size,
-                e01_evf_signature: Some("EVF 09 0D 0A FF 00".to_string()),
-                e01_embedded_md5: embedded_md5,
-                e01_md5_verified: md5_verified,
-                e01_md5_status_text: Some(status_text),
-                ..Default::default()
-            },
-        }));
-    }
-
-    // 2. 识别 VHD 容器（末尾 512 字节 `conectix` Footer）
-    if file_len >= 512 {
-        let mut footer = [0u8; 512];
-        let fn_read = positioned_read(&file, file_len - 512, &mut footer)
-            .map_err(|e| format!("读取 VHD 末尾页脚失败: {e}"))?;
-        if fn_read == 512 && &footer[0..8] == b"conectix" {
-            let current_size = u64::from_be_bytes(footer[48..56].try_into().unwrap());
-            let data_offset = u64::from_be_bytes(footer[16..24].try_into().unwrap());
-            let disk_type = u32::from_be_bytes(footer[60..64].try_into().unwrap());
-
-            if disk_type == 2 {
-                // Fixed VHD
-                let raw_data_len = file_len - 512;
-                if raw_data_len < SECTOR_SIZE || raw_data_len < current_size {
-                    return Err(format!(
-                        "Fixed VHD 镜像已截断（Footer 声明 {current_size} 字节，实际数据区仅 {raw_data_len} 字节）。"
-                    ));
-                }
-                let logical_size = if current_size > 0 { current_size } else { raw_data_len };
-                return Ok(Box::new(VhdStream {
-                    file,
-                    logical_size,
-                    dynamic: None,
-                    info: ContainerInfo {
-                        format_name: "Fixed VHD".to_string(),
-                        logical_size,
-                        e01_evf_signature: None,
-                        e01_embedded_md5: None,
-                        e01_md5_verified: None,
-                        e01_md5_status_text: None,
-                        ..Default::default()
-                    },
-                }));
-            } else if disk_type == 3 {
-                // Dynamic VHD
-                if data_offset + 1024 > file_len - 512 {
-                    return Err("Dynamic VHD 头部偏移越界（镜像已截断）。".to_string());
-                }
-                let mut dyn_hdr = [0u8; 1024];
-                positioned_read(&file, data_offset, &mut dyn_hdr)
-                    .map_err(|e| format!("读取 Dynamic VHD cxsparse 头失败: {e}"))?;
-                if &dyn_hdr[0..8] != b"cxsparse" {
-                    return Err("Dynamic VHD 缺少 cxsparse 块分配头签名。".to_string());
-                }
-                let table_offset = u64::from_be_bytes(dyn_hdr[16..24].try_into().unwrap());
-                let max_entries = u32::from_be_bytes(dyn_hdr[28..32].try_into().unwrap()) as usize;
-                let block_size = u32::from_be_bytes(dyn_hdr[32..36].try_into().unwrap());
-                if block_size == 0 || (block_size as u64) % SECTOR_SIZE != 0 {
-                    return Err("Dynamic VHD 块大小非法。".to_string());
-                }
-                let bat_bytes = max_entries.saturating_mul(4);
-                if table_offset + bat_bytes as u64 > file_len - 512 {
-                    return Err("Dynamic VHD BAT 分配表被截断。".to_string());
-                }
-                let mut bat_raw = vec![0u8; bat_bytes];
-                positioned_read(&file, table_offset, &mut bat_raw)
-                    .map_err(|e| format!("读取 Dynamic VHD BAT 表失败: {e}"))?;
-                let mut bat = Vec::with_capacity(max_entries);
-                for chunk in bat_raw.chunks_exact(4) {
-                    bat.push(u32::from_be_bytes(chunk.try_into().unwrap()));
-                }
-                let sectors_per_block = block_size / SECTOR_SIZE as u32;
-                let raw_bm_bytes = (sectors_per_block + 7) / 8;
-                let bitmap_bytes = ((raw_bm_bytes + 511) / 512) * 512;
-                return Ok(Box::new(VhdStream {
-                    file,
-                    logical_size: current_size,
-                    dynamic: Some(DynamicVhdMeta {
-                        block_size,
-                        bitmap_bytes,
-                        bat,
-                    }),
-                    info: ContainerInfo {
-                        format_name: "Dynamic VHD".to_string(),
-                        logical_size: current_size,
-                        e01_evf_signature: None,
-                        e01_embedded_md5: None,
-                        e01_md5_verified: None,
-                        e01_md5_status_text: None,
-                        ..Default::default()
-                    },
-                }));
-            } else {
-                return Err(format!("暂不支持的 VHD 磁盘类型代码: {disk_type}"));
-            }
-        }
-    }
-
-    if ext == "vhd" {
-        return Err("VHD 镜像未检测到有效的末尾 conectix Footer 签名（文件可能已截断或非 VHD 格式）。".to_string());
-    }
-
-    // 3. RAW / DD / IMG 原始扇区镜像
-    if file_len < SECTOR_SIZE {
-        return Err(format!(
-            "镜像文件过小（仅 {file_len} 字节，不足单扇区 512 字节），无法作为磁盘镜像解析。"
-        ));
-    }
-    Ok(Box::new(RawStream {
-        file,
-        logical_size: file_len,
-        info: ContainerInfo {
-            format_name: format!("RAW (.{})", if ext.is_empty() { "raw" } else { &ext }),
-            logical_size: file_len,
-            e01_evf_signature: None,
-            e01_embedded_md5: None,
-            e01_md5_verified: None,
-            e01_md5_status_text: None,
-            ..Default::default()
-        },
-    }))
+    let dev = open_image_device(path)?;
+    Ok(Box::new(DeviceAsImageStream(dev)))
 }
 
 fn read_sector(stream: &dyn ImageStream, sector: u64) -> Option<[u8; 512]> {
@@ -461,23 +110,59 @@ fn read_sector(stream: &dyn ImageStream, sector: u64) -> Option<[u8; 512]> {
     Some(buf)
 }
 
+#[inline]
 fn u16_le(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
 }
 
+#[inline]
 fn u32_le(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
+#[inline]
 fn u64_le(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+fn has_ntfs_file_sig(stream: &dyn ImageStream, mft_start_sector: u64) -> bool {
+    let Some(mft_byte_off) = mft_start_sector.checked_mul(SECTOR_SIZE) else {
+        return false;
+    };
+    let mut mft_sig = [0u8; 4];
+    stream.read_at(mft_byte_off, &mut mft_sig).ok() == Some(4) && &mft_sig == b"FILE"
+}
+
+fn has_fat32_fat1_sig(stream: &dyn ImageStream, fat1_sector: u64, media: u8) -> bool {
+    let Some(byte_off) = fat1_sector.checked_mul(SECTOR_SIZE) else {
+        return false;
+    };
+    let mut sig = [0u8; 4];
+    if stream.read_at(byte_off, &mut sig).ok() != Some(4) {
+        return false;
+    }
+    sig[0] == media && sig[1] == 0xFF && sig[2] == 0xFF && (sig[3] == 0x0F || sig[3] == 0xFF)
+}
+
+fn extract_fat_label_or_oem(sec: &[u8; 512], is_fat32: bool) -> String {
+    let label_slice = if is_fat32 && sec[66] == 0x29 {
+        &sec[71..82]
+    } else if !is_fat32 && sec[38] == 0x29 {
+        &sec[43..54]
+    } else {
+        &sec[3..11]
+    };
+    let s = String::from_utf8_lossy(label_slice).trim().to_string();
+    if s.is_empty() || s.eq_ignore_ascii_case("NO NAME") {
+        String::from_utf8_lossy(&sec[3..11]).trim().to_string()
+    } else {
+        s
+    }
+}
+
 /// 依据 FAT/NTFS 引导扇区 BPB 参数精准核算各关键物理扇区号：
-/// - FAT1 = DBR + Reserved
-/// - FAT2 = FAT1 + SectorsPerFAT
-/// - FDT = DBR + Reserved + NumFATs * SectorsPerFAT（FAT32 则为根目录首簇物理扇区）
-/// - DataStart = FDT + ceil(RootEntries * 32 / BytesPerSector)
+/// - 支持 FAT32 备份 DBR（如 #134 -> `volume_start_sector = 128`, `FAT1 = #2046`, `FDT = #8320`），同时保留独立 DBR（如 Format-2.vhd `#512`）语义；
+/// - 支持 NTFS 卷尾备份 DBR（如 #505,983 -> `volume_start_sector = 409728`, `$MFT = #441813`）。
 pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<BpbMetrics> {
     let sec = read_sector(stream, dbr_sector)?;
     if sec[510] != 0x55 || sec[511] != 0xAA {
@@ -489,11 +174,13 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
     if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) {
         return None;
     }
-    if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() || sectors_per_cluster > 128 {
+    if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() || sectors_per_cluster > 128
+    {
         return None;
     }
+    let sector_factor = (bytes_per_sector as u64) / SECTOR_SIZE;
 
-    // 1. 尝试解析 NTFS DBR（OEM ID == "NTFS    "）
+    // 1. 尝试解析 NTFS DBR（OEM ID == "NTFS    "），含卷尾备份 DBR 溯源
     if &sec[3..11] == b"NTFS    " {
         let total_sectors = u64_le(&sec[40..48]);
         let mft_lcn = u64_le(&sec[48..56]);
@@ -507,17 +194,51 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
         if total_sectors == 0 || mft_lcn == 0 {
             return None;
         }
-        let sector_factor = (bytes_per_sector as u64) / SECTOR_SIZE;
-        let mft_start_sector = dbr_sector + mft_lcn * (sectors_per_cluster as u64) * sector_factor;
-        let mft_mirr_start_sector =
-            dbr_sector + mft_mirr_lcn * (sectors_per_cluster as u64) * sector_factor;
 
-        // 验证 $MFT 真实位置必须存在 "FILE" 记录头，排除卷尾备份引导扇区误判
-        let mut mft_sig = [0u8; 4];
-        let mft_byte_off = mft_start_sector.checked_mul(SECTOR_SIZE)?;
-        if stream.read_at(mft_byte_off, &mut mft_sig).ok()? < 4 || &mft_sig != b"FILE" {
-            return None;
-        }
+        let mft_rel_sectors = mft_lcn
+            .checked_mul(sectors_per_cluster as u64)?
+            .checked_mul(sector_factor)?;
+        let mirr_rel_sectors = mft_mirr_lcn
+            .checked_mul(sectors_per_cluster as u64)?
+            .checked_mul(sector_factor)?;
+
+        let primary_mft = dbr_sector.checked_add(mft_rel_sectors)?;
+        let (volume_start_sector, mft_start_sector, mft_mirr_start_sector) =
+            if has_ntfs_file_sig(stream, primary_mft) {
+                (
+                    dbr_sector,
+                    primary_mft,
+                    dbr_sector.saturating_add(mirr_rel_sectors),
+                )
+            } else {
+                // 可能是 NTFS 卷尾备份引导扇区（通常位于 volume_start + total_sectors 或 + total_sectors - 1）
+                let scaled_total = total_sectors.checked_mul(sector_factor)?;
+                let mut candidates = Vec::with_capacity(2);
+                if let Some(c1) = dbr_sector.checked_sub(scaled_total) {
+                    candidates.push(c1);
+                }
+                if let Some(c2) = dbr_sector.checked_sub(scaled_total.saturating_sub(sector_factor))
+                {
+                    if !candidates.contains(&c2) {
+                        candidates.push(c2);
+                    }
+                }
+                let mut matched = None;
+                for cand_start in candidates {
+                    let Some(cand_mft) = cand_start.checked_add(mft_rel_sectors) else {
+                        continue;
+                    };
+                    if cand_mft < dbr_sector && has_ntfs_file_sig(stream, cand_mft) {
+                        matched = Some((
+                            cand_start,
+                            cand_mft,
+                            cand_start.saturating_add(mirr_rel_sectors),
+                        ));
+                        break;
+                    }
+                }
+                matched?
+            };
 
         return Some(BpbMetrics {
             fs_kind: "NTFS".to_string(),
@@ -537,7 +258,8 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
             mft_start_sector: Some(mft_start_sector),
             mft_mirr_start_sector: Some(mft_mirr_start_sector),
             mft_record_size: Some(mft_record_size),
-            ..Default::default()
+            volume_start_sector,
+            oem_or_label: "NTFS".to_string(),
         });
     }
 
@@ -578,18 +300,9 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
 
     let has_fat16_label = &sec[0x36..0x39] == b"FAT";
     let has_fat32_label = &sec[0x52..0x57] == b"FAT32";
-    let has_ext_sig = sec[0x26] == 0x28 || sec[0x26] == 0x29 || sec[0x42] == 0x28 || sec[0x42] == 0x29;
+    let has_ext_sig =
+        sec[0x26] == 0x28 || sec[0x26] == 0x29 || sec[0x42] == 0x28 || sec[0x42] == 0x29;
     if !has_fat16_label && !has_fat32_label && !has_ext_sig {
-        return None;
-    }
-
-    let fat1_sector = dbr_sector + reserved_sectors as u64;
-    let fat2_sector = if num_fats >= 2 {
-        fat1_sector + sectors_per_fat
-    } else {
-        fat1_sector
-    };
-    if fat1_sector * SECTOR_SIZE >= stream.logical_size() {
         return None;
     }
 
@@ -602,16 +315,49 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
         "FAT16".to_string()
     };
 
+    // FAT32 备份 DBR 检测（如 #134 = #128 + 6）：依据 BPB_BkBootSec 与 BPB_HiddSec / FAT1 签名溯源真实卷起点
+    let mut volume_start_sector = dbr_sector;
+    if fs_kind == "FAT32" {
+        let bk_boot_sec = u16_le(&sec[50..52]) as u64;
+        let hidd_sec = u32_le(&sec[28..32]) as u64;
+        if bk_boot_sec > 0 && dbr_sector >= bk_boot_sec * sector_factor {
+            let cand_vol = dbr_sector - bk_boot_sec * sector_factor;
+            let dbr_fat1 = dbr_sector + (reserved_sectors as u64) * sector_factor;
+            let cand_fat1 = cand_vol + (reserved_sectors as u64) * sector_factor;
+            let dbr_has_fat1 = has_fat32_fat1_sig(stream, dbr_fat1, media);
+            let cand_has_fat1 = has_fat32_fat1_sig(stream, cand_fat1, media);
+            let hidd_matches = cand_vol == hidd_sec * sector_factor
+                || (sector_factor > 1 && cand_vol == hidd_sec);
+            if (cand_has_fat1 && !dbr_has_fat1) || (hidd_matches && !dbr_has_fat1) {
+                volume_start_sector = cand_vol;
+            }
+        }
+    }
+
+    let fat1_sector = volume_start_sector + (reserved_sectors as u64) * sector_factor;
+    let fat2_sector = if num_fats >= 2 {
+        fat1_sector + sectors_per_fat * sector_factor
+    } else {
+        fat1_sector
+    };
+    if fat1_sector * SECTOR_SIZE >= stream.logical_size() {
+        return None;
+    }
+
+    let fat_total_512 = fat_total * sector_factor;
     let (fdt_sector, data_start_sector) = if fs_kind == "FAT32" {
-        let data_start = dbr_sector + reserved_sectors as u64 + fat_total;
+        let data_start =
+            volume_start_sector + (reserved_sectors as u64) * sector_factor + fat_total_512;
         let rc = if root_cluster >= 2 { root_cluster } else { 2 };
-        let fdt = data_start + ((rc - 2) as u64) * (sectors_per_cluster as u64);
+        let fdt = data_start + ((rc - 2) as u64) * (sectors_per_cluster as u64) * sector_factor;
         (fdt, data_start)
     } else {
-        let fdt = dbr_sector + reserved_sectors as u64 + fat_total;
-        let data_start = fdt + root_dir_sectors;
+        let fdt = volume_start_sector + (reserved_sectors as u64) * sector_factor + fat_total_512;
+        let data_start = fdt + root_dir_sectors * sector_factor;
         (fdt, data_start)
     };
+
+    let oem_or_label = extract_fat_label_or_oem(&sec, fs_kind == "FAT32");
 
     Some(BpbMetrics {
         fs_kind,
@@ -631,13 +377,34 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
         mft_start_sector: None,
         mft_mirr_start_sector: None,
         mft_record_size: None,
-        ..Default::default()
+        volume_start_sector,
+        oem_or_label,
     })
 }
 
+fn mbr_type_desc(part_type: u8) -> String {
+    match part_type {
+        0x01 => "FAT12".to_string(),
+        0x04 | 0x06 | 0x0E => "FAT16".to_string(),
+        0x07 => "NTFS / exFAT".to_string(),
+        0x0B | 0x0C => "FAT32".to_string(),
+        0x83 => "Linux / EXT4".to_string(),
+        0xEE => "GPT 保护分区".to_string(),
+        other => format!("MBR 类型 0x{other:02X}"),
+    }
+}
+
+fn is_extended_mbr_type(part_type: u8) -> bool {
+    matches!(part_type, 0x05 | 0x0F | 0x85)
+}
+
 fn parse_mbr_partitions(stream: &dyn ImageStream, sector0: &[u8; 512]) -> Vec<PartitionInfo> {
+    if sector0[510] != 0x55 || sector0[511] != 0xAA {
+        return Vec::new();
+    }
     let total_sectors = stream.logical_size() / SECTOR_SIZE;
     let mut parts = Vec::new();
+
     for idx in 0..4 {
         let off = 0x1BE + idx * 16;
         let boot_flag = sector0[off];
@@ -653,42 +420,148 @@ fn parse_mbr_partitions(stream: &dyn ImageStream, sector0: &[u8; 512]) -> Vec<Pa
         if start_lba >= total_sectors {
             continue;
         }
-        let type_desc = match part_type {
-            0x01 => "FAT12".to_string(),
-            0x04 | 0x06 | 0x0E => "FAT16".to_string(),
-            0x07 => "NTFS / exFAT".to_string(),
-            0x0B | 0x0C => "FAT32".to_string(),
-            0xEE => "GPT 保护分区".to_string(),
-            other => format!("MBR 类型 0x{other:02X}"),
-        };
+
+        if is_extended_mbr_type(part_type) {
+            // Walk EBR extended partition chain safely with cycle detection
+            let ext_base = start_lba;
+            let mut cur_ebr = ext_base;
+            let mut visited = HashSet::new();
+            for _ in 0..128 {
+                if !visited.insert(cur_ebr) || cur_ebr >= total_sectors {
+                    break;
+                }
+                let Some(ebr) = read_sector(stream, cur_ebr) else {
+                    break;
+                };
+                if ebr[510] != 0x55 || ebr[511] != 0xAA {
+                    break;
+                }
+                // Entry 0: logical partition relative to cur_ebr
+                let l_type = ebr[0x1BE + 4];
+                let l_rel_start = u32_le(&ebr[0x1BE + 8..0x1BE + 12]) as u64;
+                let l_count = u32_le(&ebr[0x1BE + 12..0x1BE + 16]) as u64;
+                if l_type != 0 && l_rel_start > 0 && l_count > 0 {
+                    let abs_start = cur_ebr.saturating_add(l_rel_start);
+                    if abs_start < total_sectors {
+                        parts.push(PartitionInfo {
+                            index: parts.len() + 1,
+                            start_sector: abs_start,
+                            sector_count: l_count.min(total_sectors - abs_start),
+                            type_desc: format!("逻辑分区 ({})", mbr_type_desc(l_type)),
+                            bootable: ebr[0x1BE] == 0x80,
+                        });
+                    }
+                }
+                // Entry 1: link to next EBR relative to ext_base
+                let n_type = ebr[0x1CE + 4];
+                let n_rel_start = u32_le(&ebr[0x1CE + 8..0x1CE + 12]) as u64;
+                let n_count = u32_le(&ebr[0x1CE + 12..0x1CE + 16]) as u64;
+                if !is_extended_mbr_type(n_type) || n_rel_start == 0 || n_count == 0 {
+                    break;
+                }
+                cur_ebr = ext_base.saturating_add(n_rel_start);
+            }
+            continue;
+        }
+
         parts.push(PartitionInfo {
             index: parts.len() + 1,
             start_sector: start_lba,
             sector_count: count.min(total_sectors - start_lba),
-            type_desc,
+            type_desc: mbr_type_desc(part_type),
             bootable: boot_flag == 0x80,
         });
     }
     parts
 }
 
+fn check_gpt_header_at(stream: &dyn ImageStream, byte_off: u64) -> Option<([u8; 512], bool)> {
+    if byte_off + 512 > stream.logical_size() {
+        return None;
+    }
+    let mut hdr = [0u8; 512];
+    stream.read_exact_at(byte_off, &mut hdr).ok()?;
+    if &hdr[0..8] != b"EFI PART" {
+        return None;
+    }
+    let header_size = u32_le(&hdr[12..16]) as usize;
+    let stored_crc = u32_le(&hdr[16..20]);
+    let crc_valid = if (92..=512).contains(&header_size) && stored_crc != 0 {
+        let mut check = hdr[..header_size].to_vec();
+        check[16..20].fill(0);
+        crc32_ieee(&check) == stored_crc
+    } else {
+        stored_crc == 0
+    };
+    Some((hdr, crc_valid))
+}
+
+fn gpt_type_desc(guid: &[u8]) -> String {
+    // Little-endian GPT Partition Type GUIDs
+    const EFI_SYSTEM: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
+        0x3B,
+    ];
+    const MS_BASIC_DATA: [u8; 16] = [
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,
+        0xC7,
+    ];
+    const LINUX_FS: [u8; 16] = [
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
+        0xE4,
+    ];
+    if guid == EFI_SYSTEM {
+        "EFI 系统分区".to_string()
+    } else if guid == MS_BASIC_DATA {
+        "GPT 基本数据分区".to_string()
+    } else if guid == LINUX_FS {
+        "GPT Linux 分区".to_string()
+    } else {
+        "GPT 分区".to_string()
+    }
+}
+
 fn parse_gpt_partitions(stream: &dyn ImageStream) -> Vec<PartitionInfo> {
-    let Some(hdr) = read_sector(stream, 1) else {
+    let mut probe_offsets: Vec<(u64, u64)> = if stream.container_info().logical_sector_size == 4096
+    {
+        vec![(4096, 4096), (512, 512)]
+    } else {
+        vec![(512, 512), (4096, 4096)]
+    };
+
+    let mut chosen: Option<([u8; 512], u64)> = None;
+    for (off, sec_sz) in probe_offsets.drain(..) {
+        if let Some((hdr, crc_ok)) = check_gpt_header_at(stream, off) {
+            if crc_ok {
+                chosen = Some((hdr, sec_sz));
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some((hdr, sec_sz));
+            }
+        }
+    }
+
+    let Some((hdr, gpt_sec_size)) = chosen else {
         return Vec::new();
     };
-    if &hdr[0..8] != b"EFI PART" {
-        return Vec::new();
-    }
     let part_lba = u64_le(&hdr[72..80]);
     let num_entries = u32_le(&hdr[80..84]).min(128) as usize;
     let entry_size = u32_le(&hdr[84..88]) as usize;
-    if entry_size < 128 || entry_size > 512 {
+    if !(128..=512).contains(&entry_size) || num_entries == 0 {
         return Vec::new();
     }
+
+    let Some(table_off) = part_lba.checked_mul(gpt_sec_size) else {
+        return Vec::new();
+    };
     let mut table = vec![0u8; num_entries * entry_size];
-    if stream.read_at(part_lba * SECTOR_SIZE, &mut table).is_err() {
+    if stream.read_at(table_off, &mut table).is_err() {
         return Vec::new();
     }
+
+    let scale = gpt_sec_size / SECTOR_SIZE;
+    let total_512_sectors = stream.logical_size() / SECTOR_SIZE;
     let mut parts = Vec::new();
     for i in 0..num_entries {
         let e = &table[i * entry_size..(i + 1) * entry_size];
@@ -700,50 +573,99 @@ fn parse_gpt_partitions(stream: &dyn ImageStream) -> Vec<PartitionInfo> {
         if first_lba == 0 || last_lba < first_lba {
             continue;
         }
+        let start_sector = first_lba.saturating_mul(scale);
+        let sector_count = (last_lba - first_lba + 1).saturating_mul(scale);
+        if start_sector >= total_512_sectors {
+            continue;
+        }
         parts.push(PartitionInfo {
             index: parts.len() + 1,
-            start_sector: first_lba,
-            sector_count: last_lba - first_lba + 1,
-            type_desc: "GPT 分区".to_string(),
+            start_sector,
+            sector_count: sector_count.min(total_512_sectors - start_sector),
+            type_desc: gpt_type_desc(&e[0..16]),
             bootable: false,
         });
     }
     parts
 }
 
-/// 按 `offset % 512 == 510` 顺序流式扫描镜像中的有效 `55 AA` 引导扇区（DBR）候选集合。
-/// 采用 4 MB 流式分块读取，防止内存溢出。
-pub fn scan_candidate_dbrs(
+fn scan_allocated_range_for_dbrs(
     stream: &dyn ImageStream,
-    primary_hint: Option<u64>,
-) -> Vec<CandidateDbr> {
-    const SCAN_CHUNK: usize = 4 * 1024 * 1024;
-    let logical_size = stream.logical_size();
-    let total_sectors = logical_size / SECTOR_SIZE;
-    let mut found: BTreeMap<u64, BpbMetrics> = BTreeMap::new();
+    range_start: u64,
+    range_end: u64,
+    buf: &mut [u8],
+    found: &mut BTreeMap<u64, BpbMetrics>,
+) {
+    let aligned_start = ((range_start + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
+    let aligned_end = (range_end / SECTOR_SIZE) * SECTOR_SIZE;
+    if aligned_end <= aligned_start {
+        return;
+    }
 
-    let mut buf = vec![0u8; SCAN_CHUNK];
-    let mut sec_idx: u64 = 0;
-    while sec_idx < total_sectors {
-        let remain_bytes = ((total_sectors - sec_idx) * SECTOR_SIZE) as usize;
-        let to_read = remain_bytes.min(SCAN_CHUNK);
-        let Ok(n) = stream.read_at(sec_idx * SECTOR_SIZE, &mut buf[..to_read]) else {
+    let mut cur = aligned_start;
+    while cur < aligned_end {
+        let remain = (aligned_end - cur) as usize;
+        let to_read = remain.min(buf.len());
+        let to_read_aligned = to_read - (to_read % SECTOR_SIZE as usize);
+        if to_read_aligned == 0 {
+            break;
+        }
+        let Ok(n) = stream.read_at(cur, &mut buf[..to_read_aligned]) else {
             break;
         };
         let sectors_read = n / (SECTOR_SIZE as usize);
         if sectors_read == 0 {
             break;
         }
+        let base_sec = cur / SECTOR_SIZE;
         for i in 0..sectors_read {
             let s = &buf[i * 512..(i + 1) * 512];
             if s[510] == 0x55 && s[511] == 0xAA {
-                let candidate_sec = sec_idx + i as u64;
-                if let Some(bpb) = parse_bpb_at_sector(stream, candidate_sec) {
-                    found.insert(candidate_sec, bpb);
+                if &s[3..11] == b"NTFS    " || s[0] == 0xEB || s[0] == 0xE9 {
+                    let candidate_sec = base_sec + i as u64;
+                    if let Some(bpb) = parse_bpb_at_sector(stream, candidate_sec) {
+                        found.insert(candidate_sec, bpb);
+                    }
                 }
             }
         }
-        sec_idx += sectors_read as u64;
+        cur += (sectors_read as u64) * SECTOR_SIZE;
+    }
+}
+
+/// 按 `offset % 512 == 510` 流式扫描镜像中的有效 `55 AA` 引导扇区（DBR）候选集合。
+/// 若底层设备暴露 `ExtentMap`，自动跳过全部 `ExtentKind::Zero` 稀疏空洞，避免无效读盘。
+pub fn scan_candidate_dbrs(
+    stream: &dyn ImageStream,
+    primary_hint: Option<u64>,
+) -> Vec<CandidateDbr> {
+    const SCAN_CHUNK: usize = 4 * 1024 * 1024;
+    let logical_size = stream.logical_size();
+    let mut found: BTreeMap<u64, BpbMetrics> = BTreeMap::new();
+    let mut buf = vec![0u8; SCAN_CHUNK];
+
+    if let Some(ext_map) = stream.extent_map() {
+        let mut merged_span: Option<(u64, u64)> = None;
+        for entry in ext_map.iter_allocated() {
+            if entry.kind == ExtentKind::Zero || entry.len == 0 {
+                continue;
+            }
+            let s = entry.logical_offset;
+            let e = entry.logical_offset.saturating_add(entry.len).min(logical_size);
+            if let Some((ms, me)) = merged_span {
+                if s <= me {
+                    merged_span = Some((ms, me.max(e)));
+                    continue;
+                }
+                scan_allocated_range_for_dbrs(stream, ms, me, &mut buf, &mut found);
+            }
+            merged_span = Some((s, e));
+        }
+        if let Some((ms, me)) = merged_span {
+            scan_allocated_range_for_dbrs(stream, ms, me, &mut buf, &mut found);
+        }
+    } else {
+        scan_allocated_range_for_dbrs(stream, 0, logical_size, &mut buf, &mut found);
     }
 
     found
@@ -772,22 +694,23 @@ pub fn build_structure_presentation(
 ) -> (Vec<SectorSegment>, Vec<KeyValuePair>) {
     let mut segments = Vec::new();
     let mut params = Vec::new();
+    let vol_start = bpb.volume_start_sector;
 
     if bpb.fs_kind == "NTFS" {
-        if bpb.dbr_sector > 0 {
+        if vol_start > 0 {
             segments.push(SectorSegment {
                 name: "MBR/保留".to_string(),
                 start_sector: 0,
-                sector_count: bpb.dbr_sector,
+                sector_count: vol_start,
                 color_hex: "#DBEAFE".to_string(),
                 border_color_hex: "#93C5FD".to_string(),
             });
         }
-        let mft_sec = bpb.mft_start_sector.unwrap_or(bpb.dbr_sector + 8);
+        let mft_sec = bpb.mft_start_sector.unwrap_or(vol_start + 8);
         segments.push(SectorSegment {
             name: "NTFS DBR".to_string(),
-            start_sector: bpb.dbr_sector,
-            sector_count: (mft_sec.saturating_sub(bpb.dbr_sector)).max(1),
+            start_sector: vol_start,
+            sector_count: (mft_sec.saturating_sub(vol_start)).max(1),
             color_hex: "#DBEAFE".to_string(),
             border_color_hex: "#93C5FD".to_string(),
         });
@@ -800,8 +723,7 @@ pub fn build_structure_presentation(
             border_color_hex: "#FCD34D".to_string(),
         });
         let used_end = mft_sec + mft_span;
-        let rem = bpb
-            .dbr_sector
+        let rem = vol_start
             .saturating_add(bpb.total_sectors)
             .saturating_sub(used_end)
             .max(1);
@@ -822,6 +744,12 @@ pub fn build_structure_presentation(
             key: "DBR 起始扇区".to_string(),
             value: format!("#{}", bpb.dbr_sector),
         });
+        if vol_start != bpb.dbr_sector {
+            params.push(KeyValuePair {
+                key: "卷真实起始扇区".to_string(),
+                value: format!("#{vol_start} (备份 DBR 溯源)"),
+            });
+        }
         params.push(KeyValuePair {
             key: "每扇区字节数".to_string(),
             value: format!("{} B", bpb.bytes_per_sector),
@@ -843,18 +771,18 @@ pub fn build_structure_presentation(
             });
         }
     } else {
-        if bpb.dbr_sector > 0 {
+        if vol_start > 0 {
             segments.push(SectorSegment {
                 name: "MBR".to_string(),
                 start_sector: 0,
-                sector_count: bpb.dbr_sector,
+                sector_count: vol_start,
                 color_hex: "#DBEAFE".to_string(),
                 border_color_hex: "#93C5FD".to_string(),
             });
         }
         segments.push(SectorSegment {
             name: "保留区/DBR".to_string(),
-            start_sector: bpb.dbr_sector,
+            start_sector: vol_start,
             sector_count: bpb.reserved_sectors as u64,
             color_hex: "#DBEAFE".to_string(),
             border_color_hex: "#93C5FD".to_string(),
@@ -879,7 +807,7 @@ pub fn build_structure_presentation(
                 });
             }
         }
-        let fdt_sec = bpb.fdt_sector.unwrap_or(bpb.dbr_sector);
+        let fdt_sec = bpb.fdt_sector.unwrap_or(vol_start);
         let data_sec = bpb.data_start_sector.unwrap_or(fdt_sec);
         let fdt_span = if bpb.fs_kind == "FAT32" {
             bpb.sectors_per_cluster as u64
@@ -893,8 +821,7 @@ pub fn build_structure_presentation(
             color_hex: "#FEF3C7".to_string(),
             border_color_hex: "#FCD34D".to_string(),
         });
-        let data_rem = bpb
-            .dbr_sector
+        let data_rem = vol_start
             .saturating_add(bpb.total_sectors)
             .saturating_sub(data_sec)
             .max(1);
@@ -914,6 +841,12 @@ pub fn build_structure_presentation(
             key: "DBR 起始扇区".to_string(),
             value: format!("#{}", bpb.dbr_sector),
         });
+        if vol_start != bpb.dbr_sector {
+            params.push(KeyValuePair {
+                key: "卷真实起始扇区".to_string(),
+                value: format!("#{vol_start} (备份 DBR 溯源)"),
+            });
+        }
         params.push(KeyValuePair {
             key: "每扇区字节数".to_string(),
             value: format!("{} B", bpb.bytes_per_sector),
@@ -952,6 +885,30 @@ pub fn build_structure_presentation(
         });
     }
 
+    if let Some(valid) = container.vhd_checksum_valid {
+        params.push(KeyValuePair {
+            key: "VHD Footer 校验".to_string(),
+            value: if valid { "通过" } else { "校验和不匹配" }.to_string(),
+        });
+    }
+    if let Some(ts) = &container.vhd_creation_timestamp {
+        params.push(KeyValuePair {
+            key: "VHD 创建时间".to_string(),
+            value: ts.clone(),
+        });
+    }
+    if let Some(app) = &container.vhd_creator_app {
+        params.push(KeyValuePair {
+            key: "VHD 创建程序".to_string(),
+            value: app.clone(),
+        });
+    }
+    if container.vhdx_log_replayed_pages > 0 {
+        params.push(KeyValuePair {
+            key: "VHDX 只读日志回放".to_string(),
+            value: format!("{} 页 (内存叠层)", container.vhdx_log_replayed_pages),
+        });
+    }
     if let Some(evf) = &container.e01_evf_signature {
         params.push(KeyValuePair {
             key: "E01 EVF 头签名".to_string(),
@@ -968,10 +925,11 @@ pub fn build_structure_presentation(
     (segments, params)
 }
 
-/// 探测整盘引导状态、分区与初始激活 DBR（支持首扇区 0x1FE 抹除自动回退与指定虚拟重定位扇区）
-pub fn probe_volume(
+/// 探测整盘引导状态、分区与初始激活 DBR（支持单趟流水线预扫描候选列表 `precomputed_candidates` 以消除二次全盘读放大）。
+pub fn probe_volume_with_candidates(
     stream: &dyn ImageStream,
     override_dbr_sector: Option<u64>,
+    precomputed_candidates: Option<Vec<CandidateDbr>>,
     tsk_status: String,
 ) -> Result<VolumeAnalysis, String> {
     let sector0 = read_sector(stream, 0)
@@ -981,14 +939,12 @@ pub fn probe_volume(
     let mut partitions = parse_gpt_partitions(stream);
     if partitions.is_empty() {
         let mbr_parts = parse_mbr_partitions(stream, &sector0);
-        // 过滤 GPT 保护分区占位项
         partitions = mbr_parts
             .into_iter()
             .filter(|p| p.type_desc != "GPT 保护分区")
             .collect();
     }
 
-    // 检查 0 号扇区自身是否为超软盘引导卷（无 MBR 分区表）
     let sector0_is_dbr = parse_bpb_at_sector(stream, 0).is_some();
     let default_hint = if let Some(first_part) = partitions.first() {
         Some(first_part.start_sector)
@@ -998,7 +954,22 @@ pub fn probe_volume(
         None
     };
 
-    let candidate_dbrs = scan_candidate_dbrs(stream, default_hint);
+    let candidate_dbrs = match precomputed_candidates {
+        Some(mut cands) => {
+            for c in &mut cands {
+                c.is_primary_active = default_hint == Some(c.sector);
+                let role = if c.is_primary_active {
+                    "主引导扇区"
+                } else {
+                    "备份/候选 DBR"
+                };
+                c.label = format!("#{} · {} ({role})", c.sector, c.fs_kind);
+            }
+            cands
+        }
+        None => scan_candidate_dbrs(stream, default_hint),
+    };
+
     if candidate_dbrs.is_empty() {
         return Err("未在镜像内探测到有效的 FAT/NTFS 引导扇区（DBR）或分区表：请确认该文件为有效磁盘取证镜像。".to_string());
     }
@@ -1046,4 +1017,242 @@ pub fn probe_volume(
         struct_params,
         tsk_status,
     })
+}
+
+/// 探测整盘引导状态、分区与初始激活 DBR（兼容入口，内部调用 `probe_volume_with_candidates`）。
+pub fn probe_volume(
+    stream: &dyn ImageStream,
+    override_dbr_sector: Option<u64>,
+    tsk_status: String,
+) -> Result<VolumeAnalysis, String> {
+    probe_volume_with_candidates(stream, override_dbr_sector, None, tsk_status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block_dev::crc32_ieee;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn make_fat32_dbr(
+        reserved: u16,
+        spf: u32,
+        total_sectors: u32,
+        hidd_sec: u32,
+        bk_boot_sec: u16,
+    ) -> [u8; 512] {
+        let mut s = [0u8; 512];
+        s[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        s[3..11].copy_from_slice(b"MSWIN4.1");
+        s[11..13].copy_from_slice(&512u16.to_le_bytes());
+        s[13] = 1; // 1 sector/cluster
+        s[14..16].copy_from_slice(&reserved.to_le_bytes());
+        s[16] = 2; // NumFATs
+        s[21] = 0xF8;
+        s[28..32].copy_from_slice(&hidd_sec.to_le_bytes());
+        s[32..36].copy_from_slice(&total_sectors.to_le_bytes());
+        s[36..40].copy_from_slice(&spf.to_le_bytes());
+        s[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_cluster
+        s[50..52].copy_from_slice(&bk_boot_sec.to_le_bytes());
+        s[66] = 0x29;
+        s[71..82].copy_from_slice(b"MYPHOTO    ");
+        s[82..90].copy_from_slice(b"FAT32   ");
+        s[510] = 0x55;
+        s[511] = 0xAA;
+        s
+    }
+
+    #[test]
+    fn fat32_backup_dbr_134_resolves_to_primary_fat1_and_fdt_while_standalone_stays_intact() {
+        let tmp = TempDir::new().unwrap();
+        // Simulate DRF2024 layout: FAT32 starts at #128, reserved=1918, spf=3137 -> FAT1=#2046, FDT=#8320
+        let mut disk = vec![0u8; 10_000 * 512];
+        let dbr = make_fat32_dbr(1918, 3137, 409_600, 128, 6);
+        disk[128 * 512..129 * 512].copy_from_slice(&dbr);
+        disk[134 * 512..135 * 512].copy_from_slice(&dbr);
+        // FAT1 signature at #2046 (= 128 + 1918)
+        disk[2046 * 512..2046 * 512 + 4].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0x0F]);
+
+        // Also place a standalone FAT32 DBR at #9000 (like Format-2.vhd #512) with its own FAT1 at #9032
+        let standalone = make_fat32_dbr(32, 100, 900, 9000, 6);
+        disk[9000 * 512..9001 * 512].copy_from_slice(&standalone);
+        disk[9032 * 512..9032 * 512 + 4].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0x0F]);
+
+        let p = tmp.path().join("fat32_backup.dd");
+        fs::write(&p, &disk).unwrap();
+        let stream = open_image_stream(&p).unwrap();
+
+        let bpb128 = parse_bpb_at_sector(stream.as_ref(), 128).unwrap();
+        assert_eq!(bpb128.volume_start_sector, 128);
+        assert_eq!(bpb128.fat1_sector, Some(2046));
+        assert_eq!(bpb128.fdt_sector, Some(8320));
+
+        let bpb134 = parse_bpb_at_sector(stream.as_ref(), 134).unwrap();
+        assert_eq!(bpb134.dbr_sector, 134);
+        assert_eq!(bpb134.volume_start_sector, 128);
+        assert_eq!(bpb134.fat1_sector, Some(2046));
+        assert_eq!(bpb134.fat2_sector, Some(5183));
+        assert_eq!(bpb134.fdt_sector, Some(8320));
+        assert_eq!(bpb134.data_start_sector, Some(8320));
+
+        let bpb_standalone = parse_bpb_at_sector(stream.as_ref(), 9000).unwrap();
+        assert_eq!(bpb_standalone.volume_start_sector, 9000);
+        assert_eq!(bpb_standalone.fat1_sector, Some(9032));
+    }
+
+    #[test]
+    fn ntfs_trailing_backup_dbr_resolves_volume_start_and_mft() {
+        let tmp = TempDir::new().unwrap();
+        // Partition starts at #100, total_sectors=999, backup DBR at #1099 (= 100 + 999), $MFT at lcn=4 (8 spc -> +32 = #132)
+        let mut disk = vec![0u8; 1200 * 512];
+        let mut dbr = [0u8; 512];
+        dbr[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+        dbr[3..11].copy_from_slice(b"NTFS    ");
+        dbr[11..13].copy_from_slice(&512u16.to_le_bytes());
+        dbr[13] = 8;
+        dbr[21] = 0xF8;
+        dbr[40..48].copy_from_slice(&999u64.to_le_bytes());
+        dbr[48..56].copy_from_slice(&4u64.to_le_bytes()); // MFT LCN 4 -> +32 sectors
+        dbr[56..64].copy_from_slice(&2u64.to_le_bytes());
+        dbr[64] = (-10i8) as u8;
+        dbr[510] = 0x55;
+        dbr[511] = 0xAA;
+
+        disk[100 * 512..101 * 512].copy_from_slice(&dbr);
+        disk[1099 * 512..1100 * 512].copy_from_slice(&dbr);
+        disk[132 * 512..132 * 512 + 4].copy_from_slice(b"FILE");
+
+        let p = tmp.path().join("ntfs_backup.dd");
+        fs::write(&p, &disk).unwrap();
+        let stream = open_image_stream(&p).unwrap();
+
+        let primary = parse_bpb_at_sector(stream.as_ref(), 100).unwrap();
+        assert_eq!(primary.volume_start_sector, 100);
+        assert_eq!(primary.mft_start_sector, Some(132));
+
+        let backup = parse_bpb_at_sector(stream.as_ref(), 1099).unwrap();
+        assert_eq!(backup.dbr_sector, 1099);
+        assert_eq!(backup.volume_start_sector, 100);
+        assert_eq!(backup.mft_start_sector, Some(132));
+        assert_eq!(backup.mft_mirr_start_sector, Some(116));
+    }
+
+    #[test]
+    fn mbr_ebr_chain_is_cycle_safe_and_4kn_gpt_scales_lbas() {
+        let tmp = TempDir::new().unwrap();
+        // 1. MBR + EBR chain with a deliberate cycle back to EBR 1
+        let mut mbr_disk = vec![0u8; 2000 * 512];
+        mbr_disk[510] = 0x55;
+        mbr_disk[511] = 0xAA;
+        // Primary entry 0: FAT32 at 63
+        mbr_disk[0x1BE + 4] = 0x0C;
+        mbr_disk[0x1BE + 8..0x1BE + 12].copy_from_slice(&63u32.to_le_bytes());
+        mbr_disk[0x1BE + 12..0x1BE + 16].copy_from_slice(&400u32.to_le_bytes());
+        // Extended entry 1: 0x0F at 500
+        mbr_disk[0x1CE + 4] = 0x0F;
+        mbr_disk[0x1CE + 8..0x1CE + 12].copy_from_slice(&500u32.to_le_bytes());
+        mbr_disk[0x1CE + 12..0x1CE + 16].copy_from_slice(&1000u32.to_le_bytes());
+
+        // EBR 1 at sector 500 -> logical at +63 (563), next EBR at ext_base + 300 (800)
+        mbr_disk[500 * 512 + 510] = 0x55;
+        mbr_disk[500 * 512 + 511] = 0xAA;
+        mbr_disk[500 * 512 + 0x1BE + 4] = 0x07;
+        mbr_disk[500 * 512 + 0x1BE + 8..500 * 512 + 0x1BE + 12].copy_from_slice(&63u32.to_le_bytes());
+        mbr_disk[500 * 512 + 0x1BE + 12..500 * 512 + 0x1BE + 16].copy_from_slice(&200u32.to_le_bytes());
+        mbr_disk[500 * 512 + 0x1CE + 4] = 0x05;
+        mbr_disk[500 * 512 + 0x1CE + 8..500 * 512 + 0x1CE + 12].copy_from_slice(&300u32.to_le_bytes());
+        mbr_disk[500 * 512 + 0x1CE + 12..500 * 512 + 0x1CE + 16].copy_from_slice(&400u32.to_le_bytes());
+
+        // EBR 2 at sector 800 -> logical at +63 (863), cycle link back to ext_base + 0 (500)!
+        mbr_disk[800 * 512 + 510] = 0x55;
+        mbr_disk[800 * 512 + 511] = 0xAA;
+        mbr_disk[800 * 512 + 0x1BE + 4] = 0x83;
+        mbr_disk[800 * 512 + 0x1BE + 8..800 * 512 + 0x1BE + 12].copy_from_slice(&63u32.to_le_bytes());
+        mbr_disk[800 * 512 + 0x1BE + 12..800 * 512 + 0x1BE + 16].copy_from_slice(&300u32.to_le_bytes());
+        mbr_disk[800 * 512 + 0x1CE + 4] = 0x05;
+        mbr_disk[800 * 512 + 0x1CE + 8..800 * 512 + 0x1CE + 12].copy_from_slice(&0u32.to_le_bytes());
+
+        let mbr_path = tmp.path().join("ebr_cycle.dd");
+        fs::write(&mbr_path, &mbr_disk).unwrap();
+        let mbr_stream = open_image_stream(&mbr_path).unwrap();
+        let mut s0 = [0u8; 512];
+        s0.copy_from_slice(&mbr_disk[..512]);
+        let parts = parse_mbr_partitions(mbr_stream.as_ref(), &s0);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].start_sector, 63);
+        assert_eq!(parts[1].start_sector, 563);
+        assert_eq!(parts[2].start_sector, 863);
+
+        // 2. 4Kn GPT at byte 4096 with partition LBA 10..19 -> 512-byte start_sector=80, count=80
+        let mut gpt4k = vec![0u8; 32 * 4096];
+        gpt4k[0x1BE + 4] = 0xEE;
+        gpt4k[510] = 0x55;
+        gpt4k[511] = 0xAA;
+        {
+            let hdr = &mut gpt4k[4096..4096 + 92];
+            hdr[0..8].copy_from_slice(b"EFI PART");
+            hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+            hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+            hdr[72..80].copy_from_slice(&2u64.to_le_bytes()); // partition array at LBA 2 (8192)
+            hdr[80..84].copy_from_slice(&4u32.to_le_bytes());
+            hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+            let crc = crc32_ieee(&hdr[0..92]);
+            hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        }
+        // Entry 0 at byte 8192
+        gpt4k[8192..8208].copy_from_slice(&[
+            0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26,
+            0x99, 0xC7,
+        ]);
+        gpt4k[8192 + 32..8192 + 40].copy_from_slice(&10u64.to_le_bytes());
+        gpt4k[8192 + 40..8192 + 48].copy_from_slice(&19u64.to_le_bytes());
+
+        let gpt_path = tmp.path().join("gpt4kn.dd");
+        fs::write(&gpt_path, &gpt4k).unwrap();
+        let gpt_stream = open_image_stream(&gpt_path).unwrap();
+        assert_eq!(gpt_stream.container_info().logical_sector_size, 4096);
+        let gparts = parse_gpt_partitions(gpt_stream.as_ref());
+        assert_eq!(gparts.len(), 1);
+        assert_eq!(gparts[0].start_sector, 80); // 10 * (4096/512)
+        assert_eq!(gparts[0].sector_count, 80); // 10 * 8
+    }
+
+    #[test]
+    fn probe_volume_with_candidates_uses_precomputed_list_without_rescan() {
+        let tmp = TempDir::new().unwrap();
+        let mut disk = vec![0u8; 4096 * 512];
+        disk[0x1BE] = 0x80;
+        disk[0x1BE + 4] = 0x0C;
+        disk[0x1BE + 8..0x1BE + 12].copy_from_slice(&128u32.to_le_bytes());
+        disk[0x1BE + 12..0x1BE + 16].copy_from_slice(&3900u32.to_le_bytes());
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+
+        let dbr = make_fat32_dbr(32, 30, 3900, 128, 6);
+        disk[128 * 512..129 * 512].copy_from_slice(&dbr);
+        disk[160 * 512..160 * 512 + 4].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0x0F]);
+
+        let p = tmp.path().join("precomp.dd");
+        fs::write(&p, &disk).unwrap();
+        let stream = open_image_stream(&p).unwrap();
+
+        let pre = vec![CandidateDbr {
+            sector: 128,
+            fs_kind: "FAT32".to_string(),
+            label: "pre".to_string(),
+            is_primary_active: false,
+        }];
+        let vol = probe_volume_with_candidates(
+            stream.as_ref(),
+            None,
+            Some(pre),
+            "builtin".to_string(),
+        )
+        .unwrap();
+        assert_eq!(vol.active_dbr_sector, 128);
+        assert_eq!(vol.candidate_dbrs.len(), 1);
+        assert!(vol.candidate_dbrs[0].is_primary_active);
+    }
 }

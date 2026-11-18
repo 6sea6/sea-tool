@@ -1,1201 +1,340 @@
-//! 文件系统遍历与恢复引擎：
-//! 封装可选 TSK (`fls`) 探测与纯 Rust NTFS / FAT12 / FAT16 / FAT32 只读解析引擎，
-//! 支持已删除文件恢复、隐藏属性识别、NTFS ADS 流检出、16 字节魔数伪装检测、
-//! JPEG EXIF GPS 提取以及只读隔离导出副本。
+//! 文件系统遍历、多分区融合与恢复引擎：
+//! 封装纯 Rust 只读 NTFS 流式解析、NTFS 深度残留取证、FAT12/16/32 簇重分配剔除恢复、
+//! exFAT 与 EXT4 解析，支持任意偏移 `extent_blob` 读取与 64 KiB 流式安全导出。
 
 use crate::audit_logger::{append_log, AuditStatus};
 use crate::case_store::ExportRecord;
-use crate::sector_probe::{ImageStream, PartitionSlice, SECTOR_SIZE};
-use crate::strings_ioc::{
-    extract_ioc_clues, extract_searchable_text, extract_strings_4kb, format_hex_4kb,
-    SEARCH_TEXT_BYTES_LIMIT,
+use crate::fs::exfat::{probe_exfat_bpb, scan_exfat_volume_full};
+use crate::fs::ext4::{probe_ext4_superblock, scan_ext4_volume_full};
+use crate::fs::fat_recovery::scan_fat_with_recovery_full;
+use crate::fs::ntfs_deep::analyze_and_enrich_ntfs;
+use crate::fs::ntfs_stream::scan_ntfs_streaming_full;
+use crate::fs::{
+    analyze_magic_header_impl, extract_exif_gps_impl, read_from_extent_blob,
+    read_from_runs,
 };
-use crate::types::{BpbMetrics, EvidenceTag, ForensicFileEntry};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use encoding_rs::GB18030;
-use exif::{In, Reader as ExifReader, Tag, Value as ExifValue};
-use ntfs::structured_values::{NtfsFileAttributeFlags, NtfsFileNamespace};
-use ntfs::{Ntfs, NtfsAttributeType, NtfsFileFlags};
+use crate::sector_probe::{parse_bpb_at_sector, ImageStream, PartitionSlice, SECTOR_SIZE};
+use crate::types::{
+    decode_extents, BpbMetrics, ContainerInfo, DiskAllocationMap, ForensicFileEntry,
+    TimelineEvent, TimezoneConfig, VirtualBlockDevice, VolumeAnalysis,
+};
+use chrono::Utc;
+use ntfs::{Ntfs, NtfsAttributeType};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::Command;
 
+const EXPORT_STREAM_CHUNK: usize = 64 * 1024;
+
+/// Unified output produced by scanning a partition or multi-partition volume.
+#[derive(Debug, Clone)]
+pub struct FsScanOutput {
+    pub files: Vec<ForensicFileEntry>,
+    pub alloc_map: DiskAllocationMap,
+    pub deep_timeline: Vec<TimelineEvent>,
+    pub extra_notes: Vec<String>,
+}
+
+/// Reports built-in pure-Rust parser status without spawning external shell commands (Zero-Shell invariant).
 pub fn probe_tsk_status() -> String {
-    if let Ok(out) = Command::new("fls").arg("-V").output() {
-        if out.status.success() {
-            let ver = String::from_utf8_lossy(&out.stdout);
-            if let Some(first) = ver.lines().next() {
-                return format!("TSK 可用 ({})", first.trim());
-            }
-            return "TSK fls 可用".to_string();
-        }
-    }
-    "内置纯 Rust 扇区/MFT/FAT 解析器 (TSK 兼容模式)".to_string()
-}
-
-fn ntfs_time_to_utc(nt_ticks: u64) -> String {
-    if nt_ticks == 0 {
-        return "-".to_string();
-    }
-    // 1601-01-01 到 1970-01-01 相差 11,644,473,600 秒
-    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
-    let total_secs = (nt_ticks / 10_000_000) as i64;
-    let unix_secs = total_secs - EPOCH_DIFF_SECS;
-    if let Some(dt) = DateTime::<Utc>::from_timestamp(unix_secs, 0) {
-        dt.format("%Y-%m-%d %H:%M:%S").to_string()
-    } else {
-        "-".to_string()
-    }
-}
-
-fn fat_dos_datetime_to_str(date: u16, time: u16) -> String {
-    if date == 0 {
-        return "-".to_string();
-    }
-    let year = 1980 + ((date >> 9) & 0x7F) as i32;
-    let month = ((date >> 5) & 0x0F) as u32;
-    let day = (date & 0x1F) as u32;
-    let hour = ((time >> 11) & 0x1F) as u32;
-    let min = ((time >> 5) & 0x3F) as u32;
-    let sec = ((time & 0x1F) * 2) as u32;
-    let Some(d) = NaiveDate::from_ymd_opt(year, month.max(1), day.max(1)) else {
-        return "-".to_string();
-    };
-    let Some(dt) = NaiveDateTime::parse_from_str(
-        &format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            d.format("%Y"),
-            month,
-            day,
-            hour.min(23),
-            min.min(59),
-            sec.min(59)
-        ),
-        "%Y-%m-%d %H:%M:%S",
-    )
-    .ok() else {
-        return format!("{year:04}-{month:02}-{day:02} 00:00:00");
-    };
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MagicKind {
-    Jpeg,
-    Png,
-    Gif,
-    Bmp,
-    Ole2,
-    ZipOrOoxml,
-    Rar,
-    SevenZip,
-    Gzip,
-    Pdf,
-    PeExecutable,
-    Elf,
-    Sqlite,
-    Unknown,
-}
-
-impl MagicKind {
-    fn desc(self) -> &'static str {
-        match self {
-            Self::Jpeg => "JPEG 图像 (FF D8 FF)",
-            Self::Png => "PNG 图像 (89 50 4E 47)",
-            Self::Gif => "GIF 图像 (47 49 46 38)",
-            Self::Bmp => "BMP 位图 (42 4D)",
-            Self::Ole2 => "OLE2 复合文档 / DOC / XLS (D0 CF 11 E0)",
-            Self::ZipOrOoxml => "ZIP / OOXML 文档 (50 4B 03 04)",
-            Self::Rar => "RAR 压缩包 (52 61 72 21)",
-            Self::SevenZip => "7z 压缩包 (37 7A BC AF)",
-            Self::Gzip => "GZIP 压缩流 (1F 8B 08)",
-            Self::Pdf => "PDF 文档 (25 50 44 46)",
-            Self::PeExecutable => "Windows PE 可执行文件 (4D 5A)",
-            Self::Elf => "Linux ELF 可执行文件 (7F 45 4C 46)",
-            Self::Sqlite => "SQLite 数据库 (53 51 4C 69 74 65)",
-            Self::Unknown => "未命中典型二进制魔数（可能为文本或原始数据）",
-        }
-    }
-}
-
-fn detect_magic_kind(bytes: &[u8]) -> MagicKind {
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        MagicKind::Jpeg
-    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
-        MagicKind::Png
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        MagicKind::Gif
-    } else if bytes.starts_with(b"BM") && bytes.len() >= 6 {
-        MagicKind::Bmp
-    } else if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        MagicKind::Ole2
-    } else if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
-        MagicKind::ZipOrOoxml
-    } else if bytes.starts_with(b"Rar!\x1A\x07") {
-        MagicKind::Rar
-    } else if bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
-        MagicKind::SevenZip
-    } else if bytes.starts_with(&[0x1F, 0x8B, 0x08]) {
-        MagicKind::Gzip
-    } else if bytes.starts_with(b"%PDF") {
-        MagicKind::Pdf
-    } else if bytes.starts_with(b"MZ") {
-        MagicKind::PeExecutable
-    } else if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
-        MagicKind::Elf
-    } else if bytes.starts_with(b"SQLite format 3\0") {
-        MagicKind::Sqlite
-    } else {
-        MagicKind::Unknown
-    }
+    "内置纯 Rust 多分区流式解析引擎 (NTFS/FAT/exFAT/EXT4 · Zero-Shell 只读模式)".to_string()
 }
 
 /// 比对文件起始 16 字节魔数与文件扩展名，检出后缀伪装（例如 OLE2 文档伪装为 .jpg）
 pub fn analyze_magic_header(bytes: &[u8], ext: &str) -> (String, String, bool, String) {
-    let head = &bytes[..bytes.len().min(16)];
-    let hex16 = head
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let kind = detect_magic_kind(head);
-    let desc = kind.desc().to_string();
-    let e = ext.to_ascii_lowercase();
-
-    if head.is_empty() {
-        return ("(空)".to_string(), "空文件".to_string(), false, String::new());
-    }
-
-    let mismatch_msg = match kind {
-        MagicKind::Ole2 if !matches!(e.as_str(), "doc" | "xls" | "ppt" | "msg" | "msi" | "ole" | "bin" | "") => {
-            Some(format!("文件头为 OLE2 复合文档 (D0 CF 11 E0)，但扩展名为 .{e}，存在典型后缀伪装藏匿！"))
-        }
-        MagicKind::Jpeg if !matches!(e.as_str(), "jpg" | "jpeg" | "jfif" | "bin" | "") => {
-            Some(format!("文件头为 JPEG 图像 (FF D8 FF)，与扩展名 .{e} 不符！"))
-        }
-        MagicKind::Png if !matches!(e.as_str(), "png" | "bin" | "") => {
-            Some(format!("文件头为 PNG 图像 (89 50 4E 47)，与扩展名 .{e} 不符！"))
-        }
-        MagicKind::Pdf if !matches!(e.as_str(), "pdf" | "bin" | "") => {
-            Some(format!("文件头为 PDF 文档 (25 50 44 46)，与扩展名 .{e} 不符！"))
-        }
-        MagicKind::ZipOrOoxml
-            if !matches!(
-                e.as_str(),
-                "zip" | "docx" | "xlsx" | "pptx" | "jar" | "apk" | "odt" | "ods" | "bin" | ""
-            ) =>
-        {
-            Some(format!("文件头为 ZIP/OOXML 容器 (50 4B 03 04)，与扩展名 .{e} 不符！"))
-        }
-        MagicKind::PeExecutable if !matches!(e.as_str(), "exe" | "dll" | "sys" | "scr" | "ocx" | "bin" | "") => {
-            Some(format!("文件头为 Windows PE 可执行程序 (4D 5A)，与扩展名 .{e} 不符！"))
-        }
-        MagicKind::Sqlite if !matches!(e.as_str(), "sqlite" | "sqlite3" | "db" | "db3" | "bin" | "") => {
-            Some(format!("文件头为 SQLite 数据库，与扩展名 .{e} 不符！"))
-        }
-        _ => {
-            let expected_mismatch = match e.as_str() {
-                "jpg" | "jpeg" if kind != MagicKind::Jpeg => Some("JPEG 扩展名与实际文件头不符"),
-                "png" if kind != MagicKind::Png => Some("PNG 扩展名与实际文件头不符"),
-                "gif" if kind != MagicKind::Gif => Some("GIF 扩展名与实际文件头不符"),
-                "pdf" if kind != MagicKind::Pdf => Some("PDF 扩展名与实际文件头不符"),
-                "zip" | "docx" | "xlsx" | "pptx" if kind != MagicKind::ZipOrOoxml => {
-                    Some("ZIP/OOXML 扩展名与实际文件头不符")
-                }
-                "exe" | "dll" if kind != MagicKind::PeExecutable => Some("PE 可执行扩展名与实际文件头不符"),
-                "doc" | "xls" | "ppt" if kind != MagicKind::Ole2 => Some("OLE2 扩展名与实际文件头不符"),
-                _ => None,
-            };
-            expected_mismatch.map(|prefix| format!("{prefix}（实测魔数：{}）。", kind.desc()))
-        }
-    };
-
-    if let Some(msg) = mismatch_msg {
-        (hex16, desc, true, msg)
-    } else {
-        (hex16, desc, false, String::new())
-    }
-}
-
-fn dms_to_decimal(vals: &[exif::Rational], ref_str: &str) -> Option<(f64, String)> {
-    if vals.len() < 3 {
-        return None;
-    }
-    let deg = vals[0].to_f64();
-    let min = vals[1].to_f64();
-    let sec = vals[2].to_f64();
-    let mut dec = deg + min / 60.0 + sec / 3600.0;
-    let r = ref_str.trim().to_ascii_uppercase();
-    if r == "S" || r == "W" {
-        dec = -dec;
-    }
-    let fmt = format!("{deg:.0}°{min:02.0}'{sec:04.1}\"{r}");
-    Some((dec, fmt))
+    analyze_magic_header_impl(bytes, ext)
 }
 
 /// 从图像 EXIF 中提取 GPS 经纬度坐标
 pub fn extract_exif_gps(bytes: &[u8]) -> Option<String> {
-    if !(bytes.starts_with(&[0xFF, 0xD8])
-        || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
-        || bytes.starts_with(b"II*\0")
-        || bytes.starts_with(b"MM\0*"))
-    {
-        return None;
-    }
-    let mut cursor = Cursor::new(bytes);
-    let exif = ExifReader::new().read_from_container(&mut cursor).ok()?;
-
-    let lat_field = exif.get_field(Tag::GPSLatitude, In::PRIMARY)?;
-    let lon_field = exif.get_field(Tag::GPSLongitude, In::PRIMARY)?;
-    let lat_ref = exif
-        .get_field(Tag::GPSLatitudeRef, In::PRIMARY)
-        .map(|f| f.display_value().to_string())
-        .unwrap_or_else(|| "N".to_string());
-    let lon_ref = exif
-        .get_field(Tag::GPSLongitudeRef, In::PRIMARY)
-        .map(|f| f.display_value().to_string())
-        .unwrap_or_else(|| "E".to_string());
-
-    let ExifValue::Rational(lat_vals) = &lat_field.value else {
-        return None;
-    };
-    let ExifValue::Rational(lon_vals) = &lon_field.value else {
-        return None;
-    };
-
-    let (lat_dec, lat_dms) = dms_to_decimal(lat_vals, &lat_ref)?;
-    let (lon_dec, lon_dms) = dms_to_decimal(lon_vals, &lon_ref)?;
-    Some(format!(
-        "{lat_dec:.6}, {lon_dec:.6} ({lat_dms}, {lon_dms})"
-    ))
+    extract_exif_gps_impl(bytes)
 }
 
-fn split_ext_and_parent(full_path: &str) -> (String, String, String) {
-    // 兼容 NTFS ADS 流路径 `<parent>/<file>:<stream>`
-    let (base_part, ads_part) = match full_path.rfind(':') {
-        Some(idx) if idx > full_path.rfind('/').unwrap_or(0) => {
-            (&full_path[..idx], Some(&full_path[idx + 1..]))
-        }
-        _ => (full_path, None),
-    };
-    let (parent_dir, base_name) = match base_part.rfind('/') {
-        Some(pos) => {
-            let p = if pos == 0 { "/" } else { &base_part[..pos] };
-            (p.to_string(), base_part[pos + 1..].to_string())
-        }
-        None => ("/".to_string(), base_part.to_string()),
-    };
-    let ext_source = ads_part.unwrap_or(&base_name);
-    let extension = match ext_source.rfind('.') {
-        Some(dot) if dot + 1 < ext_source.len() => ext_source[dot + 1..].to_ascii_lowercase(),
-        _ => String::new(),
-    };
-    let display_name = match ads_part {
-        Some(ads) => format!("{base_name}:{ads}"),
-        None => base_name,
-    };
-    (parent_dir, display_name, extension)
+/// Adapter exposing any legacy `&dyn ImageStream` as `&dyn VirtualBlockDevice`.
+struct ImageStreamDeviceAdapter<'a> {
+    stream: &'a dyn ImageStream,
 }
 
-fn format_status_label(is_deleted: bool, is_hidden: bool, is_ads: bool, sig_mismatch: bool) -> String {
-    let mut tags = Vec::new();
-    if is_deleted {
-        tags.push("已删除");
+impl<'a> VirtualBlockDevice for ImageStreamDeviceAdapter<'a> {
+    fn logical_size(&self) -> u64 {
+        self.stream.logical_size()
     }
-    if is_ads {
-        tags.push("ADS流");
+
+    fn sector_size(&self) -> u32 {
+        self.stream.container_info().logical_sector_size.max(512)
     }
-    if is_hidden {
-        tags.push("隐藏");
+
+    fn container_info(&self) -> &ContainerInfo {
+        self.stream.container_info()
     }
-    if sig_mismatch {
-        tags.push("签名不符");
-    }
-    if tags.is_empty() {
-        "正常".to_string()
-    } else {
-        tags.join(" · ")
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        self.stream
+            .read_at(offset, buf)
+            .map_err(|e| format!("读取只读镜像偏移 0x{offset:X} 失败: {e}"))
     }
 }
 
-struct ContentInspect {
-    sha256: String,
-    header_hex_16: String,
-    header_magic_desc: String,
-    sig_mismatch: bool,
-    sig_mismatch_detail: String,
-    strings_preview: String,
-    hex_preview: String,
-    has_visible_strings: bool,
-    searchable_text: String,
-    iocs: Vec<crate::types::IocClue>,
-    exif_gps: Option<String>,
+/// Adapter exposing `&dyn VirtualBlockDevice` as `&dyn ImageStream` for legacy fallbacks.
+struct DeviceImageStreamAdapter<'a> {
+    dev: &'a dyn VirtualBlockDevice,
 }
 
-fn inspect_file_reader<R: Read>(
-    reader: &mut R,
-    expected_size: u64,
-    ext: &str,
-) -> Result<ContentInspect, String> {
-    let mut sha = Sha256::new();
-    let mut preview_sample = Vec::with_capacity(SEARCH_TEXT_BYTES_LIMIT.min(expected_size as usize + 64));
-    let mut buf = [0u8; 65536];
-    let mut remaining = expected_size;
-    loop {
-        let max_to_read = if expected_size == 0 {
-            0
-        } else {
-            buf.len().min(remaining as usize)
+impl<'a> ImageStream for DeviceImageStreamAdapter<'a> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.dev
+            .read_at(offset, buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    }
+
+    fn logical_size(&self) -> u64 {
+        self.dev.logical_size()
+    }
+
+    fn container_info(&self) -> &ContainerInfo {
+        self.dev.container_info()
+    }
+}
+
+/// Scans a single partition with timezone normalization, optional large-file hash deferral,
+/// allocation bitmap extraction, and deep NTFS artifact enrichment.
+pub fn scan_partition_with_tz(
+    stream: &dyn ImageStream,
+    bpb: &BpbMetrics,
+    partition_index: usize,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+) -> Result<FsScanOutput, String> {
+    let dev = ImageStreamDeviceAdapter { stream };
+    scan_partition_via_device(&dev, bpb, partition_index, tz, skip_hash_above_bytes)
+}
+
+/// Device-native partition scanner usable directly with `Arc<dyn VirtualBlockDevice>`.
+pub fn scan_partition_via_device(
+    dev: &dyn VirtualBlockDevice,
+    bpb: &BpbMetrics,
+    partition_index: usize,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+) -> Result<FsScanOutput, String> {
+    let kind_upper = bpb.fs_kind.to_ascii_uppercase();
+    if kind_upper == "NTFS" {
+        let mut ntfs_res =
+            scan_ntfs_streaming_full(dev, bpb, partition_index, skip_hash_above_bytes)?;
+        let deep_timeline = match analyze_and_enrich_ntfs(
+            dev,
+            bpb,
+            partition_index,
+            &mut ntfs_res.files,
+            &ntfs_res.record_timings,
+        ) {
+            Ok(deep) => {
+                ntfs_res.extra_notes.extend(deep.notes);
+                deep.timeline_events
+            }
+            Err(e) => {
+                ntfs_res
+                    .extra_notes
+                    .push(format!("NTFS 深度元数据扫描部分受限: {e}"));
+                Vec::new()
+            }
         };
-        if max_to_read == 0 {
-            break;
+        for (idx, f) in ntfs_res.files.iter_mut().enumerate() {
+            f.id = idx + 1;
         }
-        let n = reader
-            .read(&mut buf[..max_to_read])
-            .map_err(|e| format!("读取文件数据流失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buf[..n]);
-        if preview_sample.len() < SEARCH_TEXT_BYTES_LIMIT {
-            let take = (SEARCH_TEXT_BYTES_LIMIT - preview_sample.len()).min(n);
-            preview_sample.extend_from_slice(&buf[..take]);
-        }
-        remaining -= n as u64;
+        return Ok(FsScanOutput {
+            files: ntfs_res.files,
+            alloc_map: ntfs_res.alloc_map,
+            deep_timeline,
+            extra_notes: ntfs_res.extra_notes,
+        });
     }
 
-    let sha256 = hex::encode(sha.finalize());
-    let (header_hex_16, header_magic_desc, sig_mismatch, sig_mismatch_detail) =
-        analyze_magic_header(&preview_sample, ext);
-    let (strings_preview, has_visible_strings) = extract_strings_4kb(&preview_sample);
-    let hex_preview = format_hex_4kb(&preview_sample);
-    let searchable = extract_searchable_text(&preview_sample);
-    let iocs = extract_ioc_clues(&searchable);
-    let exif_gps = extract_exif_gps(&preview_sample);
+    if kind_upper == "EXFAT" {
+        let (mut files, alloc_map, extra_notes) =
+            scan_exfat_volume_full(dev, bpb, partition_index, tz, skip_hash_above_bytes)?;
+        for (idx, f) in files.iter_mut().enumerate() {
+            f.id = idx + 1;
+        }
+        return Ok(FsScanOutput {
+            files,
+            alloc_map,
+            deep_timeline: Vec::new(),
+            extra_notes,
+        });
+    }
 
-    Ok(ContentInspect {
-        sha256,
-        header_hex_16,
-        header_magic_desc,
-        sig_mismatch,
-        sig_mismatch_detail,
-        strings_preview,
-        hex_preview,
-        has_visible_strings,
-        searchable_text: searchable,
-        iocs,
-        exif_gps,
+    if matches!(kind_upper.as_str(), "EXT4" | "EXT3" | "EXT2") {
+        let start_sec = if bpb.volume_start_sector > 0 {
+            bpb.volume_start_sector
+        } else {
+            bpb.dbr_sector
+        };
+        let (mut files, alloc_map, extra_notes) =
+            scan_ext4_volume_full(dev, start_sec, partition_index, skip_hash_above_bytes)?;
+        for (idx, f) in files.iter_mut().enumerate() {
+            f.id = idx + 1;
+        }
+        return Ok(FsScanOutput {
+            files,
+            alloc_map,
+            deep_timeline: Vec::new(),
+            extra_notes,
+        });
+    }
+
+    let mut fat_res =
+        scan_fat_with_recovery_full(dev, bpb, partition_index, tz, skip_hash_above_bytes)?;
+    for (idx, f) in fat_res.files.iter_mut().enumerate() {
+        f.id = idx + 1;
+    }
+    Ok(FsScanOutput {
+        files: fat_res.files,
+        alloc_map: fat_res.alloc_map,
+        deep_timeline: Vec::new(),
+        extra_notes: fat_res.notes,
     })
 }
 
-/// 扫描指定激活引导扇区下的文件系统，返回结构化取证文件条目列表。
+/// Scans all partitions in `volume` when `volume.partitions.len() > 1` (probing FAT/NTFS/exFAT/EXT4
+/// per partition and merging files, `DiskAllocationMap`, and `deep_timeline`); for single/zero
+/// partition images, scans `volume.bpb` directly so empty-volume detection (e.g. `Format-2.vhd`) is preserved.
+pub fn scan_all_partitions_with_tz(
+    stream: &dyn ImageStream,
+    volume: &VolumeAnalysis,
+    tz: &TimezoneConfig,
+) -> Result<FsScanOutput, String> {
+    let dev = ImageStreamDeviceAdapter { stream };
+    let mut merged_files: Vec<ForensicFileEntry> = Vec::new();
+    let mut merged_alloc = DiskAllocationMap::new(512);
+    let mut merged_timeline: Vec<TimelineEvent> = Vec::new();
+    let mut merged_notes: Vec<String> = Vec::new();
+
+    // Mark MBR/GPT sector 0 metadata
+    merged_alloc.mark_byte_range(0, 512);
+
+    if volume.partitions.len() <= 1 {
+        let part_idx = volume.partitions.first().map(|p| p.index).unwrap_or(0);
+        if let Some(bpb) = volume.bpb.as_ref() {
+            let out = scan_partition_via_device(&dev, bpb, part_idx, tz, None)?;
+            return Ok(out);
+        }
+        if let Some(part) = volume.partitions.first() {
+            if let Some(exfat_bpb) = probe_exfat_bpb(&dev, part.start_sector) {
+                return scan_partition_via_device(&dev, &exfat_bpb, part.index, tz, None);
+            }
+            if probe_ext4_superblock(&dev, part.start_sector).is_some() {
+                let (mut files, alloc_map, notes) =
+                    scan_ext4_volume_full(&dev, part.start_sector, part.index, None)?;
+                for (idx, f) in files.iter_mut().enumerate() {
+                    f.id = idx + 1;
+                }
+                return Ok(FsScanOutput {
+                    files,
+                    alloc_map,
+                    deep_timeline: Vec::new(),
+                    extra_notes: notes,
+                });
+            }
+        }
+        return Err("未获得有效 BPB 参数。".to_string());
+    }
+
+    for part in &volume.partitions {
+        let active_matches_part = volume.bpb.as_ref().filter(|b| {
+            let vol_s = if b.volume_start_sector > 0 {
+                b.volume_start_sector
+            } else {
+                b.dbr_sector
+            };
+            vol_s == part.start_sector || b.dbr_sector == part.start_sector
+        });
+
+        let part_out_opt: Option<FsScanOutput> = if let Some(bpb) = active_matches_part {
+            Some(scan_partition_via_device(&dev, bpb, part.index, tz, None)?)
+        } else if let Some(bpb) = parse_bpb_at_sector(stream, part.start_sector) {
+            Some(scan_partition_via_device(&dev, &bpb, part.index, tz, None)?)
+        } else if let Some(exfat_bpb) = probe_exfat_bpb(&dev, part.start_sector) {
+            Some(scan_partition_via_device(
+                &dev,
+                &exfat_bpb,
+                part.index,
+                tz,
+                None,
+            )?)
+        } else if probe_ext4_superblock(&dev, part.start_sector).is_some() {
+            let (files, alloc_map, extra_notes) =
+                scan_ext4_volume_full(&dev, part.start_sector, part.index, None)?;
+            Some(FsScanOutput {
+                files,
+                alloc_map,
+                deep_timeline: Vec::new(),
+                extra_notes,
+            })
+        } else {
+            merged_notes.push(format!(
+                "分区 #{} (起始扇区 #{}, 类型 {}) 未识别到可挂载文件系统，已跳过。",
+                part.index, part.start_sector, part.type_desc
+            ));
+            None
+        };
+
+        if let Some(out) = part_out_opt {
+            *merged_alloc.inner_mut() |= out.alloc_map.inner();
+            merged_files.extend(out.files);
+            merged_timeline.extend(out.deep_timeline);
+            merged_notes.extend(out.extra_notes);
+        }
+    }
+
+    for (idx, f) in merged_files.iter_mut().enumerate() {
+        f.id = idx + 1;
+    }
+    for (idx, ev) in merged_timeline.iter_mut().enumerate() {
+        ev.id = (idx + 1) as u64;
+    }
+
+    Ok(FsScanOutput {
+        files: merged_files,
+        alloc_map: merged_alloc,
+        deep_timeline: merged_timeline,
+        extra_notes: merged_notes,
+    })
+}
+
+/// 扫描指定激活引导扇区下的文件系统，返回结构化取证文件条目列表（兼容旧调用签名）。
 pub fn scan_filesystem(
     stream: &dyn ImageStream,
     bpb: &BpbMetrics,
 ) -> Result<Vec<ForensicFileEntry>, String> {
-    if bpb.fs_kind == "NTFS" {
-        scan_ntfs_volume(stream, bpb)
-    } else {
-        scan_fat_volume(stream, bpb)
-    }
+    Ok(scan_partition_with_tz(stream, bpb, 0, &TimezoneConfig::default(), None)?.files)
 }
 
-#[derive(Debug, Clone)]
-struct MftNode {
-    parent_rec: u64,
-    name: String,
-}
-
-fn namespace_rank(ns: NtfsFileNamespace) -> u8 {
-    match ns {
-        NtfsFileNamespace::Win32 => 4,
-        NtfsFileNamespace::Win32AndDos => 3,
-        NtfsFileNamespace::Posix => 2,
-        NtfsFileNamespace::Dos => 1,
-    }
-}
-
-fn scan_ntfs_volume(
-    stream: &dyn ImageStream,
-    bpb: &BpbMetrics,
-) -> Result<Vec<ForensicFileEntry>, String> {
-    let base_byte = bpb.dbr_sector * SECTOR_SIZE;
-    let part_bytes = bpb
-        .total_sectors
-        .saturating_mul(bpb.bytes_per_sector as u64)
-        .max(stream.logical_size().saturating_sub(base_byte));
-    let mut slice = PartitionSlice::new(stream, base_byte, part_bytes);
-    let ntfs = Ntfs::new(&mut slice)
-        .map_err(|e| format!("挂载 NTFS 分区失败 (DBR #{}): {e}", bpb.dbr_sector))?;
-
-    let rec_size = ntfs.file_record_size() as u64;
-    let mft_rec0 = ntfs
-        .file(&mut slice, 0)
-        .map_err(|e| format!("读取 NTFS $MFT 主记录失败: {e}"))?;
-    let mut mft_data_len = rec_size * 128;
-    {
-        let mut iter = mft_rec0.attributes();
-        while let Some(Ok(item)) = iter.next(&mut slice) {
-            if let Ok(attr) = item.to_attribute() {
-                if matches!(attr.ty(), Ok(NtfsAttributeType::Data)) && attr.name_length() == 0 {
-                    mft_data_len = attr.value_length();
-                    break;
-                }
-            }
-        }
-    }
-    let total_records = (mft_data_len / rec_size.max(1)).min(65_536);
-
-    // 第一遍遍历：收集所有 MFT 记录的父节点、最优长文件名（Win32 优先于 DOS 8.3）
-    let mut tree: HashMap<u64, MftNode> = HashMap::new();
-    for rec_num in 0..total_records {
-        let Ok(file) = ntfs.file(&mut slice, rec_num) else {
-            continue;
-        };
-        let mut best: Option<(u8, u64, String)> = None;
-
-        let mut iter = file.attributes();
-        while let Some(Ok(item)) = iter.next(&mut slice) {
-            let Ok(attr) = item.to_attribute() else {
-                continue;
-            };
-            if matches!(attr.ty(), Ok(NtfsAttributeType::FileName)) {
-                if let Ok(fn_val) =
-                    attr.structured_value::<_, ntfs::structured_values::NtfsFileName>(&mut slice)
-                {
-                    let rank = namespace_rank(fn_val.namespace());
-                    let name = fn_val.name().to_string_lossy();
-                    let parent_rec = fn_val.parent_directory_reference().file_record_number();
-                    if best.as_ref().map(|b| rank > b.0).unwrap_or(true) {
-                        best = Some((rank, parent_rec, name));
-                    }
-                }
-            }
-        }
-        if let Some((_, parent_rec, name)) = best {
-            tree.insert(
-                rec_num,
-                MftNode {
-                    parent_rec,
-                    name,
-                },
-            );
-        }
-    }
-
-    let build_full_path = |rec_num: u64| -> Option<String> {
-        let node = tree.get(&rec_num)?;
-        if rec_num == 5 {
-            return Some("/".to_string());
-        }
-        let mut segs = vec![node.name.clone()];
-        let mut cur = node.parent_rec;
-        let mut seen = HashSet::new();
-        seen.insert(rec_num);
-        for _ in 0..64 {
-            if cur == 5 {
-                break;
-            }
-            if !seen.insert(cur) {
-                break;
-            }
-            if let Some(p) = tree.get(&cur) {
-                if p.name == "$Extend" {
-                    return None;
-                }
-                segs.push(p.name.clone());
-                cur = p.parent_rec;
-            } else {
-                segs.push(format!("[未链接目录_MFT#{cur}]"));
-                break;
-            }
-        }
-        segs.reverse();
-        Some(format!("/{}", segs.join("/")))
-    };
-
-    let mut entries = Vec::new();
-    let mut next_id = 1usize;
-
-    // 第二遍遍历：解析属性、时间、隐藏标志、已删除记录与全部 $DATA / ADS 备用数据流
-    for rec_num in 0..total_records {
-        // 跳过 NTFS 内核元数据记录 0..=4 与 6..=15（保留 5 号根目录检查其潜在 ADS 流）
-        if rec_num < 16 && rec_num != 5 {
-            continue;
-        }
-        let Some(base_path) = build_full_path(rec_num) else {
-            continue;
-        };
-        let Ok(file) = ntfs.file(&mut slice, rec_num) else {
-            continue;
-        };
-        let is_deleted = !file.flags().contains(NtfsFileFlags::IN_USE);
-        let is_dir = file.is_directory();
-        if base_path.starts_with("/$Extend") || base_path == "/$RmMetadata" {
-            continue;
-        }
-
-        let (mtime_utc, atime_utc, ctime_utc, is_hidden) = match file.info() {
-            Ok(info) => (
-                ntfs_time_to_utc(info.modification_time().nt_timestamp()),
-                ntfs_time_to_utc(info.access_time().nt_timestamp()),
-                ntfs_time_to_utc(info.creation_time().nt_timestamp()),
-                info.file_attributes()
-                    .contains(NtfsFileAttributeFlags::HIDDEN),
-            ),
-            Err(_) => ("-".into(), "-".into(), "-".into(), false),
-        };
-
-        // 先收集所有 $DATA 流元数据，释放迭代器后再逐流读取字节内容
-        let mut data_streams: Vec<(String, u16, u64, bool)> = Vec::new();
-        {
-            let mut iter = file.attributes();
-            while let Some(Ok(item)) = iter.next(&mut slice) {
-                let Ok(attr) = item.to_attribute() else {
-                    continue;
-                };
-                if matches!(attr.ty(), Ok(NtfsAttributeType::Data)) {
-                    let sname = attr
-                        .name()
-                        .map(|n| n.to_string_lossy())
-                        .unwrap_or_default();
-                    data_streams.push((
-                        sname,
-                        attr.instance(),
-                        attr.value_length(),
-                        attr.is_resident(),
-                    ));
-                }
-            }
-        }
-
-        // 目录仅保留命名 ADS 流；普通文件保留无名主数据流 + 所有命名 ADS 流
-        if is_dir {
-            data_streams.retain(|(sname, _, _, _)| !sname.is_empty());
-        } else if data_streams.is_empty() && !is_deleted {
-            continue;
-        }
-
-        for (sname, instance_id, val_len, is_resident) in data_streams {
-            if matches!(sname.as_str(), "$Bad" | "$J" | "$Max" | "$SDS" | "$ObjId") {
-                continue;
-            }
-            let is_ads = !sname.is_empty();
-            let full_path = if is_ads {
-                if base_path == "/" {
-                    format!("/:{sname}")
-                } else {
-                    format!("{base_path}:{sname}")
-                }
-            } else {
-                base_path.clone()
-            };
-
-            let (parent_dir, name, extension) = split_ext_and_parent(&full_path);
-
-            // 查找对应实例 ID 的 $DATA 属性并读取字节流与物理扇区定位
-            let mut stream_pos_byte: Option<u64> = None;
-            let inspect_res = {
-                let target_file = ntfs.file(&mut slice, rec_num).ok();
-                let mut found_inspect: Option<Result<ContentInspect, String>> = None;
-                if let Some(tf) = target_file {
-                    let mut raw_iter = tf.attributes();
-                    while let Some(Ok(item)) = raw_iter.next(&mut slice) {
-                        if let Ok(attr) = item.to_attribute() {
-                            if matches!(attr.ty(), Ok(NtfsAttributeType::Data))
-                                && attr.instance() == instance_id
-                            {
-                                let matched_resident = attr.is_resident();
-                                let matched_attr_pos = attr.position().value().map(|v| v.get());
-                                if let Ok(val) = attr.value(&mut slice) {
-                                    stream_pos_byte = val
-                                        .data_position()
-                                        .value()
-                                        .map(|p| p.get())
-                                        .or(matched_attr_pos);
-                                    let mut attached = val.attach(&mut slice);
-                                    found_inspect = Some(inspect_file_reader(
-                                        &mut attached,
-                                        val_len,
-                                        &extension,
-                                    ));
-                                } else if matched_resident {
-                                    stream_pos_byte = matched_attr_pos;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                found_inspect.unwrap_or_else(|| {
-                    Ok(ContentInspect {
-                        sha256: hex::encode(Sha256::digest([])),
-                        header_hex_16: "(无数据流)".to_string(),
-                        header_magic_desc: "未读取到数据流".to_string(),
-                        sig_mismatch: false,
-                        sig_mismatch_detail: String::new(),
-                        strings_preview: "(未读取到文件数据流)".to_string(),
-                        hex_preview: String::new(),
-                        has_visible_strings: false,
-                        searchable_text: String::new(),
-                        iocs: Vec::new(),
-                        exif_gps: None,
-                    })
-                })
-            }?;
-
-            let phys_sector = stream_pos_byte
-                .or_else(|| file.position().value().map(|p| p.get()))
-                .map(|off| bpb.dbr_sector + off / SECTOR_SIZE);
-            let physical_location = match phys_sector {
-                Some(sec) => {
-                    if is_resident {
-                        format!("MFT #{rec_num} (常驻扇区 #{sec})")
-                    } else {
-                        format!("MFT #{rec_num} · 扇区 #{sec}")
-                    }
-                }
-                None => format!("MFT #{rec_num}"),
-            };
-
-            let recoverability_note = if is_deleted {
-                if val_len == 0 || !inspect_res.header_hex_16.is_empty() {
-                    format!("NTFS MFT 记录 #{rec_num} 虽标记未分配（IN_USE=0），但其数据流（{val_len} B）仍可只读提取恢复。")
-                } else {
-                    format!("NTFS MFT 记录 #{rec_num} 已删除，数据区可能部分被覆盖。")
-                }
-            } else {
-                String::new()
-            };
-
-            let status_label =
-                format_status_label(is_deleted, is_hidden, is_ads, inspect_res.sig_mismatch);
-
-            entries.push(ForensicFileEntry {
-                id: next_id,
-                path: full_path,
-                parent_dir,
-                name,
-                extension,
-                size: val_len,
-                mtime_utc: mtime_utc.clone(),
-                atime_utc: atime_utc.clone(),
-                ctime_utc: ctime_utc.clone(),
-                status_label,
-                is_deleted,
-                is_hidden,
-                is_ads,
-                sig_mismatch: inspect_res.sig_mismatch,
-                sig_mismatch_detail: inspect_res.sig_mismatch_detail,
-                recoverability_note,
-                physical_location,
-                header_hex_16: inspect_res.header_hex_16,
-                header_magic_desc: inspect_res.header_magic_desc,
-                sha256: inspect_res.sha256,
-                strings_preview: inspect_res.strings_preview,
-                hex_preview: inspect_res.hex_preview,
-                has_visible_strings: inspect_res.has_visible_strings,
-                searchable_text: inspect_res.searchable_text,
-                iocs: inspect_res.iocs,
-                exif_gps: inspect_res.exif_gps,
-                tag: EvidenceTag::None,
-                fs_kind: "NTFS".to_string(),
-                part_start_sector: bpb.dbr_sector,
-                mft_record_num: Some(rec_num),
-                ads_stream_name: if sname.is_empty() { None } else { Some(sname) },
-                first_cluster: None,
-                first_sector: phys_sector,
-                ..Default::default()
-            });
-            next_id += 1;
-        }
-    }
-
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    for (idx, item) in entries.iter_mut().enumerate() {
-        item.id = idx + 1;
-    }
-    Ok(entries)
-}
-
-fn read_fat_table(stream: &dyn ImageStream, bpb: &BpbMetrics) -> Result<Vec<u8>, String> {
-    let fat1_sec = bpb
-        .fat1_sector
-        .ok_or_else(|| "缺少 FAT1 起始扇区参数。".to_string())?;
-    let fat_bytes = (bpb.sectors_per_fat as usize).saturating_mul(bpb.bytes_per_sector as usize);
-    let mut buf = vec![0u8; fat_bytes.min(64 * 1024 * 1024)];
-    let n = stream
-        .read_at(fat1_sec * SECTOR_SIZE, &mut buf)
-        .map_err(|e| format!("读取 FAT1 分配表失败: {e}"))?;
-    buf.truncate(n);
-    Ok(buf)
-}
-
-fn fat_next_cluster(fat: &[u8], fs_kind: &str, cluster: u32) -> Option<u32> {
-    match fs_kind {
-        "FAT12" => {
-            let off = (cluster as usize * 3) / 2;
-            if off + 1 >= fat.len() {
-                return None;
-            }
-            let raw = u16::from_le_bytes([fat[off], fat[off + 1]]);
-            let val = if cluster % 2 == 0 { raw & 0x0FFF } else { raw >> 4 } as u32;
-            if val == 0 || val >= 0x0FF8 {
-                None
-            } else {
-                Some(val)
-            }
-        }
-        "FAT16" => {
-            let off = cluster as usize * 2;
-            if off + 1 >= fat.len() {
-                return None;
-            }
-            let val = u16::from_le_bytes([fat[off], fat[off + 1]]) as u32;
-            if val == 0 || val >= 0xFFF8 {
-                None
-            } else {
-                Some(val)
-            }
-        }
-        _ => {
-            let off = cluster as usize * 4;
-            if off + 3 >= fat.len() {
-                return None;
-            }
-            let val = u32::from_le_bytes([fat[off], fat[off + 1], fat[off + 2], fat[off + 3]])
-                & 0x0FFF_FFFF;
-            if val == 0 || val >= 0x0FFF_FFF8 {
-                None
-            } else {
-                Some(val)
-            }
-        }
-    }
-}
-
-fn fat_cluster_entry_raw(fat: &[u8], fs_kind: &str, cluster: u32) -> u32 {
-    match fs_kind {
-        "FAT12" => {
-            let off = (cluster as usize * 3) / 2;
-            if off + 1 >= fat.len() {
-                return 0;
-            }
-            let raw = u16::from_le_bytes([fat[off], fat[off + 1]]);
-            if cluster % 2 == 0 {
-                (raw & 0x0FFF) as u32
-            } else {
-                (raw >> 4) as u32
-            }
-        }
-        "FAT16" => {
-            let off = cluster as usize * 2;
-            if off + 1 >= fat.len() {
-                return 0;
-            }
-            u16::from_le_bytes([fat[off], fat[off + 1]]) as u32
-        }
-        _ => {
-            let off = cluster as usize * 4;
-            if off + 3 >= fat.len() {
-                return 0;
-            }
-            u32::from_le_bytes([fat[off], fat[off + 1], fat[off + 2], fat[off + 3]]) & 0x0FFF_FFFF
-        }
-    }
-}
-
-fn read_fat_file_bytes(
-    stream: &dyn ImageStream,
-    bpb: &BpbMetrics,
-    fat: &[u8],
-    first_cluster: u32,
-    file_size: u64,
-    is_deleted: bool,
+/// Reads an arbitrary `[offset, offset + len)` byte window of `entry` directly via
+/// `entry.extent_blob` using $O(\log N)$ binary search without full-file allocation.
+pub fn read_entry_bytes_via_device(
+    dev: &dyn VirtualBlockDevice,
+    entry: &ForensicFileEntry,
+    offset: u64,
+    len: usize,
 ) -> Result<Vec<u8>, String> {
-    if file_size == 0 || first_cluster < 2 {
+    if len == 0 || offset >= entry.size {
         return Ok(Vec::new());
     }
-    let capped_size = (file_size as usize).min(stream.logical_size() as usize);
-    let cluster_bytes = (bpb.sectors_per_cluster as usize) * (bpb.bytes_per_sector as usize);
-    let first_entry = fat_cluster_entry_raw(fat, &bpb.fs_kind, first_cluster);
-
-    // 若为已删除文件或 FAT 首簇表项已被清空（0x0000），从首簇起始扇区按文件长度连续提取
-    if is_deleted || first_entry == 0 {
-        let Some(start_sec) = bpb.cluster_to_sector(first_cluster) else {
-            return Ok(Vec::new());
-        };
-        let start_byte = start_sec * SECTOR_SIZE;
-        let avail = stream.logical_size().saturating_sub(start_byte) as usize;
-        let to_read = capped_size.min(avail);
-        let mut out = vec![0u8; to_read];
-        let n = stream
-            .read_at(start_byte, &mut out)
-            .map_err(|e| format!("连续提取已删除文件数据区失败: {e}"))?;
-        out.truncate(n);
-        return Ok(out);
-    }
-
-    let mut out = Vec::with_capacity(capped_size);
-    let mut cur = Some(first_cluster);
-    let mut visited = HashSet::new();
-    while let Some(c) = cur {
-        if out.len() >= capped_size || !visited.insert(c) {
-            break;
+    if entry.extent_blob.is_empty() {
+        if entry.recoverability_state == "IndexSlack" {
+            return Err("该条目仅从 $I30 索引 Slack 恢复文件名与元数据，无物理数据流映射。".to_string());
         }
-        let Some(sec) = bpb.cluster_to_sector(c) else {
-            break;
-        };
-        let need = (capped_size - out.len()).min(cluster_bytes);
-        let mut buf = vec![0u8; need];
-        let n = stream
-            .read_at(sec * SECTOR_SIZE, &mut buf)
-            .map_err(|e| format!("读取簇 #{c} 数据失败: {e}"))?;
-        out.extend_from_slice(&buf[..n]);
-        cur = fat_next_cluster(fat, &bpb.fs_kind, c);
+        return Err(format!("文件 {} 缺少 extent_blob 映射信息，无法按偏移读取。", entry.path));
     }
-    Ok(out)
+    read_from_extent_blob(dev, &entry.extent_blob, entry.size, offset, len)
 }
 
-fn decode_lfn_slot(slot: &[u8]) -> String {
-    let mut code_units = Vec::with_capacity(13);
-    for range in [(1, 11), (14, 26), (28, 32)] {
-        for pair in slot[range.0..range.1].chunks_exact(2) {
-            let v = u16::from_le_bytes([pair[0], pair[1]]);
-            if v == 0x0000 || v == 0xFFFF {
-                return String::from_utf16_lossy(&code_units);
-            }
-            code_units.push(v);
-        }
-    }
-    String::from_utf16_lossy(&code_units)
-}
-
-fn decode_sfn_name(slot: &[u8], is_deleted: bool) -> String {
-    let mut raw_base = slot[0..8].to_vec();
-    if is_deleted && raw_base[0] == 0xE5 {
-        raw_base[0] = b'_';
-    }
-    let trimmed_base_len = raw_base
-        .iter()
-        .rposition(|&b| b != b' ')
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    let (base_cow, _, _) = GB18030.decode(&raw_base[..trimmed_base_len]);
-    let mut base = base_cow.into_owned();
-    if (slot[12] & 0x08) != 0 {
-        base = base.to_ascii_lowercase();
-    }
-
-    let raw_ext = &slot[8..11];
-    let trimmed_ext_len = raw_ext
-        .iter()
-        .rposition(|&b| b != b' ')
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    if trimmed_ext_len == 0 {
-        return base;
-    }
-    let (ext_cow, _, _) = GB18030.decode(&raw_ext[..trimmed_ext_len]);
-    let mut ext = ext_cow.into_owned();
-    if (slot[12] & 0x10) != 0 {
-        ext = ext.to_ascii_lowercase();
-    }
-    format!("{base}.{ext}")
-}
-
-fn sfn_checksum(sfn11: &[u8]) -> u8 {
-    sfn11
-        .iter()
-        .fold(0u8, |sum, &b| sum.rotate_right(1).wrapping_add(b))
-}
-
-fn scan_fat_dir_bytes(
-    stream: &dyn ImageStream,
-    bpb: &BpbMetrics,
-    fat: &[u8],
-    dir_bytes: &[u8],
-    parent_path: &str,
-    visited_dirs: &mut HashSet<u32>,
-    out: &mut Vec<ForensicFileEntry>,
-) -> Result<(), String> {
-    let mut active_lfn: Vec<(u8, u8, String)> = Vec::new();
-    let mut deleted_lfn: Vec<(u8, String)> = Vec::new();
-
-    for slot in dir_bytes.chunks_exact(32) {
-        let first_byte = slot[0];
-        if first_byte == 0x00 {
-            break;
-        }
-        let attr = slot[11];
-
-        // VFAT 长文件名槽位（attr == 0x0F）
-        if attr == 0x0F {
-            let seq = first_byte;
-            let cs = slot[13];
-            let piece = decode_lfn_slot(slot);
-            if seq == 0xE5 {
-                active_lfn.clear();
-                deleted_lfn.push((cs, piece));
-            } else {
-                deleted_lfn.clear();
-                if (seq & 0x40) != 0 {
-                    active_lfn.clear();
-                }
-                active_lfn.push((seq & 0x1F, cs, piece));
-            }
-            continue;
-        }
-
-        // 跳过卷标项
-        if (attr & 0x08) != 0 {
-            active_lfn.clear();
-            deleted_lfn.clear();
-            continue;
-        }
-
-        let is_deleted = first_byte == 0xE5;
-        let is_dir = (attr & 0x10) != 0;
-        let is_hidden = (attr & 0x02) != 0;
-
-        let name = if is_deleted {
-            let recovered_lfn = if let Some(&(last_cs, _)) = deleted_lfn.last() {
-                let pieces: Vec<String> = deleted_lfn
-                    .iter()
-                    .rev()
-                    .take_while(|(cs, _)| *cs == last_cs)
-                    .map(|(_, s)| s.clone())
-                    .collect();
-                // 从最后出现（最接近 SFN，序号 #1）反向拼接回最先出现的高序号槽位
-                if pieces.is_empty() {
-                    None
-                } else {
-                    Some(pieces.join(""))
-                }
-            } else {
-                None
-            };
-            active_lfn.clear();
-            deleted_lfn.clear();
-            recovered_lfn.unwrap_or_else(|| decode_sfn_name(slot, true))
-        } else {
-            let cs = sfn_checksum(&slot[0..11]);
-            let lfn_name = if !active_lfn.is_empty()
-                && active_lfn.iter().all(|(_, lcs, _)| *lcs == cs)
-            {
-                let mut sorted = active_lfn.clone();
-                sorted.sort_by_key(|(seq, _, _)| *seq);
-                Some(
-                    sorted
-                        .into_iter()
-                        .map(|(_, _, p)| p)
-                        .collect::<String>(),
-                )
-            } else {
-                None
-            };
-            active_lfn.clear();
-            deleted_lfn.clear();
-            lfn_name.unwrap_or_else(|| decode_sfn_name(slot, false))
-        };
-
-        if name == "." || name == ".." || name.trim().is_empty() {
-            continue;
-        }
-
-        let hi_cluster = if bpb.fs_kind == "FAT32" {
-            u16::from_le_bytes([slot[20], slot[21]]) as u32
-        } else {
-            0
-        };
-        let lo_cluster = u16::from_le_bytes([slot[26], slot[27]]) as u32;
-        let first_cluster = (hi_cluster << 16) | lo_cluster;
-        let file_size = u32::from_le_bytes([slot[28], slot[29], slot[30], slot[31]]) as u64;
-
-        let ctime_utc =
-            fat_dos_datetime_to_str(u16::from_le_bytes([slot[16], slot[17]]), u16::from_le_bytes([slot[14], slot[15]]));
-        let atime_utc = fat_dos_datetime_to_str(u16::from_le_bytes([slot[18], slot[19]]), 0);
-        let mtime_utc =
-            fat_dos_datetime_to_str(u16::from_le_bytes([slot[24], slot[25]]), u16::from_le_bytes([slot[22], slot[23]]));
-
-        let full_path = if parent_path == "/" {
-            format!("/{name}")
-        } else {
-            format!("{parent_path}/{name}")
-        };
-
-        if is_dir {
-            if !is_deleted && first_cluster >= 2 && visited_dirs.insert(first_cluster) {
-                let cluster_bytes =
-                    (bpb.sectors_per_cluster as usize) * (bpb.bytes_per_sector as usize);
-                let mut sub_bytes = Vec::new();
-                let mut cur = Some(first_cluster);
-                let mut loop_guard = HashSet::new();
-                while let Some(c) = cur {
-                    if !loop_guard.insert(c) || sub_bytes.len() > 8 * 1024 * 1024 {
-                        break;
-                    }
-                    if let Some(sec) = bpb.cluster_to_sector(c) {
-                        let mut chunk = vec![0u8; cluster_bytes];
-                        if let Ok(n) = stream.read_at(sec * SECTOR_SIZE, &mut chunk) {
-                            sub_bytes.extend_from_slice(&chunk[..n]);
-                        }
-                    }
-                    cur = fat_next_cluster(fat, &bpb.fs_kind, c);
-                }
-                scan_fat_dir_bytes(
-                    stream,
-                    bpb,
-                    fat,
-                    &sub_bytes,
-                    &full_path,
-                    visited_dirs,
-                    out,
-                )?;
-            }
-            continue;
-        }
-
-        let (parent_dir, disp_name, extension) = split_ext_and_parent(&full_path);
-        let data_bytes = read_fat_file_bytes(stream, bpb, fat, first_cluster, file_size, is_deleted)?;
-        let mut cursor = Cursor::new(&data_bytes);
-        let inspect = inspect_file_reader(&mut cursor, data_bytes.len() as u64, &extension)?;
-
-        let first_sector = if first_cluster >= 2 {
-            bpb.cluster_to_sector(first_cluster)
-        } else {
-            None
-        };
-        let physical_location = match first_sector {
-            Some(sec) => format!("首簇 #{first_cluster} · 扇区 #{sec}"),
-            None => "空文件 (簇 #0)".to_string(),
-        };
-
-        let recoverability_note = if is_deleted {
-            if let Some(sec) = first_sector {
-                let fat_val = fat_cluster_entry_raw(fat, &bpb.fs_kind, first_cluster);
-                if fat_val == 0 {
-                    format!("0xE5 已删除目录项，FAT 首簇 #{first_cluster}（扇区 #{sec}）未被占用，已无损连续提取 {file_size} 字节。")
-                } else {
-                    format!("0xE5 已删除目录项，首簇 #{first_cluster}（扇区 #{sec}）当前 FAT 表项非空 (0x{fat_val:X})，内容可能部分覆写。")
-                }
-            } else {
-                "0xE5 已删除空文件项。".to_string()
-            }
-        } else {
-            String::new()
-        };
-
-        let status_label = format_status_label(is_deleted, is_hidden, false, inspect.sig_mismatch);
-
-        out.push(ForensicFileEntry {
-            id: 0,
-            path: full_path,
-            parent_dir,
-            name: disp_name,
-            extension,
-            size: file_size,
-            mtime_utc,
-            atime_utc,
-            ctime_utc,
-            status_label,
-            is_deleted,
-            is_hidden,
-            is_ads: false,
-            sig_mismatch: inspect.sig_mismatch,
-            sig_mismatch_detail: inspect.sig_mismatch_detail,
-            recoverability_note,
-            physical_location,
-            header_hex_16: inspect.header_hex_16,
-            header_magic_desc: inspect.header_magic_desc,
-            sha256: inspect.sha256,
-            strings_preview: inspect.strings_preview,
-            hex_preview: inspect.hex_preview,
-            has_visible_strings: inspect.has_visible_strings,
-            searchable_text: inspect.searchable_text,
-            iocs: inspect.iocs,
-            exif_gps: inspect.exif_gps,
-            tag: EvidenceTag::None,
-            fs_kind: bpb.fs_kind.clone(),
-            part_start_sector: bpb.dbr_sector,
-            mft_record_num: None,
-            ads_stream_name: None,
-            first_cluster: if first_cluster >= 2 { Some(first_cluster) } else { None },
-            first_sector,
-            ..Default::default()
-        });
-    }
-
-    Ok(())
-}
-
-fn scan_fat_volume(
-    stream: &dyn ImageStream,
-    bpb: &BpbMetrics,
-) -> Result<Vec<ForensicFileEntry>, String> {
-    let fat = read_fat_table(stream, bpb)?;
-    let mut visited_dirs = HashSet::new();
-    let mut entries = Vec::new();
-
-    let root_bytes = if bpb.fs_kind == "FAT32" {
-        let cluster_bytes = (bpb.sectors_per_cluster as usize) * (bpb.bytes_per_sector as usize);
-        let mut buf = Vec::new();
-        let mut cur = Some(bpb.root_cluster.max(2));
-        let mut guard = HashSet::new();
-        while let Some(c) = cur {
-            if !guard.insert(c) || buf.len() > 8 * 1024 * 1024 {
-                break;
-            }
-            if let Some(sec) = bpb.cluster_to_sector(c) {
-                let mut chunk = vec![0u8; cluster_bytes];
-                if let Ok(n) = stream.read_at(sec * SECTOR_SIZE, &mut chunk) {
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-            }
-            cur = fat_next_cluster(&fat, &bpb.fs_kind, c);
-        }
-        buf
-    } else {
-        let fdt_sec = bpb
-            .fdt_sector
-            .ok_or_else(|| "缺少 FDT 根目录起始扇区参数。".to_string())?;
-        let root_len = (bpb.root_entries as usize) * 32;
-        let mut buf = vec![0u8; root_len];
-        let n = stream
-            .read_at(fdt_sec * SECTOR_SIZE, &mut buf)
-            .map_err(|e| format!("读取 FDT 根目录失败: {e}"))?;
-        buf.truncate(n);
-        buf
-    };
-
-    scan_fat_dir_bytes(
-        stream,
-        bpb,
-        &fat,
-        &root_bytes,
-        "/",
-        &mut visited_dirs,
-        &mut entries,
-    )?;
-
-    for (idx, item) in entries.iter_mut().enumerate() {
-        item.id = idx + 1;
-    }
-    Ok(entries)
-}
-
-/// 将选中文件的完整数据流从原始镜像只读提取保存到案件目录 `exports/` 子目录，
-/// 计算导出副本 SHA-256 并写入 `FILE_EXPORT` 只读审计日志。
-pub fn export_entry_copy(
-    stream: &dyn ImageStream,
-    bpb: &BpbMetrics,
-    entry: &ForensicFileEntry,
+fn prepare_export_dest(
     case_dir: &Path,
-    actor: &str,
-) -> Result<ExportRecord, String> {
+    entry: &ForensicFileEntry,
+) -> Result<(std::path::PathBuf, String), String> {
     let exports_dir = case_dir.join("exports");
     fs::create_dir_all(&exports_dir)
         .map_err(|e| format!("创建案件 exports 目录失败: {e}"))?;
@@ -1236,21 +375,56 @@ pub fn export_entry_copy(
         }
     }
 
+    Ok((dest_path, safe_base))
+}
+
+/// Streams a file entry in 64 KiB chunks from `VirtualBlockDevice` into `case_dir/exports/`
+/// so multi-GiB files export safely without OOM.
+pub fn export_entry_copy_from_device(
+    dev: &dyn VirtualBlockDevice,
+    bpb: &BpbMetrics,
+    entry: &ForensicFileEntry,
+    case_dir: &Path,
+    actor: &str,
+) -> Result<ExportRecord, String> {
+    let (dest_path, safe_base) = prepare_export_dest(case_dir, entry)?;
     let mut out_file =
         File::create(&dest_path).map_err(|e| format!("创建导出副本失败: {e}"))?;
     let mut sha = Sha256::new();
     let mut written: u64 = 0;
 
-    if entry.fs_kind == "NTFS" {
+    if !entry.extent_blob.is_empty() {
+        let runs = decode_extents(&entry.extent_blob)?;
+        let mut offset = 0u64;
+        while offset < entry.size {
+            let step = (entry.size - offset).min(EXPORT_STREAM_CHUNK as u64) as usize;
+            let chunk = read_from_runs(dev, &runs, entry.size, offset, step)?;
+            if chunk.is_empty() {
+                break;
+            }
+            out_file
+                .write_all(&chunk)
+                .map_err(|e| format!("写入导出文件失败: {e}"))?;
+            sha.update(&chunk);
+            written += chunk.len() as u64;
+            offset += chunk.len() as u64;
+        }
+    } else if entry.size > 0 && entry.fs_kind == "NTFS" {
         let rec_num = entry
             .mft_record_num
             .ok_or_else(|| "NTFS 文件缺少 MFT 记录编号，无法导出。".to_string())?;
-        let base_byte = bpb.dbr_sector * SECTOR_SIZE;
+        let vol_start = if bpb.volume_start_sector > 0 {
+            bpb.volume_start_sector
+        } else {
+            bpb.dbr_sector
+        };
+        let stream_adapter = DeviceImageStreamAdapter { dev };
+        let base_byte = vol_start * SECTOR_SIZE;
         let part_bytes = bpb
             .total_sectors
-            .saturating_mul(bpb.bytes_per_sector as u64)
-            .max(stream.logical_size().saturating_sub(base_byte));
-        let mut slice = PartitionSlice::new(stream, base_byte, part_bytes);
+            .saturating_mul(bpb.bytes_per_sector.max(512) as u64)
+            .max(dev.logical_size().saturating_sub(base_byte));
+        let mut slice = PartitionSlice::new(&stream_adapter, base_byte, part_bytes);
         let ntfs = Ntfs::new(&mut slice)
             .map_err(|e| format!("重新挂载 NTFS 提取数据流失败: {e}"))?;
         let tf = ntfs
@@ -1274,7 +448,7 @@ pub fn export_entry_copy(
                         .value(&mut slice)
                         .map_err(|e| format!("定位 $DATA 数据值失败: {e}"))?;
                     let mut attached = val.attach(&mut slice);
-                    let mut buf = [0u8; 65536];
+                    let mut buf = [0u8; EXPORT_STREAM_CHUNK];
                     loop {
                         let n = attached
                             .read(&mut buf)
@@ -1296,18 +470,25 @@ pub fn export_entry_copy(
         if !found {
             return Err(format!("未找到 MFT #{rec_num} 的 $DATA 流 ({sname})。"));
         }
-    } else {
-        let fat = read_fat_table(stream, bpb)?;
-        let bytes = if let Some(fc) = entry.first_cluster {
-            read_fat_file_bytes(stream, bpb, &fat, fc, entry.size, entry.is_deleted)?
-        } else {
-            Vec::new()
-        };
-        out_file
-            .write_all(&bytes)
-            .map_err(|e| format!("写入 FAT 导出文件失败: {e}"))?;
-        sha.update(&bytes);
-        written = bytes.len() as u64;
+    } else if entry.size > 0 {
+        if let Some(first_sec) = entry.first_sector {
+            let start_byte = first_sec * SECTOR_SIZE;
+            let mut offset = 0u64;
+            let mut buf = vec![0u8; EXPORT_STREAM_CHUNK];
+            while offset < entry.size {
+                let step = (entry.size - offset).min(EXPORT_STREAM_CHUNK as u64) as usize;
+                let n = dev.read_at(start_byte + offset, &mut buf[..step])?;
+                if n == 0 {
+                    break;
+                }
+                out_file
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("写入导出文件失败: {e}"))?;
+                sha.update(&buf[..n]);
+                written += n as u64;
+                offset += n as u64;
+            }
+        }
     }
 
     out_file
@@ -1338,4 +519,254 @@ pub fn export_entry_copy(
         sha256,
         exported_at_utc: Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
     })
+}
+
+/// 将选中文件的完整数据流从原始镜像只读提取保存到案件目录 `exports/` 子目录，
+/// 计算导出副本 SHA-256 并写入 `FILE_EXPORT` 只读审计日志。
+pub fn export_entry_copy(
+    stream: &dyn ImageStream,
+    bpb: &BpbMetrics,
+    entry: &ForensicFileEntry,
+    case_dir: &Path,
+    actor: &str,
+) -> Result<ExportRecord, String> {
+    let dev = ImageStreamDeviceAdapter { stream };
+    export_entry_copy_from_device(&dev, bpb, entry, case_dir, actor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{encode_extents, PartitionInfo, SPARSE_EXTENT_DISK_OFFSET};
+    use tempfile::TempDir;
+
+    struct MemDev {
+        data: Vec<u8>,
+        info: ContainerInfo,
+    }
+    impl VirtualBlockDevice for MemDev {
+        fn logical_size(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn container_info(&self) -> &ContainerInfo {
+            &self.info
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+            if offset >= self.data.len() as u64 {
+                return Ok(0);
+            }
+            let n = ((self.data.len() as u64) - offset).min(buf.len() as u64) as usize;
+            buf[..n].copy_from_slice(&self.data[offset as usize..offset as usize + n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn probe_tsk_status_uses_pure_rust_without_shell() {
+        let status = probe_tsk_status();
+        assert!(status.contains("纯 Rust"));
+        assert!(status.contains("Zero-Shell"));
+    }
+
+    #[test]
+    fn extent_arbitrary_offset_read_and_streaming_export_64k_chunks() {
+        let tmp = TempDir::new().unwrap();
+        let case_dir = tmp.path().join("case");
+        fs::create_dir_all(&case_dir).unwrap();
+
+        let mut disk = vec![0u8; 256 * 1024];
+        // Fragment 1: logical [0..70_000) at disk 16_384
+        for i in 0..70_000 {
+            disk[16_384 + i] = (i % 251) as u8;
+        }
+        // Fragment 2: logical [70_000..74_096) sparse zeroes
+        // Fragment 3: logical [74_096..140_000) at disk 120_000
+        for i in 0..65_904 {
+            disk[120_000 + i] = ((i + 7) % 251) as u8;
+        }
+
+        let runs = vec![
+            (0u64, 16_384u64, 70_000u64),
+            (70_000u64, SPARSE_EXTENT_DISK_OFFSET, 4_096u64),
+            (74_096u64, 120_000u64, 65_904u64),
+        ];
+        let entry = ForensicFileEntry {
+            id: 1,
+            path: "/big_fragmented.bin".to_string(),
+            parent_dir: "/".to_string(),
+            name: "big_fragmented.bin".to_string(),
+            extension: "bin".to_string(),
+            size: 140_000,
+            extent_blob: encode_extents(&runs),
+            fs_kind: "FAT32".to_string(),
+            ..Default::default()
+        };
+
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+
+        // Arbitrary offset read straddling fragment 1 -> sparse gap -> fragment 3
+        let slice = read_entry_bytes_via_device(&dev, &entry, 69_990, 4120).unwrap();
+        assert_eq!(slice.len(), 4120);
+        assert_eq!(slice[0], (69_990 % 251) as u8);
+        assert!(slice[10..10 + 4096].iter().all(|&b| b == 0));
+        assert_eq!(slice[10 + 4096], (7 % 251) as u8);
+
+        // Streaming 64 KiB export
+        let bpb = BpbMetrics::default();
+        let rec = export_entry_copy_from_device(&dev, &bpb, &entry, &case_dir, "tester").unwrap();
+        assert_eq!(rec.size_bytes, 140_000);
+        let exported = fs::read(&rec.export_abs_path).unwrap();
+        assert_eq!(exported.len(), 140_000);
+        assert_eq!(hex::encode(Sha256::digest(&exported)), rec.sha256);
+    }
+
+    #[test]
+    fn multi_partition_scan_merges_fat16_and_ext4_with_alloc_map() {
+        let mut disk = vec![0u8; 512 * 512]; // 256 KiB
+        // Partition 1 at sector 2: FAT16
+        let p1_sec = 2usize;
+        let dbr = &mut disk[p1_sec * 512..(p1_sec + 1) * 512];
+        dbr[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        dbr[11..13].copy_from_slice(&512u16.to_le_bytes());
+        dbr[13] = 1; // 1 sec/cluster
+        dbr[14..16].copy_from_slice(&1u16.to_le_bytes());
+        dbr[16] = 1;
+        dbr[17..19].copy_from_slice(&16u16.to_le_bytes());
+        dbr[19..21].copy_from_slice(&100u16.to_le_bytes());
+        dbr[21] = 0xF8;
+        dbr[22..24].copy_from_slice(&1u16.to_le_bytes());
+        dbr[0x26] = 0x29;
+        dbr[0x36..0x39].copy_from_slice(b"FAT");
+        dbr[510] = 0x55;
+        dbr[511] = 0xAA;
+        // FAT1 at sector 3, FDT at sector 4 (16*32=512B), data_start at sector 5
+        disk[3 * 512..3 * 512 + 6].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        disk[5 * 512..5 * 512 + 9].copy_from_slice(b"part1_fat");
+        let fdt = &mut disk[4 * 512..4 * 512 + 32];
+        fdt[0..11].copy_from_slice(b"P1      TXT");
+        fdt[11] = 0x20;
+        fdt[26..28].copy_from_slice(&2u16.to_le_bytes());
+        fdt[28..32].copy_from_slice(&9u32.to_le_bytes());
+
+        // Partition 2 at sector 128 (64 KiB offset): minimal EXT4 with 1024 B blocks
+        let p2_sec = 128usize;
+        let p2_off = p2_sec * 512;
+        let bs = 1024usize;
+        let sb = &mut disk[p2_off + 1024..p2_off + 2048];
+        sb[0x00..0x04].copy_from_slice(&16u32.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // first_data_block=1 for 1K blocks
+        sb[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes()); // 1024 B blocks
+        sb[0x20..0x24].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x28..0x2C].copy_from_slice(&16u32.to_le_bytes());
+        sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes());
+        sb[0x58..0x5A].copy_from_slice(&128u16.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&0x0040u32.to_le_bytes());
+
+        // BGDT at block 2 (p2_off + 2048): block_bitmap=3, inode_bitmap=4, inode_table=5
+        disk[p2_off + 2 * bs..p2_off + 2 * bs + 4].copy_from_slice(&3u32.to_le_bytes());
+        disk[p2_off + 2 * bs + 4..p2_off + 2 * bs + 8].copy_from_slice(&4u32.to_le_bytes());
+        disk[p2_off + 2 * bs + 8..p2_off + 2 * bs + 12].copy_from_slice(&5u32.to_le_bytes());
+        disk[p2_off + 3 * bs] = 0xFF;
+
+        // Root inode #2 at block 5 + 128 -> dir block 10
+        let i2_off = p2_off + 5 * bs + 128;
+        disk[i2_off..i2_off + 2].copy_from_slice(&0x4000u16.to_le_bytes());
+        disk[i2_off + 4..i2_off + 8].copy_from_slice(&(bs as u32).to_le_bytes());
+        disk[i2_off + 0x1A..i2_off + 0x1C].copy_from_slice(&2u16.to_le_bytes());
+        disk[i2_off + 0x20..i2_off + 0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+        disk[i2_off + 0x28..i2_off + 0x2A].copy_from_slice(&0xF30Au16.to_le_bytes());
+        disk[i2_off + 0x2A..i2_off + 0x2C].copy_from_slice(&1u16.to_le_bytes());
+        disk[i2_off + 0x34..i2_off + 0x38].copy_from_slice(&0u32.to_le_bytes());
+        disk[i2_off + 0x38..i2_off + 0x3A].copy_from_slice(&1u16.to_le_bytes());
+        disk[i2_off + 0x3C..i2_off + 0x40].copy_from_slice(&10u32.to_le_bytes());
+
+        // File inode #12 -> block 11
+        let i12_off = p2_off + 5 * bs + 11 * 128;
+        disk[i12_off..i12_off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+        disk[i12_off + 4..i12_off + 8].copy_from_slice(&10u32.to_le_bytes());
+        disk[i12_off + 0x1A..i12_off + 0x1C].copy_from_slice(&1u16.to_le_bytes());
+        disk[i12_off + 0x20..i12_off + 0x24].copy_from_slice(&0x0008_0000u32.to_le_bytes());
+        disk[i12_off + 0x28..i12_off + 0x2A].copy_from_slice(&0xF30Au16.to_le_bytes());
+        disk[i12_off + 0x2A..i12_off + 0x2C].copy_from_slice(&1u16.to_le_bytes());
+        disk[i12_off + 0x38..i12_off + 0x3A].copy_from_slice(&1u16.to_le_bytes());
+        disk[i12_off + 0x3C..i12_off + 0x40].copy_from_slice(&11u32.to_le_bytes());
+        disk[p2_off + 11 * bs..p2_off + 11 * bs + 10].copy_from_slice(b"part2_ext4");
+
+        // Dir block 10
+        let d10 = &mut disk[p2_off + 10 * bs..p2_off + 11 * bs];
+        d10[0..4].copy_from_slice(&12u32.to_le_bytes());
+        d10[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+        d10[6] = 6;
+        d10[7] = 1;
+        d10[8..14].copy_from_slice(b"p2.txt");
+
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+        let stream = DeviceImageStreamAdapter { dev: &dev };
+        let bpb1 = parse_bpb_at_sector(&stream, p1_sec as u64).unwrap();
+        let vol = VolumeAnalysis {
+            container: dev.info.clone(),
+            sector0_sig_wiped: false,
+            empty_volume_detected: false,
+            has_boot_anomaly: false,
+            anomaly_message: String::new(),
+            partitions: vec![
+                PartitionInfo {
+                    index: 1,
+                    start_sector: p1_sec as u64,
+                    sector_count: 100,
+                    type_desc: "FAT16".to_string(),
+                    bootable: true,
+                },
+                PartitionInfo {
+                    index: 2,
+                    start_sector: p2_sec as u64,
+                    sector_count: 256,
+                    type_desc: "EXT4".to_string(),
+                    bootable: false,
+                },
+            ],
+            candidate_dbrs: Vec::new(),
+            active_dbr_sector: p1_sec as u64,
+            bpb: Some(bpb1),
+            sector_segments: Vec::new(),
+            struct_params: Vec::new(),
+            tsk_status: probe_tsk_status(),
+        };
+
+        let merged = scan_all_partitions_with_tz(&stream, &vol, &TimezoneConfig::default()).unwrap();
+        assert_eq!(merged.files.len(), 2);
+        assert!(merged.files.iter().any(|f| f.name == "P1.TXT" && f.partition_index == 1));
+        assert!(merged.files.iter().any(|f| f.name == "p2.txt" && f.partition_index == 2));
+        assert!(merged.alloc_map.is_byte_allocated(5 * 512));
+        assert!(merged.alloc_map.is_byte_allocated((p2_off + 11 * bs) as u64));
+
+        // Verify skip_hash_above_bytes defers large-file hashing to "Pending" without OOM
+        let bpb_p1 = vol.bpb.as_ref().unwrap();
+        let deferred = scan_partition_with_tz(
+            &stream,
+            bpb_p1,
+            1,
+            &TimezoneConfig::default(),
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(deferred.files[0].sha256, "Pending");
+        assert!(deferred.files[0].blake3.is_none());
+    }
 }

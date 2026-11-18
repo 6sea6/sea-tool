@@ -1,8 +1,10 @@
 //! 案件工作区纯文本存储与物理隔离守护模块
-//! 负责工作目录管理、001 三位递增建案、case_meta.json / manifest.json 读写，
-//! 以及加载证据源前的规范化绝对路径物理隔离校验。
+//! 负责工作目录管理、001 三位递增建案、case_meta.json 读写、
+//! SQLite WAL (`case_index.db`) 索引桥接（兼顾旧版 manifest.json 只读回退），
+//! 以及加载证据源前的规范化绝对路径、原始设备、NTFS ADS 与根白名单物理隔离校验。
 
 use crate::audit_logger::{append_log, AuditStatus};
+use crate::case_sqlite::{CaseSqliteStore, FileQueryFilter};
 use crate::types::{EvidenceTag, ForensicFileEntry, VolumeAnalysis};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -94,7 +96,8 @@ pub fn save_config(config_path: &Path, cfg: &AppConfig) -> Result<(), String> {
             fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
     }
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化 config.json 失败: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化 config.json 失败: {e}"))?;
     fs::write(config_path, json).map_err(|e| format!("写入 config.json 失败: {e}"))
 }
 
@@ -127,7 +130,11 @@ pub fn next_case_sequence(workspace_root: &Path) -> u32 {
         let name_str = name.to_string_lossy();
         let prefix: String = name_str.chars().take(3).collect();
         if prefix.len() == 3 && prefix.chars().all(|c| c.is_ascii_digit()) {
-            let rest_ok = name_str.chars().nth(3).map(|c| c == '-' || c == '_').unwrap_or(true);
+            let rest_ok = name_str
+                .chars()
+                .nth(3)
+                .map(|c| c == '-' || c == '_')
+                .unwrap_or(true);
             if rest_ok {
                 if let Ok(n) = prefix.parse::<u32>() {
                     max_seq = max_seq.max(n);
@@ -234,14 +241,40 @@ pub fn load_case_meta(case_dir: &Path) -> Result<CaseMeta, String> {
     Ok(meta)
 }
 
+/// 将案件卷结构与文件索引写入 SQLite WAL (`case_index.db`)，禁止生成膨胀的 `manifest.json`。
 pub fn save_manifest(case_dir: &Path, cache: &ManifestCache) -> Result<(), String> {
-    let path = case_dir.join("manifest.json");
-    let json = serde_json::to_string_pretty(cache)
-        .map_err(|e| format!("序列化 manifest.json 失败: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("写入 manifest.json 失败: {e}"))
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    store.replace_case_index(
+        cache.dbr_sector,
+        &cache.volume,
+        &cache.files,
+        &[],
+        &[],
+        &[],
+    )?;
+    Ok(())
 }
 
+/// 优先从 `case_index.db` 读取卷结构与文件列表；若 `.db` 不存在则兼容回退读取旧版 `manifest.json`。
 pub fn load_manifest(case_dir: &Path) -> Result<Option<ManifestCache>, String> {
+    let db_path = case_dir.join("case_index.db");
+    if db_path.is_file() {
+        let store = CaseSqliteStore::open_or_create(case_dir)?;
+        if let Some((dbr_sector, _epoch, volume)) = store.load_volume_state()? {
+            let files = store.query_files_page(
+                &FileQueryFilter::default(),
+                0,
+                usize::MAX,
+                None,
+            )?;
+            return Ok(Some(ManifestCache {
+                dbr_sector,
+                volume,
+                files,
+            }));
+        }
+    }
+
     let path = case_dir.join("manifest.json");
     if !path.exists() {
         return Ok(None);
@@ -252,21 +285,35 @@ pub fn load_manifest(case_dir: &Path) -> Result<Option<ManifestCache>, String> {
     Ok(Some(cache))
 }
 
+/// 更新指定文件 ID 的证据标记：优先更新 `case_index.db`，不存在 `.db` 时兼容更新 `manifest.json`。
 pub fn update_manifest_tag(
     case_dir: &Path,
     file_id: usize,
     tag: EvidenceTag,
 ) -> Result<(), String> {
-    if let Some(mut cache) = load_manifest(case_dir)? {
+    let db_path = case_dir.join("case_index.db");
+    if db_path.is_file() {
+        let store = CaseSqliteStore::open_or_create(case_dir)?;
+        let _ = store.update_file_tag(file_id, tag)?;
+        return Ok(());
+    }
+
+    let path = case_dir.join("manifest.json");
+    if path.is_file() {
+        let raw = fs::read_to_string(&path).map_err(|e| format!("读取 manifest.json 失败: {e}"))?;
+        let mut cache: ManifestCache =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 manifest.json 失败: {e}"))?;
         if let Some(entry) = cache.files.iter_mut().find(|f| f.id == file_id) {
             entry.tag = tag;
-            save_manifest(case_dir, &cache)?;
+            let json = serde_json::to_string_pretty(&cache)
+                .map_err(|e| format!("序列化 manifest.json 失败: {e}"))?;
+            fs::write(&path, json).map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
         }
     }
     Ok(())
 }
 
-/// 将 Windows `\\?\` 前缀剥离并尽量规范化为绝对路径（存在部分通过 canonicalize 解析符号链接与 subst）。
+/// 将 Windows `\\?\` 前缀剥离并尽量规范化为绝对路径（存在部分通过 canonicalize 解析符号链接与 Junction）。
 pub fn normalize_existing_path(path: &Path) -> PathBuf {
     let resolved = match fs::canonicalize(path) {
         Ok(p) => p,
@@ -335,12 +382,107 @@ fn path_components_normalized(path: &Path) -> Vec<String> {
     parts
 }
 
+fn is_raw_windows_device_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    if norm.starts_with(r"\\.\") {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        if rest.starts_with("physicaldrive")
+            || rest.starts_with("harddisk")
+            || rest.starts_with("cdrom")
+            || rest.starts_with("tape")
+            || rest.starts_with("volume{")
+            || rest.starts_with("globalroot")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_host_ads_or_invalid_colon(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let after_verbatim = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"//?/UNC/"))
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .or_else(|| trimmed.strip_prefix(r"//?/"))
+        .unwrap_or(trimmed);
+
+    let bytes = after_verbatim.as_bytes();
+    let start_scan = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    after_verbatim[start_scan..].contains(':')
+}
+
+fn split_allow_roots(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for semi_part in raw.split(';') {
+        let s = semi_part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let mut start = 0usize;
+        let bytes = s.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b':' {
+                let seg_len = idx.saturating_sub(start);
+                let is_drive_colon =
+                    seg_len == 1 && bytes[start].is_ascii_alphabetic();
+                if !is_drive_colon {
+                    let piece = s[start..idx].trim();
+                    if !piece.is_empty() {
+                        out.push(piece.to_string());
+                    }
+                    start = idx + 1;
+                }
+            }
+        }
+        let tail = s[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail.to_string());
+        }
+    }
+    out
+}
+
 /// 案件与原始镜像物理隔离校验（合规红线 #3）：
-/// 在加载任何源镜像之前校验其规范化绝对路径，若源镜像落在当前案件目录或其任意子目录内，
-/// 立即阻断加载并返回错误，由调用方写入 `ISOLATION_BLOCK` (`BLOCKED`) 审计日志。
+/// 1. 阻断 `\\.\` / `\\?\PhysicalDrive` 等原始设备路径；
+/// 2. 阻断包含宿主机 NTFS ADS 流（非盘符 `:`）的证据路径；
+/// 3. 解析符号链接 / Junction (`fs::canonicalize`) 后校验不得落入案件目录或其任意子目录；
+/// 4. 若设置环境变量 `SEATOOL_ALLOW_EVIDENCE_ROOTS`，校验必须落入白名单根目录内。
 pub fn check_physical_isolation(case_dir: &Path, evidence_path: &Path) -> Result<(), String> {
+    let raw_str = evidence_path.to_string_lossy();
+    if raw_str.trim().is_empty() {
+        return Err("物理隔离阻断：原始证据路径为空。".to_string());
+    }
+    if is_raw_windows_device_path(&raw_str) {
+        return Err(format!(
+            "物理隔离阻断：禁止直接打开裸物理设备路径 ({})！",
+            evidence_path.display()
+        ));
+    }
+    if has_host_ads_or_invalid_colon(&raw_str) {
+        return Err(format!(
+            "物理隔离阻断：禁止加载含宿主机 NTFS ADS 流或非法冒号的路径 ({})！",
+            evidence_path.display()
+        ));
+    }
+
     let canon_case = normalize_existing_path(case_dir);
     let canon_evidence = normalize_existing_path(evidence_path);
+
+    let ev_norm_str = canon_evidence.to_string_lossy();
+    if is_raw_windows_device_path(&ev_norm_str) || has_host_ads_or_invalid_colon(&ev_norm_str) {
+        return Err(format!(
+            "物理隔离阻断：规范化后的证据路径 ({}) 存在非法设备或 ADS 冒号。",
+            canon_evidence.display()
+        ));
+    }
 
     let case_parts = path_components_normalized(&canon_case);
     let ev_parts = path_components_normalized(&canon_evidence);
@@ -355,6 +497,56 @@ pub fn check_physical_isolation(case_dir: &Path, evidence_path: &Path) -> Result
             canon_case.display()
         ));
     }
+
+    // Dangling symlink fallback: if evidence_path itself is a symlink whose target cannot be
+    // canonicalized yet points inside case_dir, block it as well.
+    if let Ok(meta) = fs::symlink_metadata(evidence_path) {
+        if meta.file_type().is_symlink() {
+            if let Ok(link_target) = fs::read_link(evidence_path) {
+                let resolved = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    evidence_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+                let target_parts = path_components_normalized(&normalize_existing_path(&resolved));
+                if !case_parts.is_empty()
+                    && target_parts.len() >= case_parts.len()
+                    && target_parts[..case_parts.len()] == case_parts[..]
+                {
+                    return Err(format!(
+                        "物理隔离阻断：符号链接证据路径 ({}) 指向当前案件隔离目录 ({}) 内部，禁止加载！",
+                        evidence_path.display(),
+                        canon_case.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Ok(roots_env) = std::env::var("SEATOOL_ALLOW_EVIDENCE_ROOTS") {
+        let trimmed = roots_env.trim();
+        if !trimmed.is_empty() {
+            let roots = split_allow_roots(trimmed);
+            let allowed = !roots.is_empty()
+                && roots.iter().any(|root| {
+                    let canon_root = normalize_existing_path(Path::new(root));
+                    let root_parts = path_components_normalized(&canon_root);
+                    !root_parts.is_empty()
+                        && ev_parts.len() >= root_parts.len()
+                        && ev_parts[..root_parts.len()] == root_parts[..]
+                });
+            if !allowed {
+                return Err(format!(
+                    "物理隔离阻断：原始证据文件 ({}) 未落在 SEATOOL_ALLOW_EVIDENCE_ROOTS 允许的根目录白名单内！",
+                    canon_evidence.display()
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -412,7 +604,8 @@ pub fn list_cases(
             }
         }
 
-        let has_manifest = dir_path.join("manifest.json").is_file();
+        let has_manifest =
+            dir_path.join("case_index.db").is_file() || dir_path.join("manifest.json").is_file();
         list.push((
             meta.case_seq,
             CaseSummary {
@@ -438,4 +631,131 @@ fn parse_utc_str(s: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
     let trimmed = s.trim().trim_end_matches("UTC").trim();
     chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
         .map(|naive| naive.and_utc())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ContainerInfo;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn physical_isolation_blocks_devices_ads_and_whitelist_mismatch() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("WS");
+        let meta = create_case(&ws, "隔离测试", "alice").unwrap();
+        let case_dir = Path::new(&meta.case_dir);
+
+        // 1. Raw device path blocked
+        assert!(check_physical_isolation(case_dir, Path::new(r"\\.\PhysicalDrive0")).is_err());
+        assert!(check_physical_isolation(case_dir, Path::new(r"\\?\PhysicalDrive1")).is_err());
+
+        // 2. Host NTFS ADS path blocked
+        assert!(
+            check_physical_isolation(case_dir, Path::new(r"D:\auto\disk.vhd:Zone.Identifier"))
+                .is_err()
+        );
+        assert!(check_physical_isolation(case_dir, Path::new("disk.dd:stream")).is_err());
+
+        // 3. Inside case directory blocked
+        let inside = case_dir.join("exports").join("leak.vhd");
+        assert!(check_physical_isolation(case_dir, &inside).is_err());
+
+        // 4. Outside case directory allowed when no whitelist set
+        std::env::remove_var("SEATOOL_ALLOW_EVIDENCE_ROOTS");
+        let allowed_root = tmp.path().join("EV_ROOT");
+        fs::create_dir_all(&allowed_root).unwrap();
+        let valid_ev = allowed_root.join("sample.vhd");
+        fs::write(&valid_ev, b"test").unwrap();
+        assert!(check_physical_isolation(case_dir, &valid_ev).is_ok());
+
+        // 5. Whitelist enforced when SEATOOL_ALLOW_EVIDENCE_ROOTS is set
+        let other_root = tmp.path().join("OTHER_ROOT");
+        fs::create_dir_all(&other_root).unwrap();
+        let ev_env = format!("{};{}", other_root.display(), tmp.path().join("NOPE").display());
+        std::env::set_var("SEATOOL_ALLOW_EVIDENCE_ROOTS", &ev_env);
+        let denied = check_physical_isolation(case_dir, &valid_ev);
+        assert!(denied.is_err());
+
+        let allowed_env = format!("{};{}", other_root.display(), allowed_root.display());
+        std::env::set_var("SEATOOL_ALLOW_EVIDENCE_ROOTS", &allowed_env);
+        assert!(check_physical_isolation(case_dir, &valid_ev).is_ok());
+
+        std::env::remove_var("SEATOOL_ALLOW_EVIDENCE_ROOTS");
+    }
+
+    #[test]
+    fn manifest_bridge_writes_sqlite_without_manifest_json_and_falls_back_to_legacy() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("WS");
+        let meta = create_case(&ws, "SqliteBridge", "alice").unwrap();
+        let case_dir = Path::new(&meta.case_dir);
+
+        let vol = VolumeAnalysis {
+            container: ContainerInfo {
+                format_name: "RAW (.dd)".to_string(),
+                logical_size: 4096,
+                ..Default::default()
+            },
+            sector0_sig_wiped: false,
+            empty_volume_detected: false,
+            has_boot_anomaly: false,
+            anomaly_message: String::new(),
+            partitions: Vec::new(),
+            candidate_dbrs: Vec::new(),
+            active_dbr_sector: 0,
+            bpb: None,
+            sector_segments: Vec::new(),
+            struct_params: Vec::new(),
+            tsk_status: "Pure Rust".to_string(),
+        };
+        let entry = ForensicFileEntry {
+            id: 1,
+            path: "/secret.txt".to_string(),
+            parent_dir: "/".to_string(),
+            name: "secret.txt".to_string(),
+            extension: "txt".to_string(),
+            size: 42,
+            ..Default::default()
+        };
+
+        save_manifest(
+            case_dir,
+            &ManifestCache {
+                dbr_sector: 0,
+                volume: vol.clone(),
+                files: vec![entry.clone()],
+            },
+        )
+        .unwrap();
+
+        assert!(case_dir.join("case_index.db").is_file());
+        assert!(!case_dir.join("manifest.json").exists());
+
+        update_manifest_tag(case_dir, 1, EvidenceTag::Bookmark).unwrap();
+        let loaded = load_manifest(case_dir).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files[0].tag, EvidenceTag::Bookmark);
+
+        // Verify legacy manifest.json fallback when case_index.db is absent
+        let legacy_dir = tmp.path().join("LEGACY_CASE");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_cache = ManifestCache {
+            dbr_sector: 63,
+            volume: vol,
+            files: vec![entry],
+        };
+        fs::write(
+            legacy_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&legacy_cache).unwrap(),
+        )
+        .unwrap();
+        let legacy_loaded = load_manifest(&legacy_dir).unwrap().unwrap();
+        assert_eq!(legacy_loaded.dbr_sector, 63);
+        assert_eq!(legacy_loaded.files[0].name, "secret.txt");
+    }
 }
