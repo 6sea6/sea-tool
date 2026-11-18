@@ -5,6 +5,7 @@ import {
     SecondaryButton,
     FilterPill,
     ToggleButton,
+    ReadOnlyBadge,
 } from "theme_widgets.slint";
 
 export struct FileRowItem {
@@ -22,6 +23,36 @@ export struct IocItem {
     value: string,
 }
 
+export struct CarvedRowItem {
+    id: int,
+    signature-kind: string,
+    offset-text: string,
+    sector-text: string,
+    size-text: string,
+    completeness: string,
+    sha256-prefix: string,
+    note: string,
+}
+
+export struct TimelineRowItem {
+    id: int,
+    timestamp-utc: string,
+    source: string,
+    macb: string,
+    subject: string,
+    event-type: string,
+    detail: string,
+    is-suspect: bool,
+}
+
+export struct TimelineBurstBucketItem {
+    label: string,
+    count: int,
+    z-score-text: string,
+    bar-ratio: float,
+    is-anomaly: bool,
+}
+
 export component StageFiles inherits Rectangle {
     in property <int> count-all: 0;
     in property <int> count-ioc: 0;
@@ -30,6 +61,14 @@ export component StageFiles inherits Rectangle {
     in property <int> count-ads: 0;
     in property <int> count-mismatch: 0;
     in property <int> count-tagged: 0;
+
+    // 0: 文件列表, 1: 雕复残留, 2: 超级时间线
+    in-out property <int> files-subview: 0;
+    in property <string> timezone-badge: "UTC+08:00 (Default) -> UTC";
+    in property <[CarvedRowItem]> carved-rows: [];
+    in property <[TimelineRowItem]> timeline-rows: [];
+    in property <[TimelineBurstBucketItem]> timeline-bursts: [];
+    in property <string> timeline-burst-summary: "";
 
     // 0: 全部, 1: 敏感线索, 2: 已删除, 3: 隐藏, 4: ADS流, 5: 签名不符, 6: 已标记
     in-out property <int> active-pill: 0;
@@ -53,6 +92,9 @@ export component StageFiles inherits Rectangle {
     in-out property <bool> show-hex-mode: false; // 默认 false => Strings 置前默认激活
     in property <string> sel-strings-text: "";
     in property <string> sel-hex-text: "";
+    in property <string> preview-window-label: "0x00000000..0x00001000 / 0 B";
+    in property <bool> can-prev-window: false;
+    in property <bool> can-next-window: false;
     in property <[IocItem]> sel-iocs: [];
     in property <string> sel-mismatch-alert: "";
     in property <string> sel-deleted-alert: "";
@@ -65,17 +107,19 @@ export component StageFiles inherits Rectangle {
     callback file-row-clicked(int);
     callback tag-changed(int);
     callback export-copy-clicked();
+    callback prev-window-clicked();
+    callback next-window-clicked();
 
     background: #F4F6F9;
 
     // 100% 全宽全高流式铺满右侧主画布（16px 内边距）
     VerticalLayout {
         padding: 16px;
-        spacing: 12px;
+        spacing: 10px;
 
-        // 顶部单行筛选工具栏
+        // 紧凑视图切换栏：文件列表 | 雕复残留 | 超级时间线 + 时区来源徽章
         Rectangle {
-            height: 46px;
+            height: 40px;
             background: #FFFFFF;
             border-radius: 6px;
             border-width: 1px;
@@ -87,99 +131,660 @@ export component StageFiles inherits Rectangle {
                 spacing: 8px;
                 alignment: space-between;
 
-                // 左侧动态非零数量筛选胶囊（0 命中一律隐藏）
                 HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-
-                    FilterPill {
-                        y: 10px;
-                        label: "全部 (" + root.count-all + ")";
-                        active: root.active-pill == 0;
-                        clicked => { root.active-pill = 0; root.filter-changed(); }
+                    spacing: 8px;
+                    ToggleButton {
+                        y: 7px;
+                        label: "文件列表 (" + root.count-all + ")";
+                        active: root.files-subview == 0;
+                        clicked => { root.files-subview = 0; }
                     }
-                    if root.count-ioc > 0 : FilterPill {
-                        y: 10px;
-                        label: "敏感线索 (" + root.count-ioc + ")";
-                        active: root.active-pill == 1;
-                        clicked => { root.active-pill = 1; root.filter-changed(); }
+                    ToggleButton {
+                        y: 7px;
+                        label: "雕复残留 (" + root.carved-rows.length + ")";
+                        active: root.files-subview == 1;
+                        clicked => { root.files-subview = 1; }
                     }
-                    if root.count-deleted > 0 : FilterPill {
-                        y: 10px;
-                        label: "已删除 (" + root.count-deleted + ")";
-                        active: root.active-pill == 2;
-                        clicked => { root.active-pill = 2; root.filter-changed(); }
-                    }
-                    if root.count-hidden > 0 : FilterPill {
-                        y: 10px;
-                        label: "隐藏 (" + root.count-hidden + ")";
-                        active: root.active-pill == 3;
-                        clicked => { root.active-pill = 3; root.filter-changed(); }
-                    }
-                    if root.count-ads > 0 : FilterPill {
-                        y: 10px;
-                        label: "ADS流 (" + root.count-ads + ")";
-                        active: root.active-pill == 4;
-                        clicked => { root.active-pill = 4; root.filter-changed(); }
-                    }
-                    if root.count-mismatch > 0 : FilterPill {
-                        y: 10px;
-                        label: "签名不符 (" + root.count-mismatch + ")";
-                        active: root.active-pill == 5;
-                        clicked => { root.active-pill = 5; root.filter-changed(); }
-                    }
-                    if root.count-tagged > 0 : FilterPill {
-                        y: 10px;
-                        label: "已标记 (" + root.count-tagged + ")";
-                        active: root.active-pill == 6;
-                        clicked => { root.active-pill = 6; root.filter-changed(); }
+                    ToggleButton {
+                        y: 7px;
+                        label: "超级时间线 (" + root.timeline-rows.length + ")";
+                        active: root.files-subview == 2;
+                        clicked => { root.files-subview = 2; }
                     }
                 }
 
-                // 右侧条件目录/后缀下拉 + LightInput 搜索 + 导出 .csv
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
+                ReadOnlyBadge {
+                    y: 8px;
+                    text: "时区: " + root.timezone-badge;
+                }
+            }
+        }
 
-                    if root.dir-options.length > 2 : ComboBox {
-                        y: 7px;
-                        width: 124px;
-                        model: root.dir-options;
-                        current-index <=> root.dir-index;
-                        selected => { root.filter-changed(); }
+        // 子视图 0：文件列表（SQLite 128 行/页虚拟滚动 + 可收起详情栏）
+        if root.files-subview == 0 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            // 顶部单行筛选工具栏
+            Rectangle {
+                height: 46px;
+                background: #FFFFFF;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    // 左侧动态非零数量筛选胶囊（0 命中一律隐藏）
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        FilterPill {
+                            y: 10px;
+                            label: "全部 (" + root.count-all + ")";
+                            active: root.active-pill == 0;
+                            clicked => { root.active-pill = 0; root.filter-changed(); }
+                        }
+                        if root.count-ioc > 0 : FilterPill {
+                            y: 10px;
+                            label: "敏感线索 (" + root.count-ioc + ")";
+                            active: root.active-pill == 1;
+                            clicked => { root.active-pill = 1; root.filter-changed(); }
+                        }
+                        if root.count-deleted > 0 : FilterPill {
+                            y: 10px;
+                            label: "已删除 (" + root.count-deleted + ")";
+                            active: root.active-pill == 2;
+                            clicked => { root.active-pill = 2; root.filter-changed(); }
+                        }
+                        if root.count-hidden > 0 : FilterPill {
+                            y: 10px;
+                            label: "隐藏 (" + root.count-hidden + ")";
+                            active: root.active-pill == 3;
+                            clicked => { root.active-pill = 3; root.filter-changed(); }
+                        }
+                        if root.count-ads > 0 : FilterPill {
+                            y: 10px;
+                            label: "ADS流 (" + root.count-ads + ")";
+                            active: root.active-pill == 4;
+                            clicked => { root.active-pill = 4; root.filter-changed(); }
+                        }
+                        if root.count-mismatch > 0 : FilterPill {
+                            y: 10px;
+                            label: "签名不符 (" + root.count-mismatch + ")";
+                            active: root.active-pill == 5;
+                            clicked => { root.active-pill = 5; root.filter-changed(); }
+                        }
+                        if root.count-tagged > 0 : FilterPill {
+                            y: 10px;
+                            label: "已标记 (" + root.count-tagged + ")";
+                            active: root.active-pill == 6;
+                            clicked => { root.active-pill = 6; root.filter-changed(); }
+                        }
                     }
-                    if root.ext-options.length > 2 : ComboBox {
-                        y: 7px;
-                        width: 98px;
-                        model: root.ext-options;
-                        current-index <=> root.ext-index;
-                        selected => { root.filter-changed(); }
+
+                    // 右侧条件目录/后缀下拉 + LightInput 搜索 + 导出 .csv
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        if root.dir-options.length > 2 : ComboBox {
+                            y: 7px;
+                            width: 124px;
+                            model: root.dir-options;
+                            current-index <=> root.dir-index;
+                            selected => { root.filter-changed(); }
+                        }
+                        if root.ext-options.length > 2 : ComboBox {
+                            y: 7px;
+                            width: 98px;
+                            model: root.ext-options;
+                            current-index <=> root.ext-index;
+                            selected => { root.filter-changed(); }
+                        }
+                        LightInput {
+                            y: 7px;
+                            width: 200px;
+                            text <=> root.search-query;
+                            placeholder-text: "搜索文件名 / 正文 / 线索...";
+                            edited => { root.filter-changed(); }
+                        }
+                        SecondaryButton {
+                            y: 7px;
+                            text: "导出 .csv";
+                            clicked => { root.export-csv-clicked(); }
+                        }
                     }
-                    LightInput {
-                        y: 7px;
-                        width: 200px;
-                        text <=> root.search-query;
-                        placeholder-text: "搜索文件名 / 正文 / 线索...";
-                        edited => { root.filter-changed(); }
+                }
+            }
+
+            // 主文件表 + 可收起右侧详情栏
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                // 左侧文件表
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 380px;
+                    background: #FFFFFF;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+
+                    VerticalLayout {
+                        Rectangle {
+                            height: 34px;
+                            background: #F8FAFC;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 16px;
+                                spacing: 10px;
+                                Text { horizontal-stretch: 1; min-width: 140px; text: "文件路径"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; overflow: elide; }
+                                Text { width: 84px; text: "大小"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; horizontal-alignment: right; }
+                                Text { width: 152px; text: "修改时间 (UTC)"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { width: 112px; text: "状态"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { width: 80px; text: "标记"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                        }
+
+                        if root.file-rows.length == 0 : Rectangle {
+                            vertical-stretch: 1;
+                            Text {
+                                text: "当前筛选条件下暂无匹配文件";
+                                font-size: 13px;
+                                color: #64748B;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.file-rows.length > 0 : ListView {
+                            vertical-stretch: 1;
+                            for row in root.file-rows : Rectangle {
+                                height: 34px;
+                                background: row.id == root.selected-file-id ? #DFF5F2 : (row-touch.has-hover ? #F8FAFC : #FFFFFF);
+
+                                row-touch := TouchArea {
+                                    clicked => {
+                                        root.detail-open = true;
+                                        root.file-row-clicked(row.id);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 140px;
+                                        text: row.path;
+                                        font-size: 12px;
+                                        font-family: "Consolas";
+                                        color: row.id == root.selected-file-id ? #0A4F4A : #0F172A;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        width: 84px;
+                                        text: row.size-text;
+                                        font-size: 12px;
+                                        font-family: "Consolas";
+                                        color: #475569;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        width: 152px;
+                                        text: row.mtime-utc;
+                                        font-size: 12px;
+                                        font-family: "Consolas";
+                                        color: #475569;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        width: 112px;
+                                        text: row.status-label;
+                                        font-size: 12px;
+                                        font-weight: row.is-anomalous ? 600 : 400;
+                                        color: row.is-anomalous ? #B91C1C : #334155;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        width: 80px;
+                                        text: row.tag-label;
+                                        font-size: 12px;
+                                        font-weight: row.tag-label != "-" ? 700 : 400;
+                                        color: row.tag-label != "-" ? #0A4F4A : #94A3B8;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle {
+                                    y: parent.height - 1px;
+                                    height: 1px;
+                                    width: 100%;
+                                    background: #F1F5F9;
+                                }
+                            }
+                        }
                     }
-                    SecondaryButton {
-                        y: 7px;
-                        text: "导出 .csv";
-                        clicked => { root.export-csv-clicked(); }
+                }
+
+                // 右侧可折叠文件详情栏（右上角 × 收起使文件表铺满全宽）
+                if root.detail-open && root.has-selected-file : Rectangle {
+                    width: 360px;
+                    background: #FFFFFF;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // 顶部文件名 + 右上角 × 收起按钮
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.sel-path;
+                                font-size: 12.5px;
+                                font-family: "Consolas";
+                                font-weight: 700;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 4px;
+                                background: close-ta.has-hover ? #F1F5F9 : transparent;
+                                close-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.detail-open = false; }
+                                }
+                                Text {
+                                    text: "×";
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    color: #475569;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #E2E8F0; }
+
+                        // 固定元数据行（统一 Consolas >= 12px）
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "MAC (UTC): " + root.sel-mac-time;
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                color: #475569;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "物理位置: " + root.sel-physical-loc;
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                color: #0F172A;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "文件头: " + root.sel-header-sig;
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                color: #334155;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "SHA-256: " + root.sel-sha256;
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                color: #334155;
+                                overflow: elide;
+                            }
+                        }
+
+                        // 按需异常提示条
+                        if root.sel-mismatch-alert != "" : Rectangle {
+                            background: #FEF2F2;
+                            border-width: 1px;
+                            border-color: #FECACA;
+                            border-radius: 5px;
+                            VerticalLayout {
+                                padding: 7px;
+                                Text { text: root.sel-mismatch-alert; font-size: 12px; color: #B91C1C; wrap: word-wrap; }
+                            }
+                        }
+                        if root.sel-deleted-alert != "" : Rectangle {
+                            background: #FEF3C7;
+                            border-width: 1px;
+                            border-color: #FCD34D;
+                            border-radius: 5px;
+                            VerticalLayout {
+                                padding: 7px;
+                                Text { text: root.sel-deleted-alert; font-size: 12px; color: #92400E; wrap: word-wrap; }
+                            }
+                        }
+                        if root.sel-exif-gps != "" : Rectangle {
+                            background: #DFF5F2;
+                            border-width: 1px;
+                            border-color: #99F6E4;
+                            border-radius: 5px;
+                            VerticalLayout {
+                                padding: 7px;
+                                Text { text: "EXIF GPS: " + root.sel-exif-gps; font-size: 12px; font-family: "Consolas"; color: #0A4F4A; wrap: word-wrap; }
+                            }
+                        }
+
+                        // 原始数据预览头：[Strings] 置前默认选中，右侧紧跟 [Hex] 切换钮
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "原始数据";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+                            ToggleButton {
+                                label: "Strings";
+                                active: !root.show-hex-mode;
+                                clicked => { root.show-hex-mode = false; }
+                            }
+                            ToggleButton {
+                                label: "Hex";
+                                active: root.show-hex-mode;
+                                clicked => { root.show-hex-mode = true; }
+                            }
+                        }
+
+                        // 任意偏移 4 KB 懒加载分页控制条
+                        HorizontalLayout {
+                            spacing: 6px;
+                            SecondaryButton {
+                                height: 24px;
+                                font-size: 12px;
+                                text: "上一页 4KB";
+                                enabled: root.can-prev-window;
+                                clicked => { root.prev-window-clicked(); }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.preview-window-label;
+                                font-family: "Consolas";
+                                font-size: 12px;
+                                color: #475569;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            SecondaryButton {
+                                height: 24px;
+                                font-size: 12px;
+                                text: "下一页 4KB";
+                                enabled: root.can-next-window;
+                                clicked => { root.next-window-clicked(); }
+                            }
+                        }
+
+                        // 浅灰圆角容器 + ScrollView + Text (Consolas 12px)
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #F8FAFC;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            border-radius: 5px;
+                            clip: true;
+
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    width: parent.visible-width;
+                                    Text {
+                                        text: root.show-hex-mode ? root.sel-hex-text : root.sel-strings-text;
+                                        font-family: "Consolas";
+                                        font-size: 12px;
+                                        color: #0F172A;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 仅当正则命中 > 0 时渲染敏感线索清单
+                        if root.sel-iocs.length > 0 : Rectangle {
+                            max-height: 124px;
+                            background: #F8FAFC;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            border-radius: 5px;
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+                                Text {
+                                    text: "正则命中线索 (" + root.sel-iocs.length + ")";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #0A4F4A;
+                                }
+                                ListView {
+                                    vertical-stretch: 1;
+                                    for ioc in root.sel-iocs : HorizontalLayout {
+                                        height: 22px;
+                                        spacing: 6px;
+                                        Text { width: 52px; text: "[" + ioc.category + "]"; font-size: 12px; font-weight: 700; color: #0F766E; vertical-alignment: center; }
+                                        Text { horizontal-stretch: 1; text: ioc.value; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #E2E8F0; }
+
+                        // 底部操作栏：左侧标记下拉框 + 右侧主色导出副本按钮
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.tag-options;
+                                current-index <=> root.sel-tag-index;
+                                selected => { root.tag-changed(root.sel-tag-index); }
+                            }
+                            PrimaryButton {
+                                text: "导出副本";
+                                clicked => { root.export-copy-clicked(); }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 主文件表 + 可收起右侧详情栏
-        HorizontalLayout {
+        // 子视图 1：未分配区签名雕复残留
+        if root.files-subview == 1 : Rectangle {
             vertical-stretch: 1;
-            spacing: 12px;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+            clip: true;
 
-            // 左侧文件表
+            VerticalLayout {
+                Rectangle {
+                    height: 34px;
+                    background: #F8FAFC;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 16px;
+                        spacing: 10px;
+                        Text { width: 96px; text: "签名类型"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 120px; text: "磁盘偏移"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 88px; text: "起始扇区"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 92px; text: "估算大小"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; horizontal-alignment: right; }
+                        Text { width: 120px; text: "完整度"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 132px; text: "SHA-256 (前16位)"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: "结构定界说明"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                }
+
+                if root.carved-rows.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: "当前未分配区与空闲簇未检出文件签名雕复残留（已自动屏蔽活跃文件及 $Bitmap 已分配区域）。";
+                        font-size: 13px;
+                        color: #64748B;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.carved-rows.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for c in root.carved-rows : Rectangle {
+                        height: 34px;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            Text { width: 96px; text: c.signature-kind; font-size: 12px; font-family: "Consolas"; font-weight: 700; color: #0A4F4A; vertical-alignment: center; }
+                            Text { width: 120px; text: c.offset-text; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
+                            Text { width: 88px; text: c.sector-text; font-size: 12px; font-family: "Consolas"; color: #475569; vertical-alignment: center; }
+                            Text { width: 92px; text: c.size-text; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; horizontal-alignment: right; }
+                            Text { width: 120px; text: c.completeness; font-size: 12px; font-weight: 600; color: c.completeness == "Complete" ? #0F766E : #92400E; vertical-alignment: center; overflow: elide; }
+                            Text { width: 132px; text: c.sha256-prefix; font-size: 12px; font-family: "Consolas"; color: #475569; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: c.note; font-size: 12px; color: #334155; vertical-alignment: center; overflow: elide; }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                    }
+                }
+            }
+        }
+
+        // 子视图 2：6 源超级时间线 + 原生 Slint MAD 突发异常柱状图
+        if root.files-subview == 2 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            // 原生 Rectangle MAD 突发异常分布柱状图卡片
             Rectangle {
-                horizontal-stretch: 1;
-                min-width: 380px;
+                height: 158px;
+                background: #FFFFFF;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "时间窗口活动密度与 MAD 突发异常检测";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: #0F172A;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.timeline-burst-summary;
+                            font-size: 12px;
+                            font-family: "Consolas";
+                            font-weight: 600;
+                            color: #334155;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.timeline-bursts.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            text: "暂无有效 UTC 时间戳窗口数据";
+                            font-size: 12.5px;
+                            color: #64748B;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.timeline-bursts.length > 0 : HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 6px;
+                        for b in root.timeline-bursts : VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: b.is-anomaly ? (b.count + " (" + b.z-score-text + ")") : ("" + b.count);
+                                font-size: 11px;
+                                font-family: "Consolas";
+                                font-weight: b.is-anomaly ? 700 : 400;
+                                color: b.is-anomaly ? #B91C1C : #475569;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                                background: #F8FAFC;
+                                border-radius: 3px;
+                                border-width: 1px;
+                                border-color: b.is-anomaly ? #FECACA : #E2E8F0;
+
+                                Rectangle {
+                                    x: 2px;
+                                    width: max(4px, parent.width - 4px);
+                                    height: max(4px, (parent.height - 4px) * max(0.05, min(1.0, b.bar-ratio)));
+                                    y: parent.height - self.height - 2px;
+                                    border-radius: 2px;
+                                    background: b.is-anomaly ? #B91C1C : #0F766E;
+                                }
+                            }
+
+                            Text {
+                                text: b.label;
+                                font-size: 10.5px;
+                                font-family: "Consolas";
+                                color: b.is-anomaly ? #B91C1C : #64748B;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 超级时间线明细列表
+            Rectangle {
+                vertical-stretch: 1;
                 background: #FFFFFF;
                 border-radius: 6px;
                 border-width: 1px;
@@ -194,19 +799,20 @@ export component StageFiles inherits Rectangle {
                             padding-left: 12px;
                             padding-right: 16px;
                             spacing: 10px;
-                            Text { horizontal-stretch: 1; min-width: 140px; text: "文件路径"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; overflow: elide; }
-                            Text { width: 84px; text: "大小"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; horizontal-alignment: right; }
-                            Text { width: 152px; text: "修改时间 (UTC)"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                            Text { width: 112px; text: "状态"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                            Text { width: 80px; text: "标记"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 152px; text: "UTC 时间"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 110px; text: "数据源"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 58px; text: "MACB"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 180px; text: "主体 / 路径"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 140px; text: "事件类型"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: "详情"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
                     }
 
-                    if root.file-rows.length == 0 : Rectangle {
+                    if root.timeline-rows.length == 0 : Rectangle {
                         vertical-stretch: 1;
                         Text {
-                            text: "当前筛选条件下暂无匹配文件";
+                            text: "当前案件暂无时间线事件";
                             font-size: 13px;
                             color: #64748B;
                             horizontal-alignment: center;
@@ -214,290 +820,23 @@ export component StageFiles inherits Rectangle {
                         }
                     }
 
-                    if root.file-rows.length > 0 : ListView {
+                    if root.timeline-rows.length > 0 : ListView {
                         vertical-stretch: 1;
-                        for row in root.file-rows : Rectangle {
+                        for ev in root.timeline-rows : Rectangle {
                             height: 34px;
-                            background: row.id == root.selected-file-id ? #DFF5F2 : (row-touch.has-hover ? #F8FAFC : #FFFFFF);
-
-                            row-touch := TouchArea {
-                                clicked => {
-                                    root.detail-open = true;
-                                    root.file-row-clicked(row.id);
-                                }
-                            }
-
+                            background: ev.is-suspect ? #FEF2F2 : #FFFFFF;
                             HorizontalLayout {
                                 padding-left: 12px;
                                 padding-right: 12px;
                                 spacing: 10px;
-
-                                Text {
-                                    horizontal-stretch: 1;
-                                    min-width: 140px;
-                                    text: row.path;
-                                    font-size: 12px;
-                                    font-family: "Consolas";
-                                    color: row.id == root.selected-file-id ? #0A4F4A : #0F172A;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    width: 84px;
-                                    text: row.size-text;
-                                    font-size: 12px;
-                                    font-family: "Consolas";
-                                    color: #475569;
-                                    vertical-alignment: center;
-                                    horizontal-alignment: right;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    width: 152px;
-                                    text: row.mtime-utc;
-                                    font-size: 12px;
-                                    font-family: "Consolas";
-                                    color: #475569;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    width: 112px;
-                                    text: row.status-label;
-                                    font-size: 12px;
-                                    font-weight: row.is-anomalous ? 600 : 400;
-                                    color: row.is-anomalous ? #B91C1C : #334155;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    width: 80px;
-                                    text: row.tag-label;
-                                    font-size: 12px;
-                                    font-weight: row.tag-label != "-" ? 700 : 400;
-                                    color: row.tag-label != "-" ? #0A4F4A : #94A3B8;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
+                                Text { width: 152px; text: ev.timestamp-utc; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
+                                Text { width: 110px; text: ev.source; font-size: 12px; font-family: "Consolas"; font-weight: 600; color: #0A4F4A; vertical-alignment: center; overflow: elide; }
+                                Text { width: 58px; text: ev.macb; font-size: 12px; font-family: "Consolas"; color: #475569; vertical-alignment: center; }
+                                Text { width: 180px; text: ev.subject; font-size: 12px; font-family: "Consolas"; color: ev.is-suspect ? #B91C1C : #0F172A; vertical-alignment: center; overflow: elide; }
+                                Text { width: 140px; text: ev.event-type; font-size: 12px; font-family: "Consolas"; color: ev.is-suspect ? #B91C1C : #334155; vertical-alignment: center; overflow: elide; }
+                                Text { horizontal-stretch: 1; text: ev.detail; font-size: 12px; color: #475569; vertical-alignment: center; overflow: elide; }
                             }
-
-                            Rectangle {
-                                y: parent.height - 1px;
-                                height: 1px;
-                                width: 100%;
-                                background: #F1F5F9;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 右侧可折叠文件详情栏（右上角 × 收起使文件表铺满全宽）
-            if root.detail-open && root.has-selected-file : Rectangle {
-                width: 360px;
-                background: #FFFFFF;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: #E2E8F0;
-                clip: true;
-
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
-
-                    // 顶部文件名 + 右上角 × 收起按钮
-                    HorizontalLayout {
-                        spacing: 6px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.sel-path;
-                            font-size: 12.5px;
-                            font-family: "Consolas";
-                            font-weight: 700;
-                            color: #0F172A;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Rectangle {
-                            width: 24px;
-                            height: 24px;
-                            border-radius: 4px;
-                            background: close-ta.has-hover ? #F1F5F9 : transparent;
-                            close-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.detail-open = false; }
-                            }
-                            Text {
-                                text: "×";
-                                font-size: 15px;
-                                font-weight: 700;
-                                color: #475569;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #E2E8F0; }
-
-                    // 固定元数据行（统一 Consolas >= 12px）
-                    VerticalLayout {
-                        spacing: 4px;
-                        Text {
-                            text: "MAC (UTC): " + root.sel-mac-time;
-                            font-size: 12px;
-                            font-family: "Consolas";
-                            color: #475569;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: "物理位置: " + root.sel-physical-loc;
-                            font-size: 12px;
-                            font-family: "Consolas";
-                            color: #0F172A;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: "文件头: " + root.sel-header-sig;
-                            font-size: 12px;
-                            font-family: "Consolas";
-                            color: #334155;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: "SHA-256: " + root.sel-sha256;
-                            font-size: 12px;
-                            font-family: "Consolas";
-                            color: #334155;
-                            overflow: elide;
-                        }
-                    }
-
-                    // 按需异常提示条
-                    if root.sel-mismatch-alert != "" : Rectangle {
-                        background: #FEF2F2;
-                        border-width: 1px;
-                        border-color: #FECACA;
-                        border-radius: 5px;
-                        VerticalLayout {
-                            padding: 7px;
-                            Text { text: root.sel-mismatch-alert; font-size: 12px; color: #B91C1C; wrap: word-wrap; }
-                        }
-                    }
-                    if root.sel-deleted-alert != "" : Rectangle {
-                        background: #FEF3C7;
-                        border-width: 1px;
-                        border-color: #FCD34D;
-                        border-radius: 5px;
-                        VerticalLayout {
-                            padding: 7px;
-                            Text { text: root.sel-deleted-alert; font-size: 12px; color: #92400E; wrap: word-wrap; }
-                        }
-                    }
-                    if root.sel-exif-gps != "" : Rectangle {
-                        background: #DFF5F2;
-                        border-width: 1px;
-                        border-color: #99F6E4;
-                        border-radius: 5px;
-                        VerticalLayout {
-                            padding: 7px;
-                            Text { text: "EXIF GPS: " + root.sel-exif-gps; font-size: 12px; font-family: "Consolas"; color: #0A4F4A; wrap: word-wrap; }
-                        }
-                    }
-
-                    // 原始数据预览头：[Strings] 置前默认选中，右侧紧跟 [Hex] 切换钮
-                    HorizontalLayout {
-                        spacing: 6px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "原始数据";
-                            font-size: 13px;
-                            font-weight: 700;
-                            color: #0F172A;
-                            vertical-alignment: center;
-                        }
-                        ToggleButton {
-                            label: "Strings";
-                            active: !root.show-hex-mode;
-                            clicked => { root.show-hex-mode = false; }
-                        }
-                        ToggleButton {
-                            label: "Hex";
-                            active: root.show-hex-mode;
-                            clicked => { root.show-hex-mode = true; }
-                        }
-                    }
-
-                    // 浅灰圆角容器 + ScrollView + Text (Consolas 12px)
-                    Rectangle {
-                        vertical-stretch: 1;
-                        background: #F8FAFC;
-                        border-width: 1px;
-                        border-color: #E2E8F0;
-                        border-radius: 5px;
-                        clip: true;
-
-                        ScrollView {
-                            width: 100%;
-                            height: 100%;
-
-                            VerticalLayout {
-                                padding: 10px;
-                                width: parent.visible-width;
-                                Text {
-                                    text: root.show-hex-mode ? root.sel-hex-text : root.sel-strings-text;
-                                    font-family: "Consolas";
-                                    font-size: 12px;
-                                    color: #0F172A;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                    }
-
-                    // 仅当正则命中 > 0 时渲染敏感线索清单
-                    if root.sel-iocs.length > 0 : Rectangle {
-                        max-height: 124px;
-                        background: #F8FAFC;
-                        border-width: 1px;
-                        border-color: #E2E8F0;
-                        border-radius: 5px;
-
-                        VerticalLayout {
-                            padding: 8px;
-                            spacing: 4px;
-                            Text {
-                                text: "正则命中线索 (" + root.sel-iocs.length + ")";
-                                font-size: 12px;
-                                font-weight: 700;
-                                color: #0A4F4A;
-                            }
-                            ListView {
-                                vertical-stretch: 1;
-                                for ioc in root.sel-iocs : HorizontalLayout {
-                                    height: 22px;
-                                    spacing: 6px;
-                                    Text { width: 52px; text: "[" + ioc.category + "]"; font-size: 12px; font-weight: 700; color: #0F766E; vertical-alignment: center; }
-                                    Text { horizontal-stretch: 1; text: ioc.value; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; overflow: elide; }
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: #E2E8F0; }
-
-                    // 底部操作栏：左侧标记下拉框 + 右侧主色导出副本按钮
-                    HorizontalLayout {
-                        spacing: 8px;
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: root.tag-options;
-                            current-index <=> root.sel-tag-index;
-                            selected => { root.tag-changed(root.sel-tag-index); }
-                        }
-                        PrimaryButton {
-                            text: "导出副本";
-                            clicked => { root.export-copy-clicked(); }
+                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
                         }
                     }
                 }

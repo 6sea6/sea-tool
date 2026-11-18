@@ -33,6 +33,7 @@ export component StageStruct inherits Rectangle {
     in property <string> tsk-status: "";
 
     callback relocate-dbr(int);
+    callback partition-clicked(int);
 
     background: #F4F6F9;
 
@@ -82,6 +83,54 @@ export component StageStruct inherits Rectangle {
                             font-size: 12.5px;
                             font-weight: 600;
                             color: #B91C1C;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            width: 240px;
+                            model: root.dbr-options;
+                            current-index <=> root.selected-dbr-index;
+                            selected => { root.relocate-dbr(root.selected-dbr-index); }
+                        }
+                    }
+                }
+            }
+
+            // 健康多分区或存在多候选引导扇区时的浅色切换条（无需异常状态即可切换视图）
+            if !root.has-boot-anomaly && (root.dbr-options.length > 1 || root.partitions.length > 1) : Rectangle {
+                background: #FFFFFF;
+                border-width: 1px;
+                border-color: #E2E8F0;
+                border-radius: 8px;
+
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: "多分区 / 虚拟引导扇区切换";
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            color: #0F172A;
+                        }
+                        Text {
+                            text: "已联合扫描全部有效分区文件树；可切换指定引导扇区查看对应 BPB 结构，或点击下方分区行切换。";
+                            font-size: 12px;
+                            color: #64748B;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        Text {
+                            text: "当前引导扇区";
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            color: #334155;
                             vertical-alignment: center;
                         }
                         ComboBox {
@@ -179,11 +228,22 @@ export component StageStruct inherits Rectangle {
                     padding: 18px;
                     spacing: 8px;
 
-                    Text {
-                        text: "分区布局列表";
-                        font-size: 14.5px;
-                        font-weight: 700;
-                        color: #0F172A;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "分区布局列表";
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            color: #0F172A;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "单击分区行可切换至对应分区 DBR";
+                            font-size: 12px;
+                            color: #64748B;
+                            vertical-alignment: center;
+                        }
                     }
 
                     Rectangle {
@@ -203,8 +263,16 @@ export component StageStruct inherits Rectangle {
                         }
                     }
 
-                    for p in root.partitions : Rectangle {
+                    for p[idx] in root.partitions : Rectangle {
                         height: 32px;
+                        border-radius: 4px;
+                        background: p-ta.has-hover ? #DFF5F2 : transparent;
+
+                        p-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.partition-clicked(idx); }
+                        }
+
                         HorizontalLayout {
                             padding-left: 12px;
                             padding-right: 12px;

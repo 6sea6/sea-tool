@@ -2,10 +2,10 @@ import { Palette } from "std-widgets.slint";
 import { ReadOnlyBadge } from "theme_widgets.slint";
 import { StageCase, CaseListItem } from "stage_case.slint";
 import { StageStruct, SectorSegmentItem, PartitionRowItem, KeyValueItem } from "stage_struct.slint";
-import { StageFiles, FileRowItem, IocItem } from "stage_files.slint";
+import { StageFiles, FileRowItem, IocItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem } from "stage_files.slint";
 import { StageReport, AuditRowItem } from "stage_report.slint";
 
-export { CaseListItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, FileRowItem, IocItem, AuditRowItem }
+export { CaseListItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, FileRowItem, IocItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, AuditRowItem }
 
 component RailButton inherits Rectangle {
     in property <string> num-text;
@@ -128,6 +128,12 @@ export component MainWindow inherits Window {
     in property <int> count-ads: 0;
     in property <int> count-mismatch: 0;
     in property <int> count-tagged: 0;
+    in-out property <int> files-subview: 0;
+    in property <string> timezone-badge: "UTC+08:00 (Default) -> UTC";
+    in property <[CarvedRowItem]> carved-rows: [];
+    in property <[TimelineRowItem]> timeline-rows: [];
+    in property <[TimelineBurstBucketItem]> timeline-bursts: [];
+    in property <string> timeline-burst-summary: "";
     in-out property <int> active-pill: 0;
     in property <[string]> dir-options: ["全部目录"];
     in-out property <int> dir-index: 0;
@@ -146,6 +152,9 @@ export component MainWindow inherits Window {
     in-out property <bool> show-hex-mode: false;
     in property <string> sel-strings-text: "";
     in property <string> sel-hex-text: "";
+    in property <string> preview-window-label: "0x00000000..0x00001000 / 0 B";
+    in property <bool> can-prev-window: false;
+    in property <bool> can-next-window: false;
     in property <[IocItem]> sel-iocs: [];
     in property <string> sel-mismatch-alert: "";
     in property <string> sel-deleted-alert: "";
@@ -156,6 +165,9 @@ export component MainWindow inherits Window {
     in-out property <int> report-tab: 0;
     in property <string> markdown-preview: "";
     in property <[AuditRowItem]> audit-rows: [];
+    in property <bool> chain-verified-once: false;
+    in property <bool> chain-valid: true;
+    in property <string> chain-badge-text: "";
 
     // 无边框窗口回调
     callback window-drag-start();
@@ -175,12 +187,16 @@ export component MainWindow inherits Window {
     callback unload-evidence-clicked();
     callback close-case-clicked();
     callback relocate-dbr(int);
+    callback partition-clicked(int);
     callback file-filter-changed();
     callback export-csv-clicked();
     callback file-row-clicked(int);
     callback tag-changed(int);
     callback export-copy-clicked();
+    callback prev-window-clicked();
+    callback next-window-clicked();
     callback refresh-report();
+    callback verify-chain-clicked();
     callback export-logs-clicked();
     callback export-markdown-clicked();
 
@@ -525,6 +541,7 @@ export component MainWindow inherits Window {
                         struct-params: root.struct-params;
                         tsk-status: root.tsk-status;
                         relocate-dbr(idx) => { root.relocate-dbr(idx); }
+                        partition-clicked(idx) => { root.partition-clicked(idx); }
                     }
 
                     if root.active-stage == 2 : StageFiles {
@@ -537,6 +554,12 @@ export component MainWindow inherits Window {
                         count-ads: root.count-ads;
                         count-mismatch: root.count-mismatch;
                         count-tagged: root.count-tagged;
+                        files-subview <=> root.files-subview;
+                        timezone-badge: root.timezone-badge;
+                        carved-rows: root.carved-rows;
+                        timeline-rows: root.timeline-rows;
+                        timeline-bursts: root.timeline-bursts;
+                        timeline-burst-summary: root.timeline-burst-summary;
                         active-pill <=> root.active-pill;
                         dir-options: root.dir-options;
                         dir-index <=> root.dir-index;
@@ -555,6 +578,9 @@ export component MainWindow inherits Window {
                         show-hex-mode <=> root.show-hex-mode;
                         sel-strings-text: root.sel-strings-text;
                         sel-hex-text: root.sel-hex-text;
+                        preview-window-label: root.preview-window-label;
+                        can-prev-window: root.can-prev-window;
+                        can-next-window: root.can-next-window;
                         sel-iocs: root.sel-iocs;
                         sel-mismatch-alert: root.sel-mismatch-alert;
                         sel-deleted-alert: root.sel-deleted-alert;
@@ -566,6 +592,8 @@ export component MainWindow inherits Window {
                         file-row-clicked(id) => { root.file-row-clicked(id); }
                         tag-changed(idx) => { root.tag-changed(idx); }
                         export-copy-clicked => { root.export-copy-clicked(); }
+                        prev-window-clicked => { root.prev-window-clicked(); }
+                        next-window-clicked => { root.next-window-clicked(); }
                     }
 
                     if root.active-stage == 3 : StageReport {
@@ -574,7 +602,11 @@ export component MainWindow inherits Window {
                         report-tab <=> root.report-tab;
                         markdown-preview: root.markdown-preview;
                         audit-rows: root.audit-rows;
+                        chain-verified-once: root.chain-verified-once;
+                        chain-valid: root.chain-valid;
+                        chain-badge-text: root.chain-badge-text;
                         refresh-report => { root.refresh-report(); }
+                        verify-chain-clicked => { root.verify-chain-clicked(); }
                         export-logs-clicked => { root.export-logs-clicked(); }
                         export-markdown-clicked => { root.export-markdown-clicked(); }
                     }

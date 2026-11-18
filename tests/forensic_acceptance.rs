@@ -625,7 +625,7 @@ fn test_specimen_1_drf2024_vhd_ntfs_anomalies_and_iocs() {
     let mut disk = vec![0u8; disk_sectors * 512];
     write_mbr(&mut disk, 63, (disk_sectors - 63) as u32, 0x07, true);
 
-    let ioc_payload = b"ip=192.168.56.102:2121\nmail=sandao_ops@163.com\nurl=https://clear-node.example.cn/bill\nphone=13880425021\ncard=6222021900047712889\nftp_login=backup:Sd#88201\n";
+    let ioc_payload = b"ip=192.168.56.102:2121\nmail=sandao_ops@163.com\nurl=https://clear-node.example.cn/bill\nphone=13880425021\ncard=6222021900047712880\nftp_login=backup:Sd#88201\n";
     let mut ole2_fake = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0, 0, 0, 0, 0];
     ole2_fake.extend_from_slice(b"OLE2-DOC-HEADER");
     let gps_jpg = build_synthetic_jpeg_with_exif_gps();
@@ -772,7 +772,7 @@ fn test_specimen_3_format1_vhd_fat16_lfn_shift_delete() {
     let long_name = "机密转账计划与内部账号清单.txt";
     let sfn11 = *b"SECRET~1TXT";
     let csum = sfn_checksum_test(&sfn11);
-    let content = "机密转账计划：请于明日 09:00 向 6222021900047712889 划转，联系 13880425021。".as_bytes();
+    let content = "机密转账计划：请于明日 09:00 向 6222021900047712880 划转，联系 13880425021。".as_bytes();
 
     // Cluster 5 -> DataStart + (5 - 2) * 4 = DataStart + 12
     let target_sector = data_start + (5 - 2) * 4;
@@ -1006,4 +1006,13 @@ fn test_export_report_reverify_streaming_and_error_resilience() {
     let iocs = extract_ioc_clues("contact sandao_ops@163.com and visit https://clear-node.example.cn/bill");
     assert_eq!(iocs.iter().filter(|c| c.category == "邮箱").count(), 1);
     assert_eq!(iocs.iter().filter(|c| c.category == "URL").count(), 1);
+
+    // 银行卡 Luhn 校验负向验证：非 Luhn 号码与全零串必须被严格拒绝
+    let bad_cards = extract_ioc_clues("bad=6222021900047712889 zero=0000000000000000 good=6222021900047712880");
+    let bank_cards: Vec<&str> = bad_cards
+        .iter()
+        .filter(|c| c.category == "银行卡")
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(bank_cards, vec!["6222021900047712880"]);
 }

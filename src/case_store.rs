@@ -456,6 +456,15 @@ fn split_allow_roots(raw: &str) -> Vec<String> {
 /// 3. 解析符号链接 / Junction (`fs::canonicalize`) 后校验不得落入案件目录或其任意子目录；
 /// 4. 若设置环境变量 `SEATOOL_ALLOW_EVIDENCE_ROOTS`，校验必须落入白名单根目录内。
 pub fn check_physical_isolation(case_dir: &Path, evidence_path: &Path) -> Result<(), String> {
+    check_physical_isolation_with_allow_roots(case_dir, evidence_path, None)
+}
+
+/// 支持注入 `allow_roots_override`（测试/调用方显式指定白名单根，避免多测试并发修改全局环境变量）。
+pub fn check_physical_isolation_with_allow_roots(
+    case_dir: &Path,
+    evidence_path: &Path,
+    allow_roots_override: Option<&str>,
+) -> Result<(), String> {
     let raw_str = evidence_path.to_string_lossy();
     if raw_str.trim().is_empty() {
         return Err("物理隔离阻断：原始证据路径为空。".to_string());
@@ -526,7 +535,11 @@ pub fn check_physical_isolation(case_dir: &Path, evidence_path: &Path) -> Result
         }
     }
 
-    if let Ok(roots_env) = std::env::var("SEATOOL_ALLOW_EVIDENCE_ROOTS") {
+    let allow_roots_cfg = match allow_roots_override {
+        Some(v) => Some(v.to_string()),
+        None => std::env::var("SEATOOL_ALLOW_EVIDENCE_ROOTS").ok(),
+    };
+    if let Some(roots_env) = allow_roots_cfg {
         let trimmed = roots_env.trim();
         if !trimmed.is_empty() {
             let roots = split_allow_roots(trimmed);
@@ -666,26 +679,21 @@ mod tests {
         assert!(check_physical_isolation(case_dir, &inside).is_err());
 
         // 4. Outside case directory allowed when no whitelist set
-        std::env::remove_var("SEATOOL_ALLOW_EVIDENCE_ROOTS");
         let allowed_root = tmp.path().join("EV_ROOT");
         fs::create_dir_all(&allowed_root).unwrap();
         let valid_ev = allowed_root.join("sample.vhd");
         fs::write(&valid_ev, b"test").unwrap();
-        assert!(check_physical_isolation(case_dir, &valid_ev).is_ok());
+        assert!(check_physical_isolation_with_allow_roots(case_dir, &valid_ev, Some("")).is_ok());
 
         // 5. Whitelist enforced when SEATOOL_ALLOW_EVIDENCE_ROOTS is set
         let other_root = tmp.path().join("OTHER_ROOT");
         fs::create_dir_all(&other_root).unwrap();
         let ev_env = format!("{};{}", other_root.display(), tmp.path().join("NOPE").display());
-        std::env::set_var("SEATOOL_ALLOW_EVIDENCE_ROOTS", &ev_env);
-        let denied = check_physical_isolation(case_dir, &valid_ev);
+        let denied = check_physical_isolation_with_allow_roots(case_dir, &valid_ev, Some(&ev_env));
         assert!(denied.is_err());
 
         let allowed_env = format!("{};{}", other_root.display(), allowed_root.display());
-        std::env::set_var("SEATOOL_ALLOW_EVIDENCE_ROOTS", &allowed_env);
-        assert!(check_physical_isolation(case_dir, &valid_ev).is_ok());
-
-        std::env::remove_var("SEATOOL_ALLOW_EVIDENCE_ROOTS");
+        assert!(check_physical_isolation_with_allow_roots(case_dir, &valid_ev, Some(&allowed_env)).is_ok());
     }
 
     #[test]

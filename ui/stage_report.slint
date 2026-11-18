@@ -18,8 +18,12 @@ export component StageReport inherits Rectangle {
     in-out property <int> report-tab: 0; // 0: Markdown 报告 (.md), 1: 审计日志 (N)
     in property <string> markdown-preview: "";
     in property <[AuditRowItem]> audit-rows: [];
+    in property <bool> chain-verified-once: false;
+    in property <bool> chain-valid: true;
+    in property <string> chain-badge-text: "";
 
     callback refresh-report();
+    callback verify-chain-clicked();
     callback export-logs-clicked();
     callback export-markdown-clicked();
 
@@ -64,10 +68,35 @@ export component StageReport inherits Rectangle {
                             root.refresh-report();
                         }
                     }
+                    if root.chain-verified-once && root.chain-badge-text != "" : Rectangle {
+                        y: 10px;
+                        height: 26px;
+                        border-radius: 13px;
+                        background: root.chain-valid ? #DFF5F2 : #FEF2F2;
+                        border-width: 1px;
+                        border-color: root.chain-valid ? #99F6E4 : #FECACA;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.chain-badge-text;
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                font-weight: 700;
+                                color: root.chain-valid ? #0A4F4A : #B91C1C;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
                 }
 
                 HorizontalLayout {
                     spacing: 8px;
+                    SecondaryButton {
+                        y: 7px;
+                        text: "一键验真";
+                        clicked => { root.verify-chain-clicked(); }
+                    }
                     SecondaryButton {
                         y: 7px;
                         text: "导出日志 (.jsonl)";

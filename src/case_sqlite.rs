@@ -1249,6 +1249,32 @@ pub fn query_files_cursor_on_conn(
     Ok((out, has_more))
 }
 
+/// Fetches only the primary key `id` at `offset` after `anchor_after_id` for sparse keyset anchor stepping.
+pub fn query_anchor_id_on_conn(
+    conn: &Connection,
+    filter: &FileQueryFilter,
+    offset: usize,
+    anchor_after_id: Option<usize>,
+) -> Result<Option<usize>, String> {
+    let mut clauses = build_filter_clauses(filter);
+    if let Some(aid) = anchor_after_id {
+        append_anchor_clause(conn, filter.sort_by, aid, None, &mut clauses)?;
+    }
+    let order_sql = sort_order_sql(filter.sort_by);
+    let sql = format!(
+        "SELECT f.id FROM files f {} WHERE {} ORDER BY {order_sql} LIMIT 1 OFFSET ?",
+        clauses.join_sql, clauses.where_sql
+    );
+    clauses
+        .params
+        .push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+    let id_opt: Option<i64> = conn
+        .query_row(&sql, params_from_iter(clauses.params.iter()), |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("查询稀疏锚点 ID 失败: {e}"))?;
+    Ok(id_opt.map(|v| v.max(0) as usize))
+}
+
 const FILE_SELECT_COLS: &str = "
     f.id, f.path, f.parent_dir, f.name, f.extension, f.size,
     f.mtime_utc, f.atime_utc, f.ctime_utc, f.status_label,

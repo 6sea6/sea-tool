@@ -1,85 +1,59 @@
-# Sea Tool — 轻量原生数字取证与数据恢复桌面软件
+# Sea Tool — 电子数据只读检验勘验与 TB 级 MCP 取证平台
 
-**Sea Tool** 是基于 Rust 与 [Slint](https://slint.dev/)（`fluent-light` 样式）构建的跨平台原生桌面取证软件，参考司法部行业标准 **SF/T 0146-2023**、**SF/Z JD0400002-2015** 与 **GB/T 29361**，实现四阶段聚焦工作流（`01 案件` → `02 结构` → `03 文件` → `04 报告`）。
+基于 **Rust + Slint 1.18.1 (`fluent-light`)** 构建的原生桌面电子数据检验与本地 MCP 取证分析平台，面向涉案存储介质提供只读隔离勘验、单趟流式哈希与全盘特征索引、多分区深度文件系统与未分配空间恢复、6 源超时间线分析、密码学防篡改审计链及本地受控 `seatool-mcp` 工具服务。
 
-## 核心特性与合规红线
+## 核心技术架构（P0 / P1 / P2）
 
-1. **纯原生桌面形态**：编译为独立桌面可执行文件，无浏览器/WebView 套壳。
-2. **只读证据打开**：`.dd` / `.raw` / `.img` / `.vhd`（Fixed & Dynamic）/ `.E01`（EWF）全部以严格只读句柄打开，绝不向源镜像写入任何字节。
-3. **物理隔离拦截**：案件隔离目录独立存储于工作文件夹；加载镜像前执行规范化绝对路径前缀校验，位于案件目录及子目录内的镜像立即阻断并写入 `ISOLATION_BLOCK`（`BLOCKED`）审计日志。
-4. **固定 4 MB 分块流式哈希**：采用 `4,194,304` 字节固定缓冲区分块计算并复核 `SHA-256` / `MD5`，内存占用恒定，支持实时进度汇报。
-5. **只读追加审计日志**：关键动作以 `append` 模式逐行写入 `audit_log.jsonl`，无删改或清空入口。
-6. **纯 Markdown 报告**：仅导出标准 `.md` 六章节取证报告与 `.csv` 全盘文件哈希清单，不提供 HTML 报告导出。
+### 1. P0 多容器只读块设备与单趟流式流水线
+- **统一块设备抽象 (`VirtualBlockDevice`)**：原生支持 **RAW/dd/512/4Kn**、**Fixed/Dynamic/Differencing VHD**（Footer/Header 验证与父链映射）、**64 TiB 稀疏 VHDX**（64-bit BAT + 只读内存 `"loge"` 日志回放，零磁盘写回）、**EnCase E01 / Ex01**（zlib chunk + 索引偏移缓存）。
+- **单趟 4 MiB 流式流水线 (`run_single_pass_pipeline`)**：单次顺序 I/O 同步完成全盘 **SHA-256 + MD5 + BLAKE3** 三哈希校验、候选 DBR 扇区采集与 **64 KiB 跨块重叠去重 (`BoundaryDeduplicator`)** 原始串 IOC 扫描。配合 `SinglePassPageCache` 页缓存复用，`DRF2024.vhd` 实盘装载核态 `ReadOps < 200`、总读盘放大比 `<= 1.05x`。
+- **只读与写隔离铁律**：严格通过只读打开、设备物理磁盘拦截（记 `ISOLATION_BLOCK`）与工作区隔离保障检材零修改。
 
-## 工程结构
+### 2. P1 TB 级 SQLite WAL / FTS5 索引与 Slint 原生虚拟滚动
+- **零内存全量拷贝 (`PagedSqliteIndex` + `PagedSqliteFileModel`)**：案件索引持久化至 `case_index.db`（WAL 模式 + PRAGMA 调优 + `fts5` trigram 子串检索引擎）。UI 列表固定按 **128 行/页、最多 24 页 LRU、8,192 行稀疏键集锚点** 懒加载翻页，支持 `150 ms` 搜索防抖与 `rusqlite::InterruptHandle` 陈旧查询抢占取消，百万行工况常驻内存可控且首屏 `< 50 ms`。
+- **4 KB 任意偏移懒加载查看器**：文件详情支持 `上一页 4KB / 下一页 4KB` 十六进制与可视化串窗口分页，按需直接经由缓存 `VirtualBlockDevice` 读取，不加载大文件全文。
 
-```text
-SeaTool/
-├── Cargo.toml
-├── build.rs                      # Slint fluent-light 编译配置
-├── Makefile                      # 跨平台一键构建、测试与打包入口
-├── README.md
-├── scripts/
-│   ├── build.ps1                 # Windows/MinGW 构建、测试、Smoke 与 ZIP 打包脚本
-│   └── gnu_linker.rs             # 中文路径下 MinGW GNU 链接器 ASCII 参数重映射器
-├── ui/
-│   ├── main_window.slint         # Layout B 主窗口（顶部 34px + 侧轨 62px + 主画布 + 底部 25px）
-│   ├── stage_case.slint          # 01 案件（三态渐进状态机）
-│   ├── stage_struct.slint        # 02 结构（引导异常重定位 + 扇区分布条 + 裁剪参数表）
-│   ├── stage_files.slint         # 03 文件（动态非零筛选胶囊 + 文件表 + 可折叠 310px 详情栏）
-│   └── stage_report.slint        # 04 报告（全宽 Markdown 预览与倒序只读审计日志）
-├── src/
-│   ├── lib.rs
-│   ├── main.rs                   # 原生 GUI 入口、异步线程调度与 --smoke-check
-│   ├── types.rs                  # 共享数据结构与 BPB 物理扇区换算模型
-│   ├── case_store.rs             # 001 递增建案、物理隔离守护与纯文本 JSON 持久化
-│   ├── hasher.rs                 # 4 MB 分块流式 SHA-256 / MD5 固定与复核器
-│   ├── sector_probe.rs           # RAW/VHD/E01 容器、0x1FE 体检、512B 55AA 扫描与 BPB 核算
-│   ├── fs_scanner.rs             # NTFS (已删除/隐藏/ADS) & FAT12/16/32 (0xE5/LFN)、魔数比对、EXIF GPS
-│   ├── strings_ioc.rs            # 4 KB Strings/Hex 提取与六类敏感线索确定性正则引擎
-│   ├── audit_logger.rs           # 只读追加 audit_log.jsonl 记录器
-│   └── md_reporter.rs            # 纯 Markdown (.md) 报告与 CSV 清单导出器
-└── tests/
-    └── forensic_acceptance.rs    # 物理隔离、五类检材 E2E 验收与异常文件鲁棒性测试
-```
+### 3. 深度文件系统勘验、雕刻恢复与规则研判
+- **多分区全盘勘验与虚像 DBR 重定位**：支持单盘多分区自动联合扫描（如 FAT32 + NTFS），并支持正常多分区盘与受损引导盘的交互式虚拟 DBR 切换与恢复。
+- **深度取证语义**：解析 **NTFS `$I30` 索引 Slack、`$LogFile` (`RSTR/RCRD`)、`$UsnJrnl`、`$Recycle.Bin` (`$I`)、Timestomping 双时间戳对抗** 与 **FAT32 长/短文件名还原、删除簇再分配屏蔽与 UTC+8→UTC 时间归一化**；额外覆盖 exFAT 与 EXT4 只读解析。
+- **全盘位图掩码雕刻 (`carver`)**：基于 `DiskAllocationMap` 仅扫描未分配簇（杜绝 `$UpCase` 等系统元文件误雕刻），覆盖 **OLE2/DOC、OOXML/ZIP、JPEG、PNG、PDF、SQLite3、GIF** 7 类文件魔数与边界校验。
+- **TOML/YARA 规则引擎 (`RulesEngine`) 与容器深扫 (`container_scan`)**：内嵌标准规则与结构化校验器（**Luhn 银行卡、中国身份证 18 位校验码、手机号、RFC IP/邮箱/URL 及 XML 命名空间噪声剔除**），支持 ZIP/OOXML/OLE2 二进制文档提取分析。
+- **6 源超级时间线与密码学审计链**：融合 `FS MAC`、`NTFS $UsnJrnl`、`$LogFile`、`$Recycle.Bin`、`Registry Hive (SYSTEM/SAM/NTUSER.DAT)`、`Windows EVTX`（含 `SYSTEM\TimeZoneInformation\Bias` 自动时区感知），提供 **MAD 异常突发簇检测**、原生 Slint 突发柱状图、**TSK Bodyfile v3** 导出及 **SHA-256 哈希链 + 可选 Ed25519 签名（`04 报告` 支持“一键验真”）**。
 
-## 环境依赖与构建运行
+### 4. P2 本地受控取证 MCP 服务 (`seatool-mcp`)
+- **双传输兼容**：完整实现 JSON-RPC 2.0 规范，支持 `--stdio` 与强制 `127.0.0.1:<port>` 的 Streamable HTTP + live SSE 传输（拒绝 `0.0.0.0`/非本地地址、强制 `Host`/`Origin` `403` 防 DNS 重绑定、256-bit Bearer `401` 常量时间鉴权）。
+- **12 个取证工具与安全纵深防御**：涵盖案件浏览、分区分析、游标分页检索（HMAC-SHA256 防篡改 `-32004` 与快照代次失效 `-32005`）、窗口读取、IOC 查询、虚像 DBR 预览、完整性复核、报告生成（严禁 `.html/.htm` `-32015`）及安全隔离导出（严格沙箱与防路径穿越 `-32016`）；集成 **5 层非信任文本净化 + Unicode RLO/Tag 剥离**、窗口 PII 同步脱敏、以及 **4 级 Egress DLP 外发阻断 (`EGRESS_DLP_BLOCK`)**。
 
-- **Rust 工具链**：Rust `>= 1.92`（Windows MinGW GNU 或 MSVC；Linux / WSL 通用）。
-- **可选外部工具**：若系统 `PATH` 中已安装 The Sleuth Kit (`fls`)，状态栏会标识 TSK 可用；未安装时自动使用内置纯 Rust NTFS / FAT / EWF 解析引擎，无需额外运行库即可独立运行。
+## 仓库目录结构
 
-### Windows (PowerShell / mingw32-make)
+- `src/main.rs`：Slint 原生桌面端主入口、`PagedSqliteFileModel` 虚拟滚动、150 ms 搜索防抖与后台流水线调度
+- `src/lib.rs`：`load_and_analyze_evidence` 单趟集成流水线、`relocate_virtual_dbr`、`PagedSqliteIndex`
+- `src/bin/seatool_mcp.rs`：`seatool-mcp` 无头取证 MCP 服务二进制入口
+- `src/block_dev/`：`VirtualBlockDevice` 及 RAW / VHD / VHDX / E01-Ex01 只读容器实现
+- `src/pipeline.rs`：单趟 4 MiB 流式三哈希、候选 DBR 采集与 64 KiB 跨边界 IOC 去重
+- `src/fs/`、`src/fs_scanner.rs`、`src/sector_probe.rs`：MBR/GPT/DBR 探针及 FAT/NTFS/exFAT/EXT4 深度恢复解析器
+- `src/carver.rs`、`src/container_scan.rs`：`DiskAllocationMap` 掩码雕刻与办公文档/压缩包解析
+- `src/parsers/`、`src/timeline.rs`：Registry Hive / EVTX 解析与 6 源超时间线 MAD 突发分析 / Bodyfile 导出
+- `src/rules_engine.rs`、`src/strings_ioc.rs`：TOML/YARA 规则引擎、6 类校验器、PII 脱敏与 4 KB 串/Hex 提取
+- `src/case_sqlite.rs`、`src/case_store.rs`、`src/audit_logger.rs`、`src/md_reporter.rs`：SQLite WAL/FTS5 索引、案件沙箱、SHA-256/Ed25519 审计链及 Markdown/CSV 报告生成
+- `src/mcp/`：MCP Schema、Dispatcher Handlers、5 层提示注入防御/游标签名、Axum HTTP/SSE 传输与 Egress DLP 网关
+- `ui/`：Slint `=1.18.1` (`fluent-light`) 界面视图 (`theme_widgets.slint`, `main_window.slint`, `stage_*.slint`)
+- `scripts/build.ps1`：支持 `SEA_TOOL_BUILD_SLOT` 隔离构建的工作区编译、测试、Smoke 验收与打包脚本
+- `tests/`：`forensic_acceptance.rs` 与 `upgrade_verification.rs` 端到端取证及 P0/P1/P2 验证套件
+
+## 构建、验收与运行
 
 ```powershell
-# 运行单元测试与五类检材端到端验收测试
-mingw32-make test
-# 或: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 test
+# 使用独立编译槽检查 / 构建 / 全量测试 / 冒烟测试 / 发布打包
+$env:SEA_TOOL_BUILD_SLOT = 'bp'
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 check
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 test
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 smoke
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 package
 
-# 编译独立发行可执行文件 (输出至 dist/SeaTool.exe)
-mingw32-make release
-
-# 启动原生桌面程序
-mingw32-make run
-
-# 运行自检 smoke test 并生成交付源码压缩包
-mingw32-make smoke
-mingw32-make package
+# 启动本地 MCP Server（stdio 或严格回环 HTTP）
+.\dist\seatool-mcp.exe --workspace <cases_dir> --stdio
+.\dist\seatool-mcp.exe --workspace <cases_dir> --http 127.0.0.1:8787
 ```
 
-### Linux / WSL
-
-```bash
-make test
-make release
-./dist/SeaTool
-```
-
-## 测试检材操作指南
-
-1. **新建/打开案件（`01 案件`）**：输入取证对象、取证人员并选择工作文件夹路径，点击「创建案件」生成 `<序号>-<对象>` 隔离目录；在右侧列表单击高亮、双击或按 `Enter` 打开已有案件。
-2. **加载并固定证据源**：选择位于案件目录之外的 `.vhd` / `.dd` / `.raw` / `.img` / `.E01` 镜像，观察 `4 MB` 流式 `SHA-256` 进度条；可随时在状态 ③ 点击「复核哈希」二次验证整盘一致性。
-3. **引导异常排查与备份 DBR 重定位（`02 结构`）**：
-   - 面对首扇区 `0x1FE` 抹除镜像（如 `DRF2024.vhd`），程序自动跳转至 `02 结构` 展示红色诊断条并挂载 `#63` 有效分区。
-   - 面对格式化空卷镜像（如 `Format-2.vhd`），在顶部「引导扇区」下拉框切换至扫描找回的 `#512` 备份 DBR，即刻在内存中无损重建目录树。
-4. **异常筛查与正则提取（`03 文件`）**：使用顶部动态非零筛选胶囊（`敏感线索`、`已删除`、`隐藏`、`ADS流`、`签名不符`、`已标记`）与中英文搜索框定位目标文件；在右侧详情栏查看默认置前的 `Strings` 原文、`Hex`、16 字节魔数比对、EXIF GPS 与六类正则线索，打标后点击「导出副本」隔离提取至 `exports/`。
-5. **只读日志与纯 Markdown 报告（`04 报告`）**：切换查看 `Markdown 报告 (.md)` 与倒序 `审计日志`，点击「导出报告 (.md)」生成六章节取证报告至 `reports/`。
+打包产物位于 `dist\SeaTool.exe`、`dist\seatool-mcp.exe` 及压缩归档包 `2024080903010_徐海洋_ForensicTool.zip`。
