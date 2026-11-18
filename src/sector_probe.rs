@@ -333,6 +333,7 @@ pub fn open_image_stream(path: &Path) -> Result<Box<dyn ImageStream>, String> {
                 e01_embedded_md5: embedded_md5,
                 e01_md5_verified: md5_verified,
                 e01_md5_status_text: Some(status_text),
+                ..Default::default()
             },
         }));
     }
@@ -367,6 +368,7 @@ pub fn open_image_stream(path: &Path) -> Result<Box<dyn ImageStream>, String> {
                         e01_embedded_md5: None,
                         e01_md5_verified: None,
                         e01_md5_status_text: None,
+                        ..Default::default()
                     },
                 }));
             } else if disk_type == 3 {
@@ -415,6 +417,7 @@ pub fn open_image_stream(path: &Path) -> Result<Box<dyn ImageStream>, String> {
                         e01_embedded_md5: None,
                         e01_md5_verified: None,
                         e01_md5_status_text: None,
+                        ..Default::default()
                     },
                 }));
             } else {
@@ -443,6 +446,7 @@ pub fn open_image_stream(path: &Path) -> Result<Box<dyn ImageStream>, String> {
             e01_embedded_md5: None,
             e01_md5_verified: None,
             e01_md5_status_text: None,
+            ..Default::default()
         },
     }))
 }
@@ -533,6 +537,7 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
             mft_start_sector: Some(mft_start_sector),
             mft_mirr_start_sector: Some(mft_mirr_start_sector),
             mft_record_size: Some(mft_record_size),
+            ..Default::default()
         });
     }
 
@@ -626,6 +631,7 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
         mft_start_sector: None,
         mft_mirr_start_sector: None,
         mft_record_size: None,
+        ..Default::default()
     })
 }
 

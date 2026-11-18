@@ -708,6 +708,7 @@ fn scan_ntfs_volume(
                 ads_stream_name: if sname.is_empty() { None } else { Some(sname) },
                 first_cluster: None,
                 first_sector: phys_sector,
+                ..Default::default()
             });
             next_id += 1;
         }
@@ -1124,6 +1125,7 @@ fn scan_fat_dir_bytes(
             ads_stream_name: None,
             first_cluster: if first_cluster >= 2 { Some(first_cluster) } else { None },
             first_sector,
+            ..Default::default()
         });
     }
 

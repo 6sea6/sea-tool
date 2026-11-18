@@ -50,9 +50,10 @@ build:
 	cargo build
 
 release:
-	cargo build --release
+	cargo build --release --bin SeaTool --bin seatool-mcp
 	mkdir -p dist
 	cp target/release/SeaTool dist/SeaTool
+	cp target/release/seatool-mcp dist/seatool-mcp
 
 dev:
 	cargo run

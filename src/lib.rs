@@ -1,10 +1,21 @@
 pub mod audit_logger;
+pub mod block_dev;
+pub mod carver;
+pub mod case_sqlite;
 pub mod case_store;
+pub mod container_scan;
+pub mod evidence_graph;
+pub mod fs;
 pub mod fs_scanner;
 pub mod hasher;
+pub mod mcp;
 pub mod md_reporter;
+pub mod parsers;
+pub mod pipeline;
+pub mod rules_engine;
 pub mod sector_probe;
 pub mod strings_ioc;
+pub mod timeline;
 pub mod types;
 
 use crate::audit_logger::{append_log, AuditStatus};

@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "SeaTool"
 path = "src/main.rs"
 
+[[bin]]
+name = "seatool-mcp"
+path = "src/bin/seatool_mcp.rs"
+
 [dependencies]
 slint = { version = "=1.18.1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "accessibility"] }
 i-slint-backend-winit = { version = "=1.18.1", default-features = false }
@@ -29,6 +33,22 @@ encoding_rs = "0.8"
 regex = "1.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 thiserror = "2.0"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+blake3 = { version = "1", default-features = false, features = ["std"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+roaring = "0.10"
+aho-corasick = "1.1"
+crc32fast = "1.5"
+arc-swap = "1.7"
+toml = "0.8"
+cfb = "0.14"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+getrandom = "0.2"
+hmac = "0.12"
+subtle = "2"
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
+axum = "0.8"
 
 [build-dependencies]
 slint-build = "=1.18.1"

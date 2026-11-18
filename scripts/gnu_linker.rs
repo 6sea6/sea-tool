@@ -35,6 +35,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let root = env::var("SEA_TOOL_LINK_ROOT")?;
     let alias = env::var("SEA_TOOL_LINK_ALIAS")?;
     let linker = env::var("SEA_TOOL_GNU_LINKER")?;
+    let rsp_dir = env::var("SEA_TOOL_RSP_DIR").unwrap_or_else(|_| format!("{alias}\\.build"));
     let mut arguments = Vec::new();
     let mut temporary = Vec::<PathBuf>::new();
 
@@ -48,7 +49,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             if let Some((prefix, path)) = response {
                 let contents = fs::read_to_string(path)?;
                 let target = PathBuf::from(format!(
-                    "{alias}\\.build\\gnu-link-{}-{}.rsp",
+                    "{rsp_dir}\\gnu-link-{}-{}.rsp",
                     std::process::id(),
                     temporary.len()
                 ));
