@@ -1,0 +1,51 @@
+[package]
+name = "sea-tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Sea Tool - 轻量原生数字取证与数据恢复桌面软件"
+
+[lib]
+name = "sea_tool"
+path = "src/lib.rs"
+
+[[bin]]
+name = "SeaTool"
+path = "src/main.rs"
+
+[dependencies]
+slint = { version = "=1.18.1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "accessibility"] }
+i-slint-backend-winit = { version = "=1.18.1", default-features = false }
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+ntfs = "0.4.0"
+ewf = "0.4.10"
+kamadak-exif = "0.6.2"
+encoding_rs = "0.8"
+regex = "1.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+thiserror = "2.0"
+
+[build-dependencies]
+slint-build = "=1.18.1"
+
+[dev-dependencies]
+tempfile = "3"
+flate2 = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2

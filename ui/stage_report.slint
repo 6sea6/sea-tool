@@ -1,0 +1,178 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import {
+    PrimaryButton,
+    SecondaryButton,
+    ToggleButton,
+} from "theme_widgets.slint";
+
+export struct AuditRowItem {
+    seq: string,
+    time: string,
+    actor: string,
+    action: string,
+    target: string,
+    status: string,
+}
+
+export component StageReport inherits Rectangle {
+    in-out property <int> report-tab: 0; // 0: Markdown 报告 (.md), 1: 审计日志 (N)
+    in property <string> markdown-preview: "";
+    in property <[AuditRowItem]> audit-rows: [];
+
+    callback refresh-report();
+    callback export-logs-clicked();
+    callback export-markdown-clicked();
+
+    background: #F4F6F9;
+
+    // 100% 全宽全高无侧栏布局（16px 内边距）
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // 顶部全宽单行工具栏
+        Rectangle {
+            height: 46px;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ToggleButton {
+                        y: 10px;
+                        label: "Markdown 报告 (.md)";
+                        active: root.report-tab == 0;
+                        clicked => {
+                            root.report-tab = 0;
+                            root.refresh-report();
+                        }
+                    }
+                    ToggleButton {
+                        y: 10px;
+                        label: "审计日志 (" + root.audit-rows.length + ")";
+                        active: root.report-tab == 1;
+                        clicked => {
+                            root.report-tab = 1;
+                            root.refresh-report();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    SecondaryButton {
+                        y: 7px;
+                        text: "导出日志 (.jsonl)";
+                        clicked => { root.export-logs-clicked(); }
+                    }
+                    PrimaryButton {
+                        y: 7px;
+                        text: "导出报告 (.md)";
+                        clicked => { root.export-markdown-clicked(); }
+                    }
+                }
+            }
+        }
+
+        // 视图 0：白底圆角卡片 + ScrollView + Text 全宽只读展示纯 Markdown
+        if root.report-tab == 0 : Rectangle {
+            vertical-stretch: 1;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+            clip: true;
+
+            ScrollView {
+                width: 100%;
+                height: 100%;
+
+                VerticalLayout {
+                    padding: 20px;
+                    width: parent.visible-width;
+
+                    Text {
+                        text: root.markdown-preview;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        color: #0F172A;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // 视图 1：只读追加式审计日志倒序表格
+        if root.report-tab == 1 : Rectangle {
+            vertical-stretch: 1;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+            clip: true;
+
+            VerticalLayout {
+                Rectangle {
+                    height: 34px;
+                    background: #F8FAFC;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 16px;
+                        spacing: 10px;
+                        Text { width: 52px; text: "序号"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 176px; text: "UTC 时间"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 92px; text: "操作人"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 184px; text: "动作"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: "操作对象"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 84px; text: "状态"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; horizontal-alignment: center; }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                }
+
+                ListView {
+                    vertical-stretch: 1;
+                    for row in root.audit-rows : Rectangle {
+                        height: 36px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 10px;
+                            Text { width: 52px; text: row.seq; font-size: 12px; font-family: "Consolas"; color: #475569; vertical-alignment: center; }
+                            Text { width: 176px; text: row.time; font-size: 12px; font-family: "Consolas"; color: #334155; vertical-alignment: center; }
+                            Text { width: 92px; text: row.actor; font-size: 12.5px; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                            Text { width: 184px; text: row.action; font-size: 12px; font-family: "Consolas"; font-weight: 600; color: #0A4F4A; vertical-alignment: center; overflow: elide; }
+                            Text { horizontal-stretch: 1; text: row.target; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                            Rectangle {
+                                width: 84px;
+                                height: 22px;
+                                y: 7px;
+                                border-radius: 11px;
+                                background: row.status == "BLOCKED" ? #FEF2F2 : (row.status == "WARN" ? #FEF3C7 : #DFF5F2);
+                                border-width: 1px;
+                                border-color: row.status == "BLOCKED" ? #FECACA : (row.status == "WARN" ? #FCD34D : #99F6E4);
+                                Text {
+                                    text: row.status;
+                                    font-size: 12px;
+                                    font-family: "Consolas";
+                                    font-weight: 700;
+                                    color: row.status == "BLOCKED" ? #B91C1C : (row.status == "WARN" ? #92400E : #0A4F4A);
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                    }
+                }
+            }
+        }
+    }
+}

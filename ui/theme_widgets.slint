@@ -1,0 +1,217 @@
+// Sea Tool 统一浅色自定义控件原语（禁止使用 std-widgets 的 LineEdit / Button / TextEdit）
+// 主色：#0F766E（悬停 #0D655E，按下/深强调 #0A4F4A，浅选中底 #DFF5F2）
+
+export component LightInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text: "";
+    in property <bool> enabled: true;
+    in property <string> font-family: "Microsoft YaHei UI";
+    in property <length> font-size: 13px;
+
+    callback edited(string);
+    callback accepted();
+
+    height: 32px;
+    background: root.enabled ? #FFFFFF : #F1F5F9;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: ti.has-focus ? #0F766E : #CBD5E1;
+    clip: true;
+
+    if root.text == "" && root.placeholder-text != "" : Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: 100%;
+        text: root.placeholder-text;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        color: #94A3B8;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        ti := TextInput {
+            horizontal-stretch: 1;
+            height: 100%;
+            text <=> root.text;
+            enabled: root.enabled;
+            single-line: true;
+            vertical-alignment: center;
+            font-family: root.font-family;
+            font-size: root.font-size;
+            color: #0F172A;
+            selection-background-color: #DFF5F2;
+            selection-foreground-color: #0A4F4A;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
+        }
+    }
+}
+
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 5px;
+    background: !root.enabled ? #94A3B8 : (ta.pressed ? #0A4F4A : (ta.has-hover ? #0D655E : #0F766E));
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            font-size: root.font-size;
+            font-weight: 600;
+            color: #FFFFFF;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SecondaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 5px;
+    background: !root.enabled ? #F8FAFC : (ta.pressed ? #E2E8F0 : (ta.has-hover ? #F1F5F9 : #FFFFFF));
+    border-width: 1px;
+    border-color: !root.enabled ? #E2E8F0 : #CBD5E1;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.text;
+            font-size: root.font-size;
+            font-weight: 500;
+            color: !root.enabled ? #94A3B8 : #1E293B;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component FilterPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 13px;
+    background: root.active ? #DFF5F2 : (ta.has-hover ? #F1F5F9 : #FFFFFF);
+    border-width: 1px;
+    border-color: root.active ? #0F766E : #CBD5E1;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? #0A4F4A : #334155;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ToggleButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 5px;
+    background: root.active ? #0F766E : (ta.has-hover ? #F1F5F9 : #FFFFFF);
+    border-width: 1px;
+    border-color: root.active ? #0F766E : #CBD5E1;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.active ? #FFFFFF : #334155;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ReadOnlyBadge inherits Rectangle {
+    in property <string> text;
+    in property <bool> warn: false;
+
+    height: 24px;
+    border-radius: 12px;
+    background: root.warn ? #FEF3C7 : #DFF5F2;
+    border-width: 1px;
+    border-color: root.warn ? #FCD34D : #99F6E4;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.text;
+            font-family: "Consolas";
+            font-size: 12px;
+            font-weight: 700;
+            color: root.warn ? #92400E : #0A4F4A;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component LightProgressBar inherits Rectangle {
+    in property <float> progress: 0.0;
+
+    height: 8px;
+    border-radius: 4px;
+    background: #E2E8F0;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: 100%;
+        width: parent.width * max(0.0, min(1.0, root.progress));
+        border-radius: 4px;
+        background: #0F766E;
+    }
+}

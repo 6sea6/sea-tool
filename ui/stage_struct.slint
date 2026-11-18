@@ -1,0 +1,272 @@
+import { ComboBox, ScrollView } from "std-widgets.slint";
+
+export struct SectorSegmentItem {
+    name: string,
+    range-text: string,
+    color: color,
+    border-color: color,
+    weight: float,
+}
+
+export struct PartitionRowItem {
+    index: string,
+    start-sector: string,
+    sector-count: string,
+    type-desc: string,
+    bootable: string,
+}
+
+export struct KeyValueItem {
+    key: string,
+    value: string,
+}
+
+export component StageStruct inherits Rectangle {
+    in property <bool> has-boot-anomaly: false;
+    in property <string> anomaly-message: "";
+    in property <[string]> dbr-options: [];
+    in-out property <int> selected-dbr-index: 0;
+
+    in property <[SectorSegmentItem]> sector-segments: [];
+    in property <[PartitionRowItem]> partitions: [];
+    in property <[KeyValueItem]> struct-params: [];
+    in property <string> tsk-status: "";
+
+    callback relocate-dbr(int);
+
+    background: #F4F6F9;
+
+    // 100% 全宽全高流式铺满右侧主画布（外围 18px 内边距）
+    ScrollView {
+        width: 100%;
+        height: 100%;
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 14px;
+            width: parent.visible-width;
+
+            // 仅在检出引导损坏/空卷异常时渲染浅红告警横条与引导扇区切换器
+            if root.has-boot-anomaly : Rectangle {
+                background: #FEF2F2;
+                border-width: 1px;
+                border-color: #FECACA;
+                border-radius: 6px;
+
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text {
+                            text: "引导扇区异常诊断与内存重定位";
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            color: #B91C1C;
+                        }
+                        Text {
+                            text: root.anomaly-message;
+                            font-size: 12.5px;
+                            color: #B91C1C;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        Text {
+                            text: "引导扇区";
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            color: #B91C1C;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            width: 240px;
+                            model: root.dbr-options;
+                            current-index <=> root.selected-dbr-index;
+                            selected => { root.relocate-dbr(root.selected-dbr-index); }
+                        }
+                    }
+                }
+            }
+
+            // 低饱和浅色扇区分布比例条（1px 细边框 + 深色文字）
+            Rectangle {
+                background: #FFFFFF;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "扇区空间结构分布";
+                            font-size: 14.5px;
+                            font-weight: 700;
+                            color: #0F172A;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.tsk-status;
+                            font-size: 12px;
+                            color: #64748B;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for seg in root.sector-segments : Rectangle {
+                            horizontal-stretch: seg.weight;
+                            height: 34px;
+                            border-radius: 4px;
+                            background: seg.color;
+                            border-width: 1px;
+                            border-color: seg.border-color;
+                            Text {
+                                text: seg.name;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: #0F172A;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 16px;
+                        for seg in root.sector-segments : HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                width: 12px;
+                                height: 12px;
+                                y: 2px;
+                                border-radius: 2px;
+                                background: seg.color;
+                                border-width: 1px;
+                                border-color: seg.border-color;
+                            }
+                            Text {
+                                text: seg.name + " (" + seg.range-text + ")";
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                color: #334155;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 条件渲染分区表：单分区（partitions.length <= 1）隐藏重复表格
+            if root.partitions.length > 1 : Rectangle {
+                background: #FFFFFF;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "分区布局列表";
+                        font-size: 14.5px;
+                        font-weight: 700;
+                        color: #0F172A;
+                    }
+
+                    Rectangle {
+                        height: 32px;
+                        background: #F8FAFC;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #E2E8F0;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text { width: 64px; text: "序号"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 130px; text: "起始扇区"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 130px; text: "扇区总数"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: "分区类型"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            Text { width: 84px; text: "活动标志"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        }
+                    }
+
+                    for p in root.partitions : Rectangle {
+                        height: 32px;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text { width: 64px; text: p.index; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
+                            Text { width: 130px; text: p.start-sector; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
+                            Text { width: 130px; text: p.sector-count; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: p.type-desc; font-size: 12.5px; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                            Text { width: 84px; text: p.bootable; font-size: 12px; color: #475569; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+
+            // 按文件系统裁剪的键值参数网格
+            Rectangle {
+                background: #FFFFFF;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "卷结构参数（BPB / 元数据偏移）";
+                        font-size: 14.5px;
+                        font-weight: 700;
+                        color: #0F172A;
+                    }
+
+                    for kv in root.struct-params : Rectangle {
+                        height: 34px;
+                        background: #F8FAFC;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: #E2E8F0;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 12px;
+                            Text {
+                                width: 200px;
+                                text: kv.key;
+                                font-size: 13px;
+                                color: #475569;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: kv.value;
+                                font-size: 12.5px;
+                                font-family: "Consolas";
+                                font-weight: 600;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

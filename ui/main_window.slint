@@ -1,0 +1,704 @@
+import { Palette } from "std-widgets.slint";
+import { ReadOnlyBadge } from "theme_widgets.slint";
+import { StageCase, CaseListItem } from "stage_case.slint";
+import { StageStruct, SectorSegmentItem, PartitionRowItem, KeyValueItem } from "stage_struct.slint";
+import { StageFiles, FileRowItem, IocItem } from "stage_files.slint";
+import { StageReport, AuditRowItem } from "stage_report.slint";
+
+export { CaseListItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, FileRowItem, IocItem, AuditRowItem }
+
+component RailButton inherits Rectangle {
+    in property <string> num-text;
+    in property <string> label-text;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <bool> show-alert-dot: false;
+    callback clicked();
+
+    height: 54px;
+    border-radius: 6px;
+    background: !root.enabled ? transparent : (root.active ? #DFF5F2 : (ta.has-hover ? #F1F5F9 : transparent));
+    border-width: root.active ? 1px : 0px;
+    border-color: #99F6E4;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: root.num-text;
+            font-size: 12px;
+            font-family: "Consolas";
+            font-weight: 700;
+            color: !root.enabled ? #94A3B8 : (root.active ? #0F766E : #475569);
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.label-text;
+            font-size: 12px;
+            font-weight: root.active ? 700 : 500;
+            color: !root.enabled ? #94A3B8 : (root.active ? #0A4F4A : #334155);
+            horizontal-alignment: center;
+        }
+    }
+
+    if root.show-alert-dot && root.enabled : Rectangle {
+        x: parent.width - 13px;
+        y: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: #B91C1C;
+    }
+}
+
+export component MainWindow inherits Window {
+    no-frame: true;
+    title: "Sea Tool";
+    preferred-width: 1280px;
+    preferred-height: 780px;
+    min-width: 1020px;
+    min-height: 600px;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+    background: #FFFFFF;
+
+    init => {
+        Palette.color-scheme = ColorScheme.light;
+    }
+
+    // 无边框窗口控制状态
+    in-out property <bool> is-window-maximized: false;
+
+    // 全局状态
+    in-out property <int> active-stage: 0; // 0: 案件, 1: 结构, 2: 文件, 3: 报告
+    in-out property <int> case-state: 0; // 0: 未建案, 1: 待导源, 2: 已固定
+    in property <string> source-filename: "";
+    in property <string> sha256-prefix: "";
+    in property <int> audit-count: 0;
+    in-out property <string> toast-message: "";
+    in property <bool> toast-is-error: false;
+
+    // Stage 01 属性
+    in-out property <string> new-case-code: "";
+    in-out property <string> new-target-object: "";
+    in-out property <string> new-actor: "";
+    in-out property <string> workspace-root: "";
+    in-out property <int> time-filter-index: 0;
+    in-out property <string> case-search-query: "";
+    in property <[CaseListItem]> case-list: [];
+    in-out property <int> selected-case-index: -1;
+    in property <string> active-case-name: "";
+    in property <string> active-case-id: "";
+    in property <string> active-target-object: "";
+    in property <string> active-actor: "";
+    in property <string> active-created-at: "";
+    in property <string> active-case-dir: "";
+    in-out property <string> isolation-error: "";
+    in property <bool> is-busy: false;
+    in property <float> progress-value: 0.0;
+    in property <string> progress-text: "";
+    in property <string> source-path: "";
+    in property <string> source-format-size: "";
+    in property <string> source-sha256: "";
+    in property <string> source-md5: "";
+    in property <string> verify-status-text: "";
+    in property <int> verify-state: 0;
+
+    // Stage 02 属性
+    in property <bool> has-boot-anomaly: false;
+    in property <string> anomaly-message: "";
+    in property <[string]> dbr-options: [];
+    in-out property <int> selected-dbr-index: 0;
+    in property <[SectorSegmentItem]> sector-segments: [];
+    in property <[PartitionRowItem]> partitions: [];
+    in property <[KeyValueItem]> struct-params: [];
+    in property <string> tsk-status: "";
+
+    // Stage 03 属性
+    in property <int> count-all: 0;
+    in property <int> count-ioc: 0;
+    in property <int> count-deleted: 0;
+    in property <int> count-hidden: 0;
+    in property <int> count-ads: 0;
+    in property <int> count-mismatch: 0;
+    in property <int> count-tagged: 0;
+    in-out property <int> active-pill: 0;
+    in property <[string]> dir-options: ["全部目录"];
+    in-out property <int> dir-index: 0;
+    in property <[string]> ext-options: ["全部后缀"];
+    in-out property <int> ext-index: 0;
+    in-out property <string> file-search-query: "";
+    in property <[FileRowItem]> file-rows: [];
+    in-out property <int> selected-file-id: -1;
+    in-out property <bool> detail-open: false;
+    in property <bool> has-selected-file: false;
+    in property <string> sel-path: "";
+    in property <string> sel-mac-time: "";
+    in property <string> sel-physical-loc: "";
+    in property <string> sel-header-sig: "";
+    in property <string> sel-sha256: "";
+    in-out property <bool> show-hex-mode: false;
+    in property <string> sel-strings-text: "";
+    in property <string> sel-hex-text: "";
+    in property <[IocItem]> sel-iocs: [];
+    in property <string> sel-mismatch-alert: "";
+    in property <string> sel-deleted-alert: "";
+    in property <string> sel-exif-gps: "";
+    in-out property <int> sel-tag-index: 0;
+
+    // Stage 04 属性
+    in-out property <int> report-tab: 0;
+    in property <string> markdown-preview: "";
+    in property <[AuditRowItem]> audit-rows: [];
+
+    // 无边框窗口回调
+    callback window-drag-start();
+    callback window-toggle-maximize();
+    callback window-minimize();
+    callback window-close();
+    callback window-resize(int);
+
+    // 业务回调接口
+    callback pick-workspace-dir();
+    callback create-case-clicked();
+    callback case-filter-changed();
+    callback open-case-at(int);
+    callback switch-case-clicked();
+    callback pick-evidence-clicked();
+    callback reverify-hash-clicked();
+    callback unload-evidence-clicked();
+    callback close-case-clicked();
+    callback relocate-dbr(int);
+    callback file-filter-changed();
+    callback export-csv-clicked();
+    callback file-row-clicked(int);
+    callback tag-changed(int);
+    callback export-copy-clicked();
+    callback refresh-report();
+    callback export-logs-clicked();
+    callback export-markdown-clicked();
+
+    // 最外层包裹 1px #CBD5E1 边框的无边框根容器
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #F4F6F9;
+        border-width: root.is-window-maximized ? 0px : 1px;
+        border-color: #CBD5E1;
+        clip: true;
+
+        VerticalLayout {
+            // 顶部自绘 38px 一体式全宽顶栏（#FFFFFF 底 + 底边 1px #E2E8F0 分割线）
+            Rectangle {
+                height: 38px;
+                background: #FFFFFF;
+
+                HorizontalLayout {
+                    spacing: 0px;
+
+                    // 左侧及空白可拖拽区域（点击拖拽窗口、双击最大化/还原）
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 38px;
+
+                        TouchArea {
+                            pointer-event(ev) => {
+                                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                                    root.window-drag-start();
+                                }
+                            }
+                            double-clicked => {
+                                root.window-toggle-maximize();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            // 自绘 16x16px 圆角青绿徽标（#0F766E 底配白色横条几何图形）
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: 11px;
+                                border-radius: 4px;
+                                background: #0F766E;
+
+                                Rectangle {
+                                    x: 3px;
+                                    y: 4px;
+                                    width: 10px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: #FFFFFF;
+                                }
+                                Rectangle {
+                                    x: 3px;
+                                    y: 7px;
+                                    width: 7px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: #FFFFFF;
+                                }
+                                Rectangle {
+                                    x: 3px;
+                                    y: 10px;
+                                    width: 10px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: #FFFFFF;
+                                }
+                            }
+
+                            Text {
+                                text: "Sea Tool";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+
+                            if root.case-state >= 1 : Rectangle {
+                                width: 1px;
+                                height: 14px;
+                                y: 12px;
+                                background: #CBD5E1;
+                            }
+
+                            if root.case-state >= 1 : Text {
+                                horizontal-stretch: 1;
+                                text: root.active-case-name + " · " + root.active-target-object;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: #334155;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if root.case-state == 0 : Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            if root.case-state == 1 : ReadOnlyBadge {
+                                y: 7px;
+                                warn: true;
+                                text: "待导入源文件";
+                            }
+
+                            if root.case-state == 2 : ReadOnlyBadge {
+                                y: 7px;
+                                text: "rb 只读已固定";
+                            }
+                        }
+                    }
+
+                    // 最右侧三个 44px × 38px 窗口控制按钮（最小化 —、最大化/还原 □、关闭 ×）
+                    Rectangle {
+                        width: 44px;
+                        height: 38px;
+                        background: min-ta.has-hover ? #F1F5F9 : transparent;
+
+                        min-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.window-minimize(); }
+                        }
+
+                        Rectangle {
+                            x: 17px;
+                            y: 18px;
+                            width: 10px;
+                            height: 1.5px;
+                            background: #334155;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 44px;
+                        height: 38px;
+                        background: max-ta.has-hover ? #F1F5F9 : transparent;
+
+                        max-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.window-toggle-maximize(); }
+                        }
+
+                        if !root.is-window-maximized : Rectangle {
+                            x: 17px;
+                            y: 14px;
+                            width: 10px;
+                            height: 10px;
+                            border-width: 1.5px;
+                            border-color: #334155;
+                            background: transparent;
+                        }
+
+                        if root.is-window-maximized : Rectangle {
+                            x: 19px;
+                            y: 13px;
+                            width: 8px;
+                            height: 8px;
+                            border-width: 1.4px;
+                            border-color: #334155;
+                            background: transparent;
+                        }
+                        if root.is-window-maximized : Rectangle {
+                            x: 16px;
+                            y: 16px;
+                            width: 8px;
+                            height: 8px;
+                            border-width: 1.4px;
+                            border-color: #334155;
+                            background: max-ta.has-hover ? #F1F5F9 : #FFFFFF;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 44px;
+                        height: 38px;
+                        background: close-ta.has-hover ? #EF4444 : transparent;
+
+                        close-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.window-close(); }
+                        }
+
+                        Path {
+                            x: 17px;
+                            y: 14px;
+                            width: 10px;
+                            height: 10px;
+                            stroke-width: 1.5px;
+                            stroke: close-ta.has-hover ? #FFFFFF : #334155;
+                            commands: "M 0 0 L 10 10 M 10 0 L 0 10";
+                        }
+                    }
+                }
+
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+            }
+
+            // 下部工作区：左侧 62px 极窄阶段轨直通到底 + 右侧满幅主画布（无底部冗余状态栏）
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                // 左侧固定 62px 极窄阶段侧轨（#F8FAFC 底 + 右侧 1px #E2E8F0 分割线）
+                Rectangle {
+                    width: 62px;
+                    background: #F8FAFC;
+
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 6px;
+
+                        RailButton {
+                            num-text: "01";
+                            label-text: "案件";
+                            active: root.active-stage == 0;
+                            enabled: true;
+                            clicked => { root.active-stage = 0; }
+                        }
+                        RailButton {
+                            num-text: "02";
+                            label-text: "结构";
+                            active: root.active-stage == 1;
+                            enabled: root.case-state == 2;
+                            show-alert-dot: root.has-boot-anomaly;
+                            clicked => { root.active-stage = 1; }
+                        }
+                        RailButton {
+                            num-text: "03";
+                            label-text: "文件";
+                            active: root.active-stage == 2;
+                            enabled: root.case-state == 2;
+                            clicked => { root.active-stage = 2; }
+                        }
+                        RailButton {
+                            num-text: "04";
+                            label-text: "报告";
+                            active: root.active-stage == 3;
+                            enabled: root.case-state >= 1;
+                            clicked => {
+                                root.active-stage = 3;
+                                root.refresh-report();
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        // 左侧导航轨底部紧凑状态胶囊（直通到底）
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 5px;
+                            background: root.case-state == 2 ? #DFF5F2 : #F1F5F9;
+                            border-width: 1px;
+                            border-color: root.case-state == 2 ? #99F6E4 : #E2E8F0;
+
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 4px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: 10px;
+                                    border-radius: 3.5px;
+                                    background: root.case-state == 2 ? #0F766E : #94A3B8;
+                                }
+                                Text {
+                                    text: root.case-state == 2 ? "rb" : "空闲";
+                                    font-size: 12px;
+                                    font-family: root.case-state == 2 ? "Consolas" : "Microsoft YaHei UI";
+                                    font-weight: 700;
+                                    color: root.case-state == 2 ? #0A4F4A : #64748B;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: #E2E8F0; }
+                }
+
+                // 右侧满幅主画布（#F4F6F9 底，直通到底）
+                Rectangle {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    background: #F4F6F9;
+                    clip: true;
+
+                    if root.active-stage == 0 : StageCase {
+                        width: 100%;
+                        height: 100%;
+                        case-state <=> root.case-state;
+                        new-case-code <=> root.new-case-code;
+                        new-target-object <=> root.new-target-object;
+                        new-actor <=> root.new-actor;
+                        workspace-root <=> root.workspace-root;
+                        time-filter-index <=> root.time-filter-index;
+                        case-search-query <=> root.case-search-query;
+                        case-list: root.case-list;
+                        selected-case-index <=> root.selected-case-index;
+                        active-case-name: root.active-case-name;
+                        active-case-id: root.active-case-id;
+                        active-target-object: root.active-target-object;
+                        active-actor: root.active-actor;
+                        active-created-at: root.active-created-at;
+                        active-case-dir: root.active-case-dir;
+                        isolation-error: root.isolation-error;
+                        is-busy: root.is-busy;
+                        progress-value: root.progress-value;
+                        progress-text: root.progress-text;
+                        source-filename: root.source-filename;
+                        source-path: root.source-path;
+                        source-format-size: root.source-format-size;
+                        source-sha256: root.source-sha256;
+                        source-md5: root.source-md5;
+                        verify-status-text: root.verify-status-text;
+                        verify-state: root.verify-state;
+
+                        pick-workspace-dir => { root.pick-workspace-dir(); }
+                        create-case-clicked => { root.create-case-clicked(); }
+                        case-filter-changed => { root.case-filter-changed(); }
+                        open-case-at(idx) => { root.open-case-at(idx); }
+                        switch-case-clicked => { root.switch-case-clicked(); }
+                        pick-evidence-clicked => { root.pick-evidence-clicked(); }
+                        reverify-hash-clicked => { root.reverify-hash-clicked(); }
+                        unload-evidence-clicked => { root.unload-evidence-clicked(); }
+                        close-case-clicked => { root.close-case-clicked(); }
+                    }
+
+                    if root.active-stage == 1 : StageStruct {
+                        width: 100%;
+                        height: 100%;
+                        has-boot-anomaly: root.has-boot-anomaly;
+                        anomaly-message: root.anomaly-message;
+                        dbr-options: root.dbr-options;
+                        selected-dbr-index <=> root.selected-dbr-index;
+                        sector-segments: root.sector-segments;
+                        partitions: root.partitions;
+                        struct-params: root.struct-params;
+                        tsk-status: root.tsk-status;
+                        relocate-dbr(idx) => { root.relocate-dbr(idx); }
+                    }
+
+                    if root.active-stage == 2 : StageFiles {
+                        width: 100%;
+                        height: 100%;
+                        count-all: root.count-all;
+                        count-ioc: root.count-ioc;
+                        count-deleted: root.count-deleted;
+                        count-hidden: root.count-hidden;
+                        count-ads: root.count-ads;
+                        count-mismatch: root.count-mismatch;
+                        count-tagged: root.count-tagged;
+                        active-pill <=> root.active-pill;
+                        dir-options: root.dir-options;
+                        dir-index <=> root.dir-index;
+                        ext-options: root.ext-options;
+                        ext-index <=> root.ext-index;
+                        search-query <=> root.file-search-query;
+                        file-rows: root.file-rows;
+                        selected-file-id <=> root.selected-file-id;
+                        detail-open <=> root.detail-open;
+                        has-selected-file: root.has-selected-file;
+                        sel-path: root.sel-path;
+                        sel-mac-time: root.sel-mac-time;
+                        sel-physical-loc: root.sel-physical-loc;
+                        sel-header-sig: root.sel-header-sig;
+                        sel-sha256: root.sel-sha256;
+                        show-hex-mode <=> root.show-hex-mode;
+                        sel-strings-text: root.sel-strings-text;
+                        sel-hex-text: root.sel-hex-text;
+                        sel-iocs: root.sel-iocs;
+                        sel-mismatch-alert: root.sel-mismatch-alert;
+                        sel-deleted-alert: root.sel-deleted-alert;
+                        sel-exif-gps: root.sel-exif-gps;
+                        sel-tag-index <=> root.sel-tag-index;
+
+                        filter-changed => { root.file-filter-changed(); }
+                        export-csv-clicked => { root.export-csv-clicked(); }
+                        file-row-clicked(id) => { root.file-row-clicked(id); }
+                        tag-changed(idx) => { root.tag-changed(idx); }
+                        export-copy-clicked => { root.export-copy-clicked(); }
+                    }
+
+                    if root.active-stage == 3 : StageReport {
+                        width: 100%;
+                        height: 100%;
+                        report-tab <=> root.report-tab;
+                        markdown-preview: root.markdown-preview;
+                        audit-rows: root.audit-rows;
+                        refresh-report => { root.refresh-report(); }
+                        export-logs-clicked => { root.export-logs-clicked(); }
+                        export-markdown-clicked => { root.export-markdown-clicked(); }
+                    }
+
+                    // 非阻塞右上角 Toast / 异常提示浮条
+                    if root.toast-message != "" : Rectangle {
+                        x: parent.width - self.width - 18px;
+                        y: 14px;
+                        width: min(parent.width - 36px, 460px);
+                        height: 34px;
+                        border-radius: 6px;
+                        background: root.toast-is-error ? #FEF2F2 : #DFF5F2;
+                        border-width: 1px;
+                        border-color: root.toast-is-error ? #FECACA : #99F6E4;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.toast-message;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: root.toast-is-error ? #B91C1C : #0A4F4A;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                y: 6px;
+                                border-radius: 4px;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toast-message = ""; }
+                                }
+                                Text {
+                                    text: "×";
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: root.toast-is-error ? #B91C1C : #0A4F4A;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 四边与四角 5px 透明拖拽缩放热区（未最大化时激活）
+        if !root.is-window-maximized : TouchArea {
+            x: 8px; y: 0px; width: parent.width - 16px; height: 5px;
+            mouse-cursor: n-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(0);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: 8px; y: parent.height - 5px; width: parent.width - 16px; height: 5px;
+            mouse-cursor: s-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(1);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: 0px; y: 8px; width: 5px; height: parent.height - 16px;
+            mouse-cursor: w-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(2);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: parent.width - 5px; y: 8px; width: 5px; height: parent.height - 16px;
+            mouse-cursor: e-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(3);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: 0px; y: 0px; width: 8px; height: 8px;
+            mouse-cursor: nw-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(4);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: parent.width - 8px; y: 0px; width: 8px; height: 8px;
+            mouse-cursor: ne-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(5);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: 0px; y: parent.height - 8px; width: 8px; height: 8px;
+            mouse-cursor: sw-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(6);
+                }
+            }
+        }
+        if !root.is-window-maximized : TouchArea {
+            x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px;
+            mouse-cursor: se-resize;
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.window-resize(7);
+                }
+            }
+        }
+    }
+}
