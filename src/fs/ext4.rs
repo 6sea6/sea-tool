@@ -614,14 +614,14 @@ pub fn scan_ext4_volume_full(
     load_ext4_block_bitmaps(dev, &sb, &groups, &mut alloc_map)?;
 
     let mut visited_dirs: HashSet<u32> = HashSet::new();
-    let mut dir_queue: VecDeque<(u32, String)> = VecDeque::new();
-    dir_queue.push_back((2, "/".to_string()));
+    let mut dir_queue: VecDeque<(u32, String, bool)> = VecDeque::new();
+    dir_queue.push_back((2, "/".to_string(), false));
     visited_dirs.insert(2);
 
-    let mut discovered: Vec<(Ext4DirEntry, String, ParsedInode)> = Vec::new();
+    let mut discovered: Vec<(Ext4DirEntry, String, ParsedInode, bool)> = Vec::new();
     let mut seen_entries: HashSet<(u32, String, bool)> = HashSet::new();
 
-    while let Some((dir_ino, dir_path)) = dir_queue.pop_front() {
+    while let Some((dir_ino, dir_path, parent_hidden)) = dir_queue.pop_front() {
         let Some(dir_inode) = read_inode(dev, &sb, &groups, dir_ino)? else {
             continue;
         };
@@ -653,21 +653,21 @@ pub fn scan_ext4_volume_full(
                 };
                 let is_dir = (inode.mode & 0xF000) == 0x4000 || de.file_type == 2;
                 let is_reg = (inode.mode & 0xF000) == 0x8000 || de.file_type == 1;
+                let entry_hidden = parent_hidden || de.name.starts_with('.');
 
                 if is_dir && !de.is_deleted_slack && visited_dirs.insert(de.ino) {
-                    dir_queue.push_back((de.ino, full_path));
+                    dir_queue.push_back((de.ino, full_path, entry_hidden));
                 } else if is_reg && seen_entries.insert((de.ino, full_path.clone(), de.is_deleted_slack))
                 {
-                    discovered.push((de, full_path, inode));
+                    discovered.push((de, full_path, inode, entry_hidden));
                 }
             }
         }
     }
 
     let mut entries = Vec::with_capacity(discovered.len());
-    for (idx, (de, full_path, inode)) in discovered.into_iter().enumerate() {
+    for (idx, (de, full_path, inode, is_hidden)) in discovered.into_iter().enumerate() {
         let is_deleted = de.is_deleted_slack || inode.links_count == 0 || inode.dtime != 0;
-        let is_hidden = de.name.starts_with('.');
         let (parent_dir, disp_name, extension) = split_ext_and_parent(&full_path);
 
         let exts = inode_block_extents(dev, &sb, &inode)?;
@@ -724,6 +724,7 @@ pub fn scan_ext4_volume_full(
             mtime_utc: inode.mtime_utc,
             atime_utc: inode.atime_utc,
             ctime_utc: inode.ctime_utc,
+            etime_utc: String::new(),
             status_label: format_status_label(is_deleted, is_hidden, false, inspect.sig_mismatch),
             is_deleted,
             is_hidden,
@@ -756,6 +757,8 @@ pub fn scan_ext4_volume_full(
             recycle_orig_path: None,
             deleted_at_utc: None,
             blake3: inspect.blake3,
+            md5: inspect.md5,
+            doc_metadata: Vec::new(),
         });
     }
 
@@ -919,5 +922,6 @@ mod tests {
         assert!(ghost.is_deleted);
         assert_eq!(ghost.recoverability_state, "Intact");
         assert!(ghost.strings_preview.contains("ext4_slack_hit"));
+        crate::assert_pure_volume_import(&dev.data, "EXT4", 2);
     }
 }

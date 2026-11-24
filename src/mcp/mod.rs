@@ -1,13 +1,19 @@
-//! Local Forensics MCP Server subsystem (`stdio` + `127.0.0.1` Streamable HTTP).
+//! Local Forensics MCP Server subsystem (`stdio`, `--bridge`, and `127.0.0.1` Streamable HTTP).
 
+pub mod bridge;
 pub mod dlp_egress;
 pub mod handlers;
+pub mod history;
 pub mod http_transport;
+pub mod runtime;
 pub mod schema;
 pub mod security;
+pub mod telemetry;
 
-use crate::case_store::{default_config_path, load_config};
+use crate::case_store::{default_config_path, load_config, resolve_default_workspace_root};
+use crate::mcp::bridge::{parse_loopback_bridge_url, run_stdio_bridge_loop_with_fallback};
 use crate::mcp::handlers::McpServer;
+use crate::mcp::history::{HeadlessTraceObserver, McpCaseRecorder};
 use crate::mcp::http_transport::{
     generate_random_bearer_token, run_http_server, validate_loopback_bind_addr,
     McpRequestProcessor, ProgressCallback,
@@ -16,6 +22,7 @@ use crate::mcp::schema::{
     JsonRpcRequest, JsonRpcResponse, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_REQUEST,
     JSONRPC_PARSE_ERROR,
 };
+use crate::mcp::telemetry::McpActivityObserver;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -28,6 +35,10 @@ pub enum TransportMode {
     Http {
         bind_addr: String,
         token: Option<String>,
+    },
+    Bridge {
+        url: String,
+        token: String,
     },
 }
 
@@ -49,10 +60,7 @@ fn default_workspace_fallback() -> PathBuf {
         }
     }
     let cfg = load_config(&default_config_path());
-    if !cfg.workspace_root.trim().is_empty() {
-        return PathBuf::from(cfg.workspace_root);
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    resolve_default_workspace_root(&cfg)
 }
 
 /// Parses CLI arguments into `McpCliConfig` without side effects (unit-testable).
@@ -61,9 +69,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_cli_args_with_env(args, None)
+}
+
+/// Parses CLI arguments with an optional `SEATOOL_MCP_TOKEN` environment fallback.
+pub fn parse_cli_args_with_env<I, S>(
+    args: I,
+    env_token: Option<String>,
+) -> Result<McpCliConfig, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut workspace: Option<PathBuf> = None;
     let mut saw_stdio = false;
     let mut http_addr: Option<String> = None;
+    let mut bridge_url: Option<String> = None;
     let mut token: Option<String> = None;
     let mut allow_raw_pii = false;
     let mut show_help = false;
@@ -97,6 +118,12 @@ where
                     .ok_or_else(|| "Missing value for --http <127.0.0.1:port>".to_string())?;
                 http_addr = Some(val.as_ref().to_string());
             }
+            "--bridge" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "Missing value for --bridge <http://127.0.0.1:port/mcp>".to_string())?;
+                bridge_url = Some(val.as_ref().to_string());
+            }
             "--token" => {
                 let val = iter
                     .next()
@@ -117,6 +144,13 @@ where
                 }
                 http_addr = Some(val.to_string());
             }
+            other if other.starts_with("--bridge=") => {
+                let val = &other["--bridge=".len()..];
+                if val.is_empty() {
+                    return Err("Empty value for --bridge=".to_string());
+                }
+                bridge_url = Some(val.to_string());
+            }
             other if other.starts_with("--token=") => {
                 let val = &other["--token=".len()..];
                 if val.is_empty() {
@@ -130,17 +164,29 @@ where
         }
     }
 
-    if saw_stdio && http_addr.is_some() {
-        return Err("Cannot specify both --stdio and --http simultaneously.".to_string());
+    let mode_count = usize::from(saw_stdio)
+        + usize::from(http_addr.is_some())
+        + usize::from(bridge_url.is_some());
+    if mode_count > 1 {
+        return Err("Cannot combine --stdio, --http, and --bridge simultaneously.".to_string());
     }
+
+    let effective_token = token
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| env_token.filter(|t| !t.trim().is_empty()));
 
     let transport = if let Some(addr) = http_addr {
         // Immediately enforce 127.0.0.1:<port> loopback policy before runtime startup
         let _ = validate_loopback_bind_addr(&addr)?;
         TransportMode::Http {
             bind_addr: addr,
-            token,
+            token: effective_token,
         }
+    } else if let Some(url) = bridge_url {
+        let _ = parse_loopback_bridge_url(&url)?;
+        let tok = effective_token
+            .ok_or_else(|| "--bridge requires SEATOOL_MCP_TOKEN env or --token <secret>".to_string())?;
+        TransportMode::Bridge { url, token: tok }
     } else {
         TransportMode::Stdio
     };
@@ -154,7 +200,8 @@ where
     })
 }
 
-/// Processes newline-delimited JSON-RPC 2.0 frames from `reader` and writes responses strictly to `writer`.
+/// Processes newline-delimited JSON-RPC 2.0 frames (single objects or batches) from `reader`
+/// and writes responses strictly to `writer`.
 pub fn run_stdio_loop<R: std::io::Read, W: Write + Send + 'static>(
     server: Arc<McpServer>,
     reader: R,
@@ -185,6 +232,66 @@ pub fn run_stdio_loop<R: std::io::Read, W: Write + Send + 'static>(
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            let batch: Vec<JsonRpcRequest> = match serde_json::from_str(trimmed) {
+                Ok(b) => b,
+                Err(e) => {
+                    let err_resp = JsonRpcResponse::err(
+                        Value::Null,
+                        JSONRPC_PARSE_ERROR,
+                        format!("Parse error: {e}"),
+                        None,
+                    );
+                    let json = serde_json::to_string(&err_resp).unwrap_or_default();
+                    write_line(&shared_writer, &json)?;
+                    continue;
+                }
+            };
+            if batch.is_empty() {
+                let err_resp = JsonRpcResponse::err(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    "Invalid Request: empty JSON-RPC batch",
+                    None,
+                );
+                let json = serde_json::to_string(&err_resp).unwrap_or_default();
+                write_line(&shared_writer, &json)?;
+                continue;
+            }
+            let mut responses = Vec::new();
+            for req in batch {
+                if req.jsonrpc != "2.0" {
+                    responses.push(JsonRpcResponse::err(
+                        req.id.unwrap_or(Value::Null),
+                        JSONRPC_INVALID_REQUEST,
+                        "Invalid Request: jsonrpc must be '2.0'",
+                        None,
+                    ));
+                    continue;
+                }
+                let req_id_for_err = req.id.clone().unwrap_or(Value::Null);
+                let w_cb = Arc::clone(&shared_writer);
+                let progress_cb: ProgressCallback = Arc::new(move |notif| {
+                    if let Ok(notif_json) = serde_json::to_string(&notif) {
+                        if let Ok(mut guard) = w_cb.lock() {
+                            let _ = writeln!(guard, "{notif_json}");
+                            let _ = guard.flush();
+                        }
+                    }
+                });
+                match server.handle_json_rpc(req, None, Some(progress_cb)) {
+                    Ok(Some(r)) => responses.push(r),
+                    Ok(None) => {}
+                    Err(e) => responses.push(JsonRpcResponse::err(req_id_for_err, e.code, e.message, e.data)),
+                }
+            }
+            if !responses.is_empty() {
+                let json_str = serde_json::to_string(&responses).unwrap_or_default();
+                write_line(&shared_writer, &json_str)?;
+            }
             continue;
         }
 
@@ -253,12 +360,14 @@ pub fn run_stdio_loop<R: std::io::Read, W: Write + Send + 'static>(
 
 /// CLI entrypoint invoked by `seatool-mcp` binary.
 pub fn run_cli() -> Result<(), String> {
-    let cfg = parse_cli_args(std::env::args().skip(1))?;
+    let env_token = std::env::var("SEATOOL_MCP_TOKEN").ok();
+    let cfg = parse_cli_args_with_env(std::env::args().skip(1), env_token)?;
 
     if cfg.show_help {
         eprintln!(
             "seatool-mcp {} (Sea Tool Forensics MCP Server)\n\
-             Usage: seatool-mcp --workspace <dir> [--stdio | --http 127.0.0.1:<port>] [--token <secret>] [--allow-raw-pii]",
+             Usage: seatool-mcp --workspace <dir> [--stdio | --http 127.0.0.1:<port> | --bridge http://127.0.0.1:<port>/mcp] [--token <secret>] [--allow-raw-pii]\n\
+             Env:   SEATOOL_WORKSPACE=<cases_dir>, SEATOOL_MCP_TOKEN=<bearer_token> (preferred over --token)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -268,10 +377,16 @@ pub fn run_cli() -> Result<(), String> {
         return Ok(());
     }
 
-    let server = Arc::new(McpServer::new(cfg.workspace.clone(), cfg.allow_raw_pii));
-
     match cfg.transport {
         TransportMode::Stdio => {
+            let recorder = Arc::new(McpCaseRecorder::new(cfg.workspace.clone()));
+            let obs: Arc<dyn McpActivityObserver> =
+                Arc::new(HeadlessTraceObserver::new(Arc::clone(&recorder)));
+            let server = Arc::new(McpServer::with_observer(
+                cfg.workspace.clone(),
+                cfg.allow_raw_pii,
+                Some(obs),
+            ));
             eprintln!(
                 "[seatool-mcp] stdio mode ready (workspace={}, allow_raw_pii={})",
                 cfg.workspace.display(),
@@ -279,9 +394,19 @@ pub fn run_cli() -> Result<(), String> {
             );
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            run_stdio_loop(server, stdin.lock(), stdout)
+            let res = run_stdio_loop(server, stdin.lock(), stdout);
+            let _ = recorder.flush_pending();
+            res
         }
         TransportMode::Http { bind_addr, token } => {
+            let recorder = Arc::new(McpCaseRecorder::new(cfg.workspace.clone()));
+            let obs: Arc<dyn McpActivityObserver> =
+                Arc::new(HeadlessTraceObserver::new(Arc::clone(&recorder)));
+            let server = Arc::new(McpServer::with_observer(
+                cfg.workspace.clone(),
+                cfg.allow_raw_pii,
+                Some(obs),
+            ));
             let secret = match token {
                 Some(t) if !t.trim().is_empty() => t,
                 _ => generate_random_bearer_token()?,
@@ -290,7 +415,35 @@ pub fn run_cli() -> Result<(), String> {
                 .enable_all()
                 .build()
                 .map_err(|e| format!("Failed to start Tokio runtime: {e}"))?;
-            rt.block_on(run_http_server(&bind_addr, server, secret))
+            let res = rt.block_on(run_http_server(&bind_addr, server, secret));
+            let _ = recorder.flush_pending();
+            res
+        }
+        TransportMode::Bridge { url, token } => {
+            let recorder = Arc::new(McpCaseRecorder::new(cfg.workspace.clone()));
+            let obs: Arc<dyn McpActivityObserver> =
+                Arc::new(HeadlessTraceObserver::new(Arc::clone(&recorder)));
+            let fallback = Arc::new(McpServer::with_observer(
+                cfg.workspace.clone(),
+                cfg.allow_raw_pii,
+                Some(obs),
+            ));
+            eprintln!(
+                "[seatool-mcp] stdio bridge targeting {url} (offline fallback workspace={})",
+                cfg.workspace.display()
+            );
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let res = run_stdio_bridge_loop_with_fallback(
+                &url,
+                &token,
+                Some(fallback),
+                Some(default_config_path()),
+                stdin.lock(),
+                stdout,
+            );
+            let _ = recorder.flush_pending();
+            res
         }
     }
 }
@@ -328,6 +481,51 @@ mod tests {
         assert!(parse_cli_args(["--http", "0.0.0.0:8787"]).is_err());
         assert!(parse_cli_args(["--http", "192.168.1.5:8787"]).is_err());
         assert!(parse_cli_args(["--stdio", "--http", "127.0.0.1:8787"]).is_err());
+
+        let br_ok = parse_cli_args([
+            "--bridge",
+            "http://127.0.0.1:8787/mcp",
+            "--token",
+            "tok123",
+        ])
+        .unwrap();
+        assert_eq!(
+            br_ok.transport,
+            TransportMode::Bridge {
+                url: "http://127.0.0.1:8787/mcp".to_string(),
+                token: "tok123".to_string(),
+            }
+        );
+        assert!(parse_cli_args(["--bridge", "http://127.0.0.1:8787/mcp"]).is_err());
+        assert!(parse_cli_args([
+            "--bridge",
+            "http://192.168.1.5:8787/mcp",
+            "--token",
+            "tok123"
+        ])
+        .is_err());
+        assert!(parse_cli_args([
+            "--stdio",
+            "--bridge",
+            "http://127.0.0.1:8787/mcp",
+            "--token",
+            "tok123"
+        ])
+        .is_err());
+
+        // SEATOOL_MCP_TOKEN env fallback works for --bridge and --http without exposing secret in argv
+        let br_env = parse_cli_args_with_env(
+            ["--bridge", "http://127.0.0.1:8787/mcp"],
+            Some("env-secret-tok".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            br_env.transport,
+            TransportMode::Bridge {
+                url: "http://127.0.0.1:8787/mcp".to_string(),
+                token: "env-secret-tok".to_string(),
+            }
+        );
     }
 
     #[derive(Clone, Default)]
@@ -368,6 +566,6 @@ mod tests {
         let r2: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(r2["id"], 2);
         let r3: Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 30);
     }
 }

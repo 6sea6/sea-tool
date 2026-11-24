@@ -1,8 +1,12 @@
-//! Pure-Rust artifact parsers (Windows Registry Hive and EVTX event logs).
+//! Pure-Rust artifact parsers (Windows Registry Hive, EVTX, Browser, LNK, Prefetch, and Linux logs).
 
 use chrono::DateTime;
 
+pub mod browser_parser;
 pub mod evtx_parser;
+pub mod linux_artifacts;
+pub mod lnk_parser;
+pub mod prefetch_parser;
 pub mod reg_hive;
 
 const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;

@@ -1,5 +1,23 @@
-// Sea Tool 统一浅色自定义控件原语（禁止使用 std-widgets 的 LineEdit / Button / TextEdit）
+// Sea Tool 统一浅色自定义控件原语（禁止使用 std-widgets 的 LineEdit / Button / TextEdit / ComboBox）
 // 主色：#0F766E（悬停 #0D655E，按下/深强调 #0A4F4A，浅选中底 #DFF5F2）
+
+import { ScrollView, ListView } from "std-widgets.slint";
+
+export global UiActions {
+    callback copy-text(string);
+    callback open-path-in-folder(string);
+}
+
+export struct McpHexCompareUiRow {
+    offset-hex: string,
+    hex-pre: string,
+    hex-hit: string,
+    hex-post: string,
+    text-pre: string,
+    text-hit: string,
+    text-post: string,
+    has-hit: bool,
+}
 
 export component LightInput inherits Rectangle {
     in-out property <string> text;
@@ -213,5 +231,449 @@ export component LightProgressBar inherits Rectangle {
         width: parent.width * max(0.0, min(1.0, root.progress));
         border-radius: 4px;
         background: #0F766E;
+    }
+}
+
+export component VerticalSplitter inherits Rectangle {
+    in property <bool> show-line: false;
+    callback dragged(length);
+    callback reset-clicked();
+
+    width: 10px;
+    background: transparent;
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: ta.pressed ? 2px : 1px;
+        height: 100%;
+        background: ta.pressed ? #0F766E : (ta.has-hover ? #94A3B8 : (root.show-line ? #E2E8F0 : transparent));
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: ew-resize;
+        moved => {
+            if self.pressed {
+                root.dragged(self.mouse-x - self.pressed-x);
+            }
+        }
+        double-clicked => {
+            root.reset-clicked();
+        }
+    }
+}
+
+export component HorizontalSplitter inherits Rectangle {
+    in property <bool> show-line: false;
+    callback dragged(length);
+    callback reset-clicked();
+
+    height: 10px;
+    background: transparent;
+
+    Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 100%;
+        height: ta.pressed ? 2px : 1px;
+        background: ta.pressed ? #0F766E : (ta.has-hover ? #94A3B8 : (root.show-line ? #E2E8F0 : transparent));
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 28px;
+        height: 4px;
+        border-radius: 2px;
+        background: ta.pressed ? #0F766E : (ta.has-hover ? #64748B : #CBD5E1);
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: ns-resize;
+        moved => {
+            if self.pressed {
+                root.dragged(self.mouse-y - self.pressed-y);
+            }
+        }
+        double-clicked => {
+            root.reset-clicked();
+        }
+    }
+}
+
+component LightComboOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 4px;
+    background: root.selected ? #DFF5F2 : (opt-ta.pressed ? #E2E8F0 : (opt-ta.has-hover ? #F1F5F9 : transparent));
+
+    opt-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if root.selected : Rectangle {
+        x: 3px;
+        y: 7px;
+        width: 3px;
+        height: 14px;
+        border-radius: 1.5px;
+        background: #0F766E;
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: root.selected ? 700 : 400;
+            color: root.selected ? #0A4F4A : #1E293B;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component LightComboBox inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    in property <bool> open-upward: false;
+    in property <length> popup-min-width: 0px;
+    callback selected(string);
+
+    private property <bool> popup-open: false;
+    private property <length> item-h: 28px;
+    private property <int> visible-items: min(8, max(1, root.model.length));
+    private property <length> popup-h: root.visible-items * root.item-h + max(0, root.visible-items - 1) * 2px + 10px;
+    private property <string> current-text: (root.current-index >= 0 && root.current-index < root.model.length) ? root.model[root.current-index] : "";
+
+    height: 32px;
+    background: !root.enabled ? #F8FAFC : (trigger-ta.pressed ? #F1F5F9 : (trigger-ta.has-hover ? #F8FAFC : #FFFFFF));
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.popup-open ? #0F766E : (trigger-ta.has-hover && root.enabled ? #94A3B8 : #CBD5E1);
+    clip: true;
+
+    trigger-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if root.model.length > 0 {
+                root.popup-open = true;
+                popup.show();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 9px;
+        spacing: 6px;
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.current-text;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: root.enabled ? #0F172A : #94A3B8;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Path {
+            width: 8px;
+            height: 5px;
+            y: (parent.height - self.height) / 2;
+            stroke-width: 1.5px;
+            stroke: !root.enabled ? #94A3B8 : (root.popup-open ? #0F766E : #64748B);
+            commands: root.popup-open ? "M 0.5 4.5 L 4 1 L 7.5 4.5" : "M 0.5 1 L 4 4.5 L 7.5 1";
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.open-upward ? (-root.popup-h - 4px) : (root.height + 4px);
+        width: max(root.width, root.popup-min-width);
+        height: root.popup-h;
+        close-policy: close-on-click-outside;
+        forward-focus: popup-fs;
+
+        popup-fs := FocusScope {
+            width: 100%;
+            height: 100%;
+
+            focus-changed-event => {
+                if !self.has-focus {
+                    root.popup-open = false;
+                }
+            }
+
+            key-pressed(ev) => {
+                if ev.text == Key.Escape || ev.text == Key.Return {
+                    root.popup-open = false;
+                    popup.close();
+                    return accept;
+                }
+                if ev.text == Key.UpArrow && root.current-index > 0 {
+                    root.current-index -= 1;
+                    root.selected(root.model[root.current-index]);
+                    return accept;
+                }
+                if ev.text == Key.DownArrow && root.current-index + 1 < root.model.length {
+                    root.current-index += 1;
+                    root.selected(root.model[root.current-index]);
+                    return accept;
+                }
+                reject
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #FFFFFF;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #CBD5E1;
+                clip: true;
+
+                if root.model.length <= 8 : VerticalLayout {
+                    padding: 4px;
+                    spacing: 2px;
+                    alignment: start;
+
+                    for value[idx] in root.model : LightComboOption {
+                        label: value;
+                        selected: idx == root.current-index;
+                        clicked => {
+                            root.current-index = idx;
+                            root.popup-open = false;
+                            popup.close();
+                            root.selected(value);
+                        }
+                    }
+                }
+
+                if root.model.length > 8 : ScrollView {
+                    width: 100%;
+                    height: 100%;
+
+                    VerticalLayout {
+                        width: parent.visible-width;
+                        padding: 4px;
+                        spacing: 2px;
+                        alignment: start;
+
+                        for value[idx] in root.model : LightComboOption {
+                            label: value;
+                            selected: idx == root.current-index;
+                            clicked => {
+                                root.current-index = idx;
+                                root.popup-open = false;
+                                popup.close();
+                                root.selected(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component CopyMicroButton inherits Rectangle {
+    in property <string> payload;
+    in property <string> label: "复制";
+
+    height: 20px;
+    border-radius: 4px;
+    background: ta.pressed ? #CCFBF1 : (ta.has-hover ? #F0FDFA : #F8FAFC);
+    border-width: 1px;
+    border-color: ta.has-hover ? #99F6E4 : #CBD5E1;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        Text {
+            text: root.label;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: root.payload != "" ? #0F766E : #94A3B8;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if root.payload != "" {
+                UiActions.copy-text(root.payload);
+            }
+        }
+    }
+}
+
+export component StructuredHexView inherits Rectangle {
+    in property <[McpHexCompareUiRow]> rows: [];
+    in property <string> ascii-header: "ASCII";
+
+    background: #FFFFFF;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: #CBD5E1;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 26px;
+            background: #F1F5F9;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
+                Text {
+                    width: 88px;
+                    text: "物理偏移";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: #334155;
+                    vertical-alignment: center;
+                }
+                Text {
+                    width: 316px;
+                    text: "Hex (16 字节/行)";
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: #334155;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 1px; background: #CBD5E1; }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.ascii-header;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    color: #0A4F4A;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for hline in root.rows : Rectangle {
+                height: 24px;
+                background: hline.has-hit ? #F0FDFA : #FFFFFF;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 6px;
+                    Text {
+                        width: 88px;
+                        text: hline.offset-hex;
+                        font-family: "Consolas";
+                        font-size: 11.5px;
+                        color: hline.has-hit ? #0F766E : #64748B;
+                        font-weight: hline.has-hit ? 700 : 400;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        width: 316px;
+                        clip: true;
+                        HorizontalLayout {
+                            spacing: 0px;
+                            if hline.hex-pre != "" : Text {
+                                text: hline.hex-pre;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #334155;
+                                vertical-alignment: center;
+                            }
+                            if hline.hex-hit != "" : Rectangle {
+                                y: 2px;
+                                height: 20px;
+                                border-radius: 3px;
+                                background: #CCFBF1;
+                                HorizontalLayout {
+                                    padding-left: 1px;
+                                    padding-right: 1px;
+                                    Text {
+                                        text: hline.hex-hit;
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: #0A4F4A;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            if hline.hex-post != "" : Text {
+                                text: hline.hex-post;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #334155;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                    Rectangle { width: 1px; background: #E2E8F0; }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+                        HorizontalLayout {
+                            spacing: 0px;
+                            if hline.text-pre != "" : Text {
+                                text: hline.text-pre;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+                            if hline.text-hit != "" : Rectangle {
+                                y: 2px;
+                                height: 20px;
+                                border-radius: 3px;
+                                background: #CCFBF1;
+                                HorizontalLayout {
+                                    padding-left: 2px;
+                                    padding-right: 2px;
+                                    Text {
+                                        text: hline.text-hit;
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: #0A4F4A;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            if hline.text-post != "" : Text {
+                                text: hline.text-post;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+            }
+        }
     }
 }

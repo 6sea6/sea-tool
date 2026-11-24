@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Sea Tool MCP Server Evaluation Suite (mcp-builder specification)
+  Target deterministic forensic fixture: `build_synthetic_ext4_forensic_disk` in `tests/p0_p1_verification.rs`
+  (case: `现场扣押U盘`, image: `forensic_ext4.dd`, strictly read-only, independent, multi-hop QA pairs).
+-->
+<evaluation>
+  <qa_pair>
+    <question>Using the read-only forensic MCP tools, locate the EXT4 case corresponding to the seized USB drive and inspect its extracted host OS artifacts. What hostname is configured on that Linux system?</question>
+    <answer>ForensicBox</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>In the seized USB EXT4 forensic case, correlate the Linux host artifacts and kernel system log events to identify the external USB mass-storage device attached to the host. What is the hardware serial number of that USB device?</question>
+    <answer>9988AABB</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Check the Linux host artifacts and timeline records in the seized USB EXT4 case for local printing activity. What is the exact filename of the document sent to the CUPS print queue?</question>
+    <answer>plan.pdf</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Inspect the partition directory tree of the seized USB EXT4 case to locate a hidden dot-directory directly under the root, then trace the file inside it to the extracted network indicators. What publicly routable IPv4 address is referenced in that hidden file?</question>
+    <answer>198.51.100.44</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>List the files located directly at the root directory of the seized USB EXT4 case, locate the temporary Office compound file stored there, and examine its internal OLE2 SummaryInformation properties. What document template filename is recorded?</question>
+    <answer>Report.dotx</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Locate the Word compound temporary file at the root of the seized USB EXT4 partition and inspect its decoded document text. What Beijing-area landline phone number (including hyphen) appears in the internal notice?</question>
+    <answer>010-12345678</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Examine the user account artifacts (or /etc/passwd contents) in the seized USB EXT4 case to find the non-root interactive user whose home directory resides under /home. What is that account's username?</question>
+    <answer>charlie</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Query the unallocated space signature-carving hits for the seized USB EXT4 case and identify the carved image file. At what zero-based 512-byte LBA sector number does that carved JPEG hit start?</question>
+    <answer>480</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Inspect the Linux configuration files and host artifacts in the seized USB EXT4 case to determine the system timezone setting. What IANA timezone identifier is configured?</question>
+    <answer>Asia/Shanghai</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Navigate the directory tree of the seized USB EXT4 case to find the hidden subdirectory at the partition root, locate the text file inside it, and read its decoded file window. What uppercase underscore-delimited marker token appears right before the public IPv4 field?</question>
+    <answer>ALPHA_KEYWORD_MARKER</answer>
+  </qa_pair>
+</evaluation>

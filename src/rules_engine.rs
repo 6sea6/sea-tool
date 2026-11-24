@@ -979,6 +979,37 @@ fn validator_regexes() -> &'static ValidatorRegexes {
     })
 }
 
+fn is_forensic_ipv6_candidate(s: &str, ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || s.len() < 7 {
+        return false;
+    }
+    // Reject degenerate shorthand stubs like `98::`, `::ce`, `::99` commonly produced by random binary entropy
+    if s.starts_with("::") || s.ends_with("::") {
+        return false;
+    }
+    let colons = s.matches(':').count();
+    let non_empty_groups = s.split(':').filter(|g| !g.is_empty()).count();
+    if non_empty_groups < 2 {
+        return false;
+    }
+    if s.contains("::") {
+        if colons >= 3 {
+            return true;
+        }
+        // Two-colon compressed IPv6 (e.g. `fe80::1`, `fd00::1`, `2001::1`) must start with a 4-hex assigned prefix
+        let first = s.split(':').next().unwrap_or("");
+        if first.len() != 4 {
+            return false;
+        }
+        let Ok(prefix) = u16::from_str_radix(first, 16) else {
+            return false;
+        };
+        matches!(prefix, 0x2000..=0x3FFF | 0xFC00..=0xFDFF | 0xFE80..=0xFEBF | 0xFF00..=0xFFFF)
+    } else {
+        colons == 7 && non_empty_groups == 8
+    }
+}
+
 fn run_builtin_validators<F>(text: &str, chunk_offset: u64, stride: u64, push_hit: &mut F)
 where
     F: FnMut(&str, String, IocScope, Option<String>, u64, String),
@@ -1015,15 +1046,22 @@ where
 
     for m in re.ipv6.find_iter(text) {
         let s = m.as_str();
-        if s.len() < 4 || s.matches(':').count() < 2 {
+        if s.len() < 7 || s.matches(':').count() < 2 {
             continue;
         }
-        let prev_bad = m.start() > 0 && (bytes[m.start() - 1].is_ascii_alphanumeric() || bytes[m.start() - 1] == b':');
-        let next_bad = m.end() < bytes.len() && (bytes[m.end()].is_ascii_alphanumeric() || bytes[m.end()] == b':');
+        let prev_bad = m.start() > 0
+            && (bytes[m.start() - 1].is_ascii_alphanumeric()
+                || matches!(bytes[m.start() - 1], b':' | b'.' | b'_'));
+        let next_bad = m.end() < bytes.len()
+            && (bytes[m.end()].is_ascii_alphanumeric()
+                || matches!(bytes[m.end()], b':' | b'.' | b'_'));
         if prev_bad || next_bad {
             continue;
         }
         if let Ok(ip) = Ipv6Addr::from_str(s) {
+            if !is_forensic_ipv6_candidate(s, ip) {
+                continue;
+            }
             let scope = classify_ipv6_scope(ip);
             let note = match scope {
                 IocScope::PrivateOrReserved => "IPv6 (PrivateOrReserved)",
@@ -1272,14 +1310,46 @@ where
 // PII & RFC1918 Redaction (`redact_pii_text`)
 // ============================================================================
 
-/// 对任意输出文本执行 PII、凭据、RFC1918 私网 IP 及公网 URL 脱敏（供 MCP 窗口读取与报告共用）
-pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
+/// 单条脱敏规则命中统计与安全前后对比摘要（不包含明文完整值）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionRuleAudit {
+    pub rule_label: &'static str,
+    pub count: usize,
+    pub before_sample: String,
+    pub after_sample: String,
+}
+
+/// Generates a non-sensitive abbreviated summary of a redacted token (e.g. `"138…78 (11B)"`).
+pub fn abbreviate_sensitive_token(raw: &str) -> String {
+    let char_cnt = raw.chars().count();
+    let byte_len = raw.len();
+    if char_cnt <= 6 {
+        format!("<{byte_len}B>")
+    } else {
+        let head: String = raw.chars().take(3).collect();
+        let tail: String = raw
+            .chars()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{head}…{tail} ({byte_len}B)")
+    }
+}
+
+/// 对任意输出文本执行 PII、凭据、RFC1918 私网 IP 及公网 URL 脱敏，返回脱敏文本与规则计数及对比摘要
+pub fn redact_pii_text_with_audit(
+    text: &str,
+    mode: RedactionMode,
+) -> (String, Vec<RedactionRuleAudit>) {
     if mode == RedactionMode::Raw || text.is_empty() {
-        return text.to_string();
+        return (text.to_string(), Vec::new());
     }
     let re = validator_regexes();
     let bytes = text.as_bytes();
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut replacements: Vec<(usize, usize, String, &'static str)> = Vec::new();
 
     let hash_token = |val: &str| format!("[SHA256:{}]", &sha256_hex(val.as_bytes())[..16]);
 
@@ -1290,7 +1360,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
             RedactionMode::Hashed => hash_token(m.as_str()),
             RedactionMode::Raw => unreachable!(),
         };
-        replacements.push((m.start(), m.end(), rep));
+        replacements.push((m.start(), m.end(), rep, "PEM 私钥块"));
     }
 
     // 2. JWT
@@ -1301,7 +1371,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
                 RedactionMode::Hashed => hash_token(m.as_str()),
                 RedactionMode::Raw => unreachable!(),
             };
-            replacements.push((m.start(), m.end(), rep));
+            replacements.push((m.start(), m.end(), rep, "JWT 认证令牌"));
         }
     }
 
@@ -1319,7 +1389,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
             RedactionMode::Hashed => hash_token(s),
             RedactionMode::Raw => unreachable!(),
         };
-        replacements.push((m.start(), m.end(), rep));
+        replacements.push((m.start(), m.end(), rep, "云访问密钥 (AK/SK)"));
     }
 
     // 4. Key=Value 凭据（全部遮蔽 value，避免泄漏弱口令）
@@ -1335,7 +1405,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
             }
             RedactionMode::Raw => unreachable!(),
         };
-        replacements.push((full.start(), full.end(), rep));
+        replacements.push((full.start(), full.end(), rep, "口令/密钥凭据"));
     }
 
     // 5. 银行卡 / 手机号 / 18 位身份证
@@ -1365,7 +1435,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
                     RedactionMode::Hashed => hash_token(id_cand),
                     RedactionMode::Raw => unreachable!(),
                 };
-                replacements.push((start, i + 1, rep));
+                replacements.push((start, i + 1, rep, "18位身份证号"));
             }
             i += 1;
             continue;
@@ -1382,7 +1452,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
                 RedactionMode::Hashed => hash_token(run),
                 RedactionMode::Raw => unreachable!(),
             };
-            replacements.push((start, i, rep));
+            replacements.push((start, i, rep, "国内手机号码"));
         } else if is_valid_bank_card(run) {
             let rep = match mode {
                 RedactionMode::Masked => {
@@ -1391,14 +1461,14 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
                 RedactionMode::Hashed => hash_token(run),
                 RedactionMode::Raw => unreachable!(),
             };
-            replacements.push((start, i, rep));
+            replacements.push((start, i, rep, "银行卡号 (Luhn)"));
         } else if rb.len() == 18 && is_valid_cn_national_id(run) {
             let rep = match mode {
                 RedactionMode::Masked => format!("{}********{}", &run[..6], &run[14..]),
                 RedactionMode::Hashed => hash_token(run),
                 RedactionMode::Raw => unreachable!(),
             };
-            replacements.push((start, i, rep));
+            replacements.push((start, i, rep, "18位身份证号"));
         }
     }
 
@@ -1424,7 +1494,7 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
                     }
                     RedactionMode::Raw => unreachable!(),
                 };
-                replacements.push((m.start(), m.end(), rep));
+                replacements.push((m.start(), m.end(), rep, "RFC1918 私网地址"));
             }
         }
     }
@@ -1454,26 +1524,52 @@ pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
                 RedactionMode::Hashed => hash_token(trimmed),
                 RedactionMode::Raw => unreachable!(),
             };
-            replacements.push((m.start(), url_end, rep));
+            replacements.push((m.start(), url_end, rep, "公网 URL 降维 (Defang)"));
         }
     }
 
-    // 合并区间：按 start 升序、较长区间优先（若私有 IP 在公网/URL 内部，已在 #6 替换）
-    // 为保证 URL 中的私有 IP 不被重复覆盖且外层更长凭据不被内层拆分：
+    // 合并区间：按 start 升序、较长区间优先
     replacements.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0))));
 
     let mut out = String::with_capacity(text.len() + 64);
     let mut cursor = 0usize;
-    for (s, e, rep) in replacements {
+    let mut audits: Vec<RedactionRuleAudit> = Vec::new();
+    for (s, e, rep, rule_label) in replacements {
         if s < cursor {
             continue;
         }
+        let orig_slice = &text[s..e];
         out.push_str(&text[cursor..s]);
         out.push_str(&rep);
         cursor = e;
+        if let Some(existing) = audits.iter_mut().find(|a| a.rule_label == rule_label) {
+            existing.count += 1;
+        } else {
+            audits.push(RedactionRuleAudit {
+                rule_label,
+                count: 1,
+                before_sample: abbreviate_sensitive_token(orig_slice),
+                after_sample: rep,
+            });
+        }
     }
     out.push_str(&text[cursor..]);
-    out
+    (out, audits)
+}
+
+/// 对任意输出文本执行 PII、凭据、RFC1918 私网 IP 及公网 URL 脱敏，并返回各脱敏规则命中计数
+pub fn redact_pii_text_with_counts(
+    text: &str,
+    mode: RedactionMode,
+) -> (String, Vec<(&'static str, usize)>) {
+    let (out, audits) = redact_pii_text_with_audit(text, mode);
+    let counts = audits.into_iter().map(|a| (a.rule_label, a.count)).collect();
+    (out, counts)
+}
+
+/// 对任意输出文本执行 PII、凭据、RFC1918 私网 IP 及公网 URL 脱敏（供 MCP 窗口读取与报告共用）
+pub fn redact_pii_text(text: &str, mode: RedactionMode) -> String {
+    redact_pii_text_with_audit(text, mode).0
 }
 
 // ============================================================================
@@ -2551,6 +2647,7 @@ mod tests {
             "id={valid_id} bad1={bad_date_id} bad2={bad_chk_id} \
              card1=6222021900047712880 card2=6222021900047712889 \
              priv=192.168.10.5 pub=198.51.100.42 \
+             v6ok1=2001:db8::1 v6ok2=fe80::1 v6bad1=98:: v6bad2=::ce v6bad3=::99 v6bad4=a::b v6bad5=01::23 \
              ns=http://schemas.openxmlformats.org/drawingml/2006/main \
              c2=https://evil.example.cn/drop.bin \
              btc={valid_btc_bech32} eth1={valid_eth} eth2={bad_eth_mixed} \
@@ -2577,6 +2674,17 @@ mod tests {
         assert_eq!(priv_hit.scope, IocScope::PrivateOrReserved);
         let pub_hit = hits.iter().find(|h| h.value == "198.51.100.42").unwrap();
         assert_eq!(pub_hit.scope, IocScope::PublicRoutable);
+
+        let ip_vals: Vec<&str> = hits
+            .iter()
+            .filter(|h| h.category == "IP")
+            .map(|h| h.value.as_str())
+            .collect();
+        assert!(ip_vals.contains(&"2001:db8::1"));
+        assert!(ip_vals.contains(&"fe80::1"));
+        for noise in ["98::", "::ce", "::99", "a::b", "01::23"] {
+            assert!(!ip_vals.contains(&noise), "must reject noisy IPv6 stub {noise}");
+        }
 
         let urls: Vec<&str> = hits
             .iter()

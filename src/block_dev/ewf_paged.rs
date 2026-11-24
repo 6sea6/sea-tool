@@ -201,6 +201,7 @@ pub struct EwfVerifyOutcome {
 
 /// Read-only EWF (.E01/.Ex01/.L01) paged virtual block device (`max_fd <= 64`, sharded LRU cache).
 pub struct EwfPagedDevice {
+    backing_paths: Vec<PathBuf>,
     reader: Option<Arc<EwfReader>>,
     pool: Option<Arc<SegmentHandlePool>>,
     chunk_cache: Option<ShardedLruCache<u64, Arc<Vec<u8>>>>,
@@ -285,6 +286,7 @@ impl EwfPagedDevice {
     /// Placeholder constructor stub preserved for compatibility.
     pub fn unimplemented_stub(info: ContainerInfo, logical_size: u64) -> Self {
         Self {
+            backing_paths: Vec::new(),
             reader: None,
             pool: None,
             chunk_cache: None,
@@ -435,6 +437,7 @@ impl EwfPagedDevice {
         };
 
         Ok(Self {
+            backing_paths: segments,
             reader: Some(Arc::new(reader)),
             pool: pool_opt,
             chunk_cache: Some(chunk_cache),
@@ -470,6 +473,10 @@ impl EwfPagedDevice {
 }
 
 impl VirtualBlockDevice for EwfPagedDevice {
+    fn backing_paths(&self) -> &[PathBuf] {
+        &self.backing_paths
+    }
+
     fn logical_size(&self) -> u64 {
         self.logical_size
     }
@@ -520,7 +527,7 @@ impl VirtualBlockDevice for EwfPagedDevice {
                     got += n;
                 }
                 if got < chunk_valid_len {
-                    raw_page.truncate(got);
+                    return Err(format!("EWF 块 #{chunk_id} 提前结束：{got}/{chunk_valid_len} 字节"));
                 }
                 let arc_page = Arc::new(raw_page);
                 cache.put(chunk_id, Arc::clone(&arc_page));
@@ -719,6 +726,7 @@ mod tests {
 
         let cancelled = AtomicBool::new(true);
         assert!(verify_ewf_device(&dev, &cancelled, |_, _| {}).is_err());
+        crate::hasher::assert_compound_verification(&dev, &e01, &e02);
     }
 
     #[test]

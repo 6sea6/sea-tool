@@ -50,6 +50,7 @@ struct DynamicVhdMeta {
 /// Read-only VHD virtual block device (Fixed / Dynamic / Differencing parent chains).
 #[derive(Debug)]
 pub struct VhdBlockDevice {
+    backing_paths: Vec<PathBuf>,
     file: Option<File>,
     info: ContainerInfo,
     logical_size: u64,
@@ -209,6 +210,7 @@ impl VhdBlockDevice {
     /// Placeholder constructor stub preserved for compatibility.
     pub fn unimplemented_stub(info: ContainerInfo, logical_size: u64) -> Self {
         Self {
+            backing_paths: Vec::new(),
             file: None,
             info,
             logical_size,
@@ -279,6 +281,7 @@ impl VhdBlockDevice {
                 });
 
                 Ok(Self {
+                    backing_paths: vec![path.to_path_buf()],
                     file: Some(file),
                     info: ContainerInfo {
                         format_name: "Fixed VHD".to_string(),
@@ -396,7 +399,10 @@ impl VhdBlockDevice {
                     "Dynamic VHD".to_string()
                 };
 
+                let mut backing_paths = vec![path.to_path_buf()];
+                if let Some(parent) = &parent_dev { backing_paths.extend_from_slice(parent.backing_paths()); }
                 Ok(Self {
+                    backing_paths,
                     file: Some(file),
                     info: ContainerInfo {
                         format_name: fmt_name,
@@ -447,7 +453,7 @@ impl VhdBlockDevice {
         let n = positioned_read(file, block_file_base, &mut bm)
             .map_err(|e| format!("读取 Dynamic VHD 块位图失败 (block={block_idx}): {e}"))?;
         if n < bm.len() {
-            bm[n..].fill(0);
+            return Err("VHD 已分配区提前结束".into());
         }
         let arc_bm = Arc::new(bm);
         dyn_meta.bitmap_cache.put(block_idx, Arc::clone(&arc_bm));
@@ -466,6 +472,10 @@ fn is_sector_present_in_bitmap(bm: &[u8], sec_in_block: usize) -> bool {
 }
 
 impl VirtualBlockDevice for VhdBlockDevice {
+    fn backing_paths(&self) -> &[PathBuf] {
+        &self.backing_paths
+    }
+
     fn logical_size(&self) -> u64 {
         self.logical_size
     }
@@ -508,8 +518,7 @@ impl VirtualBlockDevice for VhdBlockDevice {
                             &mut buf[done + p_done..done + chunk_len],
                         )?;
                         if n == 0 {
-                            buf[done + p_done..done + chunk_len].fill(0);
-                            break;
+                            return Err("VHD 父盘数据提前结束".into());
                         }
                         p_done += n;
                     }
@@ -552,7 +561,7 @@ impl VirtualBlockDevice for VhdBlockDevice {
                     let n = positioned_read(file, data_pos, dst_slice)
                         .map_err(|e| format!("读取 VHD 数据运行块失败: {e}"))?;
                     if n < run_bytes {
-                        dst_slice[n..].fill(0);
+                        return Err("VHD 已分配区提前结束".into());
                     }
                 } else if let Some(parent) = &self.parent {
                     let logical_run_start = cur + cursor_in_chunk as u64;
@@ -563,8 +572,7 @@ impl VirtualBlockDevice for VhdBlockDevice {
                             &mut dst_slice[p_done..],
                         )?;
                         if n == 0 {
-                            dst_slice[p_done..].fill(0);
-                            break;
+                            return Err("VHD 父盘数据提前结束".into());
                         }
                         p_done += n;
                     }
@@ -796,5 +804,6 @@ mod tests {
         let mut blk1 = vec![0u8; 512];
         dev.read_exact_at(block_size as u64, &mut blk1).unwrap();
         assert!(blk1.iter().all(|&b| b == 0x33));
+        crate::hasher::assert_compound_verification(&dev, &child_path, &parent_path);
     }
 }

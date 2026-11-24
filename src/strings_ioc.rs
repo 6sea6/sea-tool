@@ -10,14 +10,170 @@ use std::sync::OnceLock;
 pub const PREVIEW_BYTES_LIMIT: usize = 4096;
 pub const SEARCH_TEXT_BYTES_LIMIT: usize = 256 * 1024;
 
+/// 字符集解码与原始文本搜索编码模式（对应 WinHex 手动字符集切换：ASCII / UTF-8 / GB18030 / UTF-16LE）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextEncoding {
+    #[default]
+    Auto,
+    Ascii,
+    Utf8,
+    Gb18030,
+    Utf16Le,
+}
+
+impl TextEncoding {
+    pub fn from_str_opt(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "ascii" | "latin1" => Ok(Self::Ascii),
+            "utf8" | "utf-8" | "utf_8" => Ok(Self::Utf8),
+            "gb18030" | "gbk" | "gb2312" | "cp936" | "ansi" => Ok(Self::Gb18030),
+            "utf16le" | "utf-16le" | "utf_16le" | "ucs2le" | "ucs-2le" | "utf16" | "utf-16" => {
+                Ok(Self::Utf16Le)
+            }
+            other => Err(format!(
+                "不支持的编码 '{other}'：期望 auto | utf-8 | gbk | utf-16le | ascii（兼容别名 utf8 / gb18030 / utf16le）。"
+            )),
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Ascii,
+            2 => Self::Utf8,
+            3 => Self::Gb18030,
+            4 => Self::Utf16Le,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Auto => 0,
+            Self::Ascii => 1,
+            Self::Utf8 => 2,
+            Self::Gb18030 => 3,
+            Self::Utf16Le => 4,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ascii => "ascii",
+            Self::Utf8 => "utf8",
+            Self::Gb18030 => "gb18030",
+            Self::Utf16Le => "utf16le",
+        }
+    }
+
+    /// Standard MIME/MCP-friendly encoding name (`"auto"` | `"utf-8"` | `"gbk"` | `"utf-16le"` | `"ascii"`).
+    pub fn canonical_mcp_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ascii => "ascii",
+            Self::Utf8 => "utf-8",
+            Self::Gb18030 => "gbk",
+            Self::Utf16Le => "utf-16le",
+        }
+    }
+
+    /// Encodes a search string into target byte sequence for raw disk/sector byte searching.
+    pub fn encode_text(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Auto | Self::Utf8 | Self::Ascii => text.as_bytes().to_vec(),
+            Self::Gb18030 => GB18030.encode(text).0.into_owned(),
+            Self::Utf16Le => {
+                let mut out = Vec::with_capacity(text.len() * 2);
+                for u in text.encode_utf16() {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+                out
+            }
+        }
+    }
+}
+
+fn sanitize_manual_decoded(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || (!ch.is_control() && ch != '\u{FFFD}') {
+            out.push(ch);
+        } else {
+            out.push('.');
+        }
+    }
+    out
+}
+
+/// 按指定字符集将字节切片解码为可读文本；`TextEncoding::Auto` 复用智能多编码嗅探。
+pub fn decode_bytes_with_encoding(bytes: &[u8], encoding: TextEncoding) -> (String, bool) {
+    if bytes.is_empty() {
+        return ("(空数据流：0 字节)".to_string(), false);
+    }
+    match encoding {
+        TextEncoding::Auto => extract_strings_window(bytes),
+        TextEncoding::Ascii => {
+            let mut out = String::with_capacity(bytes.len());
+            let mut printable = 0usize;
+            for &b in bytes {
+                if b == b'\r' {
+                    continue;
+                }
+                if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\t' {
+                    out.push(b as char);
+                    if (0x21..=0x7E).contains(&b) {
+                        printable += 1;
+                    }
+                } else {
+                    out.push('.');
+                }
+            }
+            (out, printable > 0)
+        }
+        TextEncoding::Utf8 => {
+            let decoded = String::from_utf8_lossy(bytes);
+            let out = sanitize_manual_decoded(&decoded);
+            let has_vis = out.chars().any(|c| c != '.' && !c.is_whitespace());
+            (out, has_vis)
+        }
+        TextEncoding::Gb18030 => {
+            let (cow, _, _) = GB18030.decode(bytes);
+            let out = sanitize_manual_decoded(&cow);
+            let has_vis = out.chars().any(|c| c != '.' && !c.is_whitespace());
+            (out, has_vis)
+        }
+        TextEncoding::Utf16Le => {
+            let body = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                &bytes[2..]
+            } else {
+                bytes
+            };
+            let even_len = (body.len() / 2) * 2;
+            let (cow, _, _) = UTF_16LE.decode(&body[..even_len]);
+            let out = sanitize_manual_decoded(&cow);
+            let has_vis = out.chars().any(|c| c != '.' && !c.is_whitespace());
+            (out, has_vis)
+        }
+    }
+}
+
 /// 格式化前 4 KB 字节为标准十六进制 + ASCII 对照视图（每行 16 字节，大写 Hex）
 pub fn format_hex_4kb(bytes: &[u8]) -> String {
-    format_hex_window(bytes, 0)
+    format_hex_window_len(bytes, 0, PREVIEW_BYTES_LIMIT)
 }
 
 /// 格式化任意偏移起点的 4 KB 窗口字节为标准十六进制 + ASCII 对照视图（支持按页懒加载）
 pub fn format_hex_window(bytes: &[u8], base_offset: u64) -> String {
-    let slice = &bytes[..bytes.len().min(PREVIEW_BYTES_LIMIT)];
+    format_hex_window_len(bytes, base_offset, PREVIEW_BYTES_LIMIT)
+}
+
+/// 格式化任意偏移与最大字节长度窗口的十六进制 + ASCII 对照视图
+pub fn format_hex_window_len(bytes: &[u8], base_offset: u64, max_bytes: usize) -> String {
+    let slice = &bytes[..bytes.len().min(max_bytes)];
     if slice.is_empty() {
         return "(空数据流：0 字节)".to_string();
     }
@@ -717,6 +873,27 @@ pub fn extract_ioc_clues(text: &str) -> Vec<IocClue> {
             push_clue("手机号", run);
         } else if is_valid_bank_card(run) {
             push_clue("银行卡", run);
+        }
+    }
+
+    // 5.5 固定电话 / 区域短号（如 010-12345678 / 0755-88886666 / 430-232213 / 430-2334121）
+    static RE_LANDLINE: OnceLock<Regex> = OnceLock::new();
+    let re_landline = RE_LANDLINE.get_or_init(|| {
+        Regex::new(r"(?:^|[^\d-])((?:0\d{2,3}|\d{3,4})-\d{6,8})(?:$|[^\d-])").unwrap()
+    });
+    for caps in re_landline.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let raw = m.as_str();
+            if let Some((area, sub)) = raw.split_once('-') {
+                let is_year_like = area.len() == 4
+                    && !area.starts_with('0')
+                    && (area.starts_with("19") || area.starts_with("20"));
+                let sub_b = sub.as_bytes();
+                let all_same_sub = !sub_b.is_empty() && sub_b.iter().all(|&b| b == sub_b[0]);
+                if !is_year_like && !all_same_sub {
+                    push_clue("电话", raw);
+                }
+            }
         }
     }
 

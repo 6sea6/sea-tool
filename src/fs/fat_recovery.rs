@@ -543,6 +543,7 @@ fn parse_dir_slots(
     dir_bytes: &[u8],
     parent_path: &str,
     force_deleted: bool,
+    parent_hidden: bool,
     tz: &TimezoneConfig,
 ) -> Vec<ParsedFatEntry> {
     let mut out = Vec::new();
@@ -581,7 +582,7 @@ fn parse_dir_slots(
 
         let is_deleted = force_deleted || first_byte == 0xE5;
         let is_dir = (attr & 0x10) != 0;
-        let is_hidden = (attr & 0x02) != 0;
+        let is_hidden = parent_hidden || ((attr & 0x02) != 0);
 
         let name = if first_byte == 0xE5 {
             let recovered_lfn = if let Some(&(last_cs, _)) = deleted_lfn.last() {
@@ -770,11 +771,11 @@ pub fn scan_fat_with_recovery_full(
         buf
     };
 
-    let mut active_dir_queue: VecDeque<(String, Vec<u8>)> = VecDeque::new();
-    active_dir_queue.push_back(("/".to_string(), root_bytes));
+    let mut active_dir_queue: VecDeque<(String, Vec<u8>, bool)> = VecDeque::new();
+    active_dir_queue.push_back(("/".to_string(), root_bytes, false));
 
-    while let Some((dir_path, dir_bytes)) = active_dir_queue.pop_front() {
-        let items = parse_dir_slots(bpb, &dir_bytes, &dir_path, false, tz);
+    while let Some((dir_path, dir_bytes, parent_hidden)) = active_dir_queue.pop_front() {
+        let items = parse_dir_slots(bpb, &dir_bytes, &dir_path, false, parent_hidden, tz);
         for item in items {
             if item.is_dir {
                 if item.is_deleted {
@@ -807,7 +808,8 @@ pub fn scan_fat_with_recovery_full(
                         &chain,
                         MAX_DIR_BYTES,
                     )?;
-                    active_dir_queue.push_back((item.full_path, sub_bytes));
+                    let dir_is_hidden = item.is_hidden;
+                    active_dir_queue.push_back((item.full_path, sub_bytes, dir_is_hidden));
                 }
             } else if item.is_deleted {
                 deleted_files.push(item);
@@ -891,7 +893,7 @@ pub fn scan_fat_with_recovery_full(
             &del_dir_clusters,
             MAX_DIR_BYTES,
         )?;
-        for child in parse_dir_slots(bpb, &sub_bytes, &ddir.full_path, true, tz) {
+        for child in parse_dir_slots(bpb, &sub_bytes, &ddir.full_path, true, ddir.is_hidden, tz) {
             if child.is_dir {
                 del_dir_queue.push_back(child);
             } else {
@@ -951,6 +953,7 @@ pub fn scan_fat_with_recovery_full(
             mtime_utc: item.mtime_utc,
             atime_utc: item.atime_utc,
             ctime_utc: item.ctime_utc,
+            etime_utc: String::new(),
             status_label,
             is_deleted: false,
             is_hidden: item.is_hidden,
@@ -987,6 +990,8 @@ pub fn scan_fat_with_recovery_full(
             recycle_orig_path: None,
             deleted_at_utc: None,
             blake3: inspect.blake3,
+            md5: inspect.md5,
+            doc_metadata: Vec::new(),
         });
     }
 
@@ -1151,6 +1156,7 @@ pub fn scan_fat_with_recovery_full(
             mtime_utc: item.mtime_utc,
             atime_utc: item.atime_utc,
             ctime_utc: item.ctime_utc,
+            etime_utc: String::new(),
             status_label,
             is_deleted: true,
             is_hidden: item.is_hidden,
@@ -1187,6 +1193,8 @@ pub fn scan_fat_with_recovery_full(
             recycle_orig_path: None,
             deleted_at_utc: None,
             blake3: inspect.blake3,
+            md5: inspect.md5,
+            doc_metadata: Vec::new(),
         });
     }
 

@@ -120,7 +120,7 @@ impl VirtualBlockDevice for RawBlockDevice {
                 let n = positioned_read(file, cur, &mut buf[done..done + avail])
                     .map_err(|e| format!("读取 RAW 镜像失败 (offset={cur}): {e}"))?;
                 if n < avail {
-                    buf[done + n..done + avail].fill(0);
+                    return Err(format!("RAW 镜像在偏移 {} 提前结束", cur + n as u64));
                 }
                 done += avail;
             } else {

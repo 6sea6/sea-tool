@@ -4,7 +4,7 @@
 
 use crate::fs::{
     coalesce_extent_runs, format_status_label, inspect_runs_streaming, ntfs_ticks_to_utc,
-    split_ext_and_parent, u16_le, u32_le, u64_le,
+    split_ext_and_parent, u16_le, u32_le, u64_le, ContentInspect,
 };
 use crate::types::{
     encode_extents, BpbMetrics, DiskAllocationMap, EvidenceTag, ForensicFileEntry,
@@ -211,6 +211,7 @@ struct ParsedFileName {
 struct ParsedDataFrag {
     name: String,
     instance: u16,
+    attr_flags: u16,
     is_resident: bool,
     lowest_vcn: u64,
     real_size: u64,
@@ -323,6 +324,7 @@ fn parse_mft_record_attrs(
         let non_resident = attr[8] != 0;
         let name_len = attr[9] as usize;
         let name_off = u16_le(&attr[10..12]) as usize;
+        let attr_flags = u16_le(&attr[12..14]);
         let instance = u16_le(&attr[14..16]);
 
         let attr_name = if name_len > 0 && name_off + name_len * 2 <= attr_len {
@@ -416,6 +418,7 @@ fn parse_mft_record_attrs(
                         out.data_frags.push(ParsedDataFrag {
                             name: attr_name,
                             instance,
+                            attr_flags,
                             is_resident: true,
                             lowest_vcn: 0,
                             real_size: val_len,
@@ -432,6 +435,7 @@ fn parse_mft_record_attrs(
                             out.data_frags.push(ParsedDataFrag {
                                 name: attr_name,
                                 instance,
+                                attr_flags,
                                 is_resident: false,
                                 lowest_vcn,
                                 real_size,
@@ -613,6 +617,36 @@ pub fn scan_ntfs_streaming(
     partition_index: usize,
 ) -> Result<Vec<ForensicFileEntry>, String> {
     Ok(scan_ntfs_streaming_full(dev, bpb, partition_index, None)?.files)
+}
+
+fn metadata_only_inspect(
+    dev: &dyn VirtualBlockDevice,
+    size: u64,
+    ext: &str,
+) -> Result<ContentInspect, String> {
+    if size == 0 {
+        return inspect_runs_streaming(dev, &[], 0, ext, None);
+    }
+    let desc = if ext.is_empty() {
+        "待按需解析".to_string()
+    } else {
+        format!("待按需解析 (.{ext})")
+    };
+    Ok(ContentInspect {
+        sha256: "Pending".to_string(),
+        md5: None,
+        blake3: None,
+        header_hex_16: String::new(),
+        header_magic_desc: desc,
+        sig_mismatch: false,
+        sig_mismatch_detail: String::new(),
+        strings_preview: String::new(),
+        hex_preview: String::new(),
+        has_visible_strings: false,
+        searchable_text: String::new(),
+        iocs: Vec::new(),
+        exif_gps: None,
+    })
 }
 
 /// Full NTFS streaming scan returning entries, `$Bitmap` `DiskAllocationMap`, timing snapshots, and notes.
@@ -835,6 +869,33 @@ pub fn scan_ntfs_streaming_full(
         Some(format!("/{}", segs.join("/")))
     };
 
+    let has_hidden_user_ancestor = |rec_num: u64| -> bool {
+        let Some((mut cur, _, _)) = tree.get(&rec_num) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        seen.insert(rec_num);
+        for _ in 0..128 {
+            if cur == 5 || !seen.insert(cur) {
+                break;
+            }
+            if let Some(anc) = base_records.get(&cur) {
+                if let Some(si) = &anc.std_info {
+                    // Inherit user-set HIDDEN attribute (0x0002) while excluding OS HIDDEN|SYSTEM directories ($RECYCLE.BIN, System Volume Information)
+                    if (si.file_attrs & 0x0002) != 0 && (si.file_attrs & 0x0004) == 0 {
+                        return true;
+                    }
+                }
+            }
+            if let Some((next_parent, _, _)) = tree.get(&cur) {
+                cur = *next_parent;
+            } else {
+                break;
+            }
+        }
+        false
+    };
+
     let mut entries = Vec::new();
     let mut record_timings = HashMap::new();
 
@@ -856,20 +917,22 @@ pub fn scan_ntfs_streaming_full(
         let is_deleted = (rec.flags & 0x0001) == 0;
         let is_dir = (rec.flags & 0x0002) != 0;
 
-        let (mtime_utc, atime_utc, ctime_utc, is_hidden, si_c, si_m, si_e, si_a) =
+        let ancestor_hidden = has_hidden_user_ancestor(rec_num);
+        let (mtime_utc, atime_utc, ctime_utc, etime_utc, is_hidden, si_c, si_m, si_e, si_a) =
             if let Some(si) = &rec.std_info {
                 (
                     ntfs_ticks_to_utc(si.mtime),
                     ntfs_ticks_to_utc(si.atime),
                     ntfs_ticks_to_utc(si.ctime),
-                    (si.file_attrs & 0x0002) != 0,
+                    ntfs_ticks_to_utc(si.etime),
+                    ancestor_hidden || (si.file_attrs & 0x0002) != 0,
                     si.ctime,
                     si.mtime,
                     si.etime,
                     si.atime,
                 )
             } else {
-                ("-".into(), "-".into(), "-".into(), false, 0, 0, 0, 0)
+                ("-".into(), "-".into(), "-".into(), "-".into(), ancestor_hidden, 0, 0, 0, 0)
             };
 
         if let Some((_, _, best_fn)) = tree.get(&rec_num) {
@@ -924,6 +987,7 @@ pub fn scan_ntfs_streaming_full(
                 mtime_utc,
                 atime_utc,
                 ctime_utc,
+                etime_utc: etime_utc.clone(),
                 status_label: format_status_label(true, is_hidden, false, false),
                 is_deleted: true,
                 is_hidden,
@@ -958,12 +1022,15 @@ pub fn scan_ntfs_streaming_full(
                 recycle_orig_path: None,
                 deleted_at_utc: None,
                 blake3: inspect.blake3,
+                md5: inspect.md5,
+                doc_metadata: Vec::new(),
             });
             continue;
         }
 
         let mut stream_names: Vec<String> = stream_groups.keys().cloned().collect();
         stream_names.sort();
+        let fast_metadata_only = skip_hash_above_bytes == Some(0);
 
         for sname in stream_names {
             if matches!(sname.as_str(), "$Bad" | "$J" | "$Max" | "$SDS" | "$ObjId") {
@@ -973,6 +1040,7 @@ pub fn scan_ntfs_streaming_full(
             frags.sort_by_key(|f| f.lowest_vcn);
             let is_resident = frags.first().map(|f| f.is_resident).unwrap_or(false);
             let val_len = frags.first().map(|f| f.real_size).unwrap_or(0);
+            let is_compressed = !is_resident && frags.iter().any(|f| (f.attr_flags & 0x0001) != 0);
 
             let extent_runs = if is_resident {
                 frags[0].resident_disk_runs.clone()
@@ -1010,13 +1078,30 @@ pub fn scan_ntfs_streaming_full(
             };
             let (parent_dir, name, extension) = split_ext_and_parent(&full_path);
 
-            let inspect = inspect_runs_streaming(
-                dev,
-                &extent_runs,
-                val_len,
-                &extension,
-                skip_hash_above_bytes,
-            )?;
+            let mut recoverability_state = "Intact".to_string();
+            let mut inspect_err_note: Option<String> = None;
+            let inspect = if fast_metadata_only {
+                metadata_only_inspect(dev, val_len, &extension)?
+            } else {
+                match inspect_runs_streaming(
+                    dev,
+                    &extent_runs,
+                    val_len,
+                    &extension,
+                    skip_hash_above_bytes,
+                ) {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        recoverability_state = if is_compressed {
+                            "Compressed".to_string()
+                        } else {
+                            "Partial".to_string()
+                        };
+                        inspect_err_note = Some(err);
+                        metadata_only_inspect(dev, val_len, &extension)?
+                    }
+                }
+            };
 
             let phys_sector = extent_runs
                 .iter()
@@ -1035,13 +1120,19 @@ pub fn scan_ntfs_streaming_full(
                 None => format!("MFT #{rec_num}"),
             };
 
-            let recoverability_note = if is_deleted {
-                format!(
+            let mut note_parts = Vec::new();
+            if is_deleted {
+                note_parts.push(format!(
                     "NTFS MFT 记录 #{rec_num} 虽标记未分配（IN_USE=0），但其数据流（{val_len} B）仍可只读提取恢复。"
-                )
-            } else {
-                String::new()
-            };
+                ));
+            }
+            if is_compressed {
+                note_parts.push("NTFS 压缩属性".to_string());
+            }
+            if let Some(err) = inspect_err_note {
+                note_parts.push(format!("流式读取受限（已降级元数据模式）: {err}"));
+            }
+            let recoverability_note = note_parts.join(" | ");
             let status_label =
                 format_status_label(is_deleted, is_hidden, is_ads, inspect.sig_mismatch);
 
@@ -1055,6 +1146,7 @@ pub fn scan_ntfs_streaming_full(
                 mtime_utc: mtime_utc.clone(),
                 atime_utc: atime_utc.clone(),
                 ctime_utc: ctime_utc.clone(),
+                etime_utc: etime_utc.clone(),
                 status_label,
                 is_deleted,
                 is_hidden,
@@ -1081,12 +1173,14 @@ pub fn scan_ntfs_streaming_full(
                 first_sector: phys_sector,
                 partition_index,
                 extent_blob,
-                recoverability_state: "Intact".to_string(),
+                recoverability_state,
                 integrity_pct: 100,
                 timestomp_anomaly: None,
                 recycle_orig_path: None,
                 deleted_at_utc: None,
                 blake3: inspect.blake3,
+                md5: inspect.md5,
+                doc_metadata: Vec::new(),
             });
         }
     }

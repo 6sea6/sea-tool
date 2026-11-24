@@ -1,9 +1,27 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import {
+    LightInput,
     PrimaryButton,
     SecondaryButton,
+    FilterPill,
     ToggleButton,
 } from "theme_widgets.slint";
+
+export struct FindingRowItem {
+    id: int,
+    title: string,
+    category: string,
+    evidence-anchor: string,
+    anchor-kind: string,
+    raw-excerpt: string,
+    reasoning: string,
+    status: string,
+    status-label: string,
+    actor: string,
+    reviewer-note: string,
+    created-at: string,
+    can-jump: bool,
+}
 
 export struct AuditRowItem {
     seq: string,
@@ -12,20 +30,266 @@ export struct AuditRowItem {
     action: string,
     target: string,
     status: string,
+    is-mcp-actor: bool,
+}
+
+export struct MdBlockItem {
+    kind: int,
+    text: string,
+    lead: string,
+    marker: string,
+    indent-level: int,
+    alt-row: bool,
+    is-last-row: bool,
+    col-count: int,
+    c0: string,
+    c1: string,
+    c2: string,
+    c3: string,
+    c4: string,
+    c5: string,
+    c6: string,
+    c7: string,
+    s0: float,
+    s1: float,
+    s2: float,
+    s3: float,
+    s4: float,
+    s5: float,
+    s6: float,
+    s7: float,
+    m0: bool,
+    m1: bool,
+    m2: bool,
+    m3: bool,
+    m4: bool,
+    m5: bool,
+    m6: bool,
+    m7: bool,
+}
+
+component MdTableCell inherits Rectangle {
+    in property <string> value;
+    in property <bool> mono: false;
+    in property <bool> is-header: false;
+    in property <bool> show-left-divider: false;
+    out property <length> ideal-height: txt.preferred-height + (root.is-header ? 16px : 14px);
+
+    clip: true;
+
+    if root.show-left-divider : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: root.is-header ? #CBD5E1 : #E2E8F0;
+    }
+
+    txt := Text {
+        x: 8px;
+        y: root.is-header ? 8px : 7px;
+        width: max(0px, parent.width - 16px);
+        text: root.value;
+        font-family: root.mono ? "Consolas" : "Microsoft YaHei UI";
+        font-size: 12px;
+        font-weight: root.is-header ? 700 : 400;
+        color: root.is-header ? #334155 : #0F172A;
+        horizontal-alignment: left;
+        wrap: word-wrap;
+    }
+}
+
+component MdTableRowBand inherits Rectangle {
+    in property <MdBlockItem> block;
+    in property <bool> is-header: false;
+
+    private property <length> top-border: root.is-header ? 1px : 0px;
+    private property <length> inner-w: max(0px, root.width - 2px);
+    private property <length> x-end: max(1px, root.width - 1px);
+    private property <length> x0: 1px;
+    private property <length> x1: min(root.x-end, 1px + round(root.inner-w * root.block.s0 / 1px) * 1px);
+    private property <length> x2: min(root.x-end, 1px + round(root.inner-w * (root.block.s0 + root.block.s1) / 1px) * 1px);
+    private property <length> x3: min(root.x-end, 1px + round(root.inner-w * (root.block.s0 + root.block.s1 + root.block.s2) / 1px) * 1px);
+    private property <length> x4: min(root.x-end, 1px + round(root.inner-w * (root.block.s0 + root.block.s1 + root.block.s2 + root.block.s3) / 1px) * 1px);
+    private property <length> x5: min(root.x-end, 1px + round(root.inner-w * (root.block.s0 + root.block.s1 + root.block.s2 + root.block.s3 + root.block.s4) / 1px) * 1px);
+    private property <length> x6: min(root.x-end, 1px + round(root.inner-w * (root.block.s0 + root.block.s1 + root.block.s2 + root.block.s3 + root.block.s4 + root.block.s5) / 1px) * 1px);
+    private property <length> x7: min(root.x-end, 1px + round(root.inner-w * (root.block.s0 + root.block.s1 + root.block.s2 + root.block.s3 + root.block.s4 + root.block.s5 + root.block.s6) / 1px) * 1px);
+    private property <length> cell-h: max(0px, root.height - root.top-border - 1px);
+
+    background: root.is-header ? #F1F5F9 : (root.block.alt-row ? #F8FAFC : #FFFFFF);
+    height: max(
+        root.is-header ? 32px : 30px,
+        max(
+            cell0.ideal-height,
+            max(
+                root.block.col-count >= 2 ? cell1.ideal-height : 0px,
+                max(
+                    root.block.col-count >= 3 ? cell2.ideal-height : 0px,
+                    max(
+                        root.block.col-count >= 4 ? cell3.ideal-height : 0px,
+                        max(
+                            root.block.col-count >= 5 ? cell4.ideal-height : 0px,
+                            max(
+                                root.block.col-count >= 6 ? cell5.ideal-height : 0px,
+                                max(
+                                    root.block.col-count >= 7 ? cell6.ideal-height : 0px,
+                                    root.block.col-count >= 8 ? cell7.ideal-height : 0px
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    ) + root.top-border + 1px;
+
+    cell0 := MdTableCell {
+        x: root.x0;
+        y: root.top-border;
+        width: max(0px, (root.block.col-count <= 1 ? root.x-end : root.x1) - root.x0);
+        height: root.cell-h;
+        value: root.block.c0;
+        mono: root.block.m0;
+        is-header: root.is-header;
+        show-left-divider: false;
+    }
+    cell1 := MdTableCell {
+        visible: root.block.col-count >= 2;
+        x: root.x1;
+        y: root.top-border;
+        width: root.block.col-count >= 2 ? max(0px, (root.block.col-count == 2 ? root.x-end : root.x2) - root.x1) : 0px;
+        height: root.cell-h;
+        value: root.block.c1;
+        mono: root.block.m1;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+    cell2 := MdTableCell {
+        visible: root.block.col-count >= 3;
+        x: root.x2;
+        y: root.top-border;
+        width: root.block.col-count >= 3 ? max(0px, (root.block.col-count == 3 ? root.x-end : root.x3) - root.x2) : 0px;
+        height: root.cell-h;
+        value: root.block.c2;
+        mono: root.block.m2;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+    cell3 := MdTableCell {
+        visible: root.block.col-count >= 4;
+        x: root.x3;
+        y: root.top-border;
+        width: root.block.col-count >= 4 ? max(0px, (root.block.col-count == 4 ? root.x-end : root.x4) - root.x3) : 0px;
+        height: root.cell-h;
+        value: root.block.c3;
+        mono: root.block.m3;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+    cell4 := MdTableCell {
+        visible: root.block.col-count >= 5;
+        x: root.x4;
+        y: root.top-border;
+        width: root.block.col-count >= 5 ? max(0px, (root.block.col-count == 5 ? root.x-end : root.x5) - root.x4) : 0px;
+        height: root.cell-h;
+        value: root.block.c4;
+        mono: root.block.m4;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+    cell5 := MdTableCell {
+        visible: root.block.col-count >= 6;
+        x: root.x5;
+        y: root.top-border;
+        width: root.block.col-count >= 6 ? max(0px, (root.block.col-count == 6 ? root.x-end : root.x6) - root.x5) : 0px;
+        height: root.cell-h;
+        value: root.block.c5;
+        mono: root.block.m5;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+    cell6 := MdTableCell {
+        visible: root.block.col-count >= 7;
+        x: root.x6;
+        y: root.top-border;
+        width: root.block.col-count >= 7 ? max(0px, (root.block.col-count == 7 ? root.x-end : root.x7) - root.x6) : 0px;
+        height: root.cell-h;
+        value: root.block.c6;
+        mono: root.block.m6;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+    cell7 := MdTableCell {
+        visible: root.block.col-count >= 8;
+        x: root.x7;
+        y: root.top-border;
+        width: root.block.col-count >= 8 ? max(0px, root.x-end - root.x7) : 0px;
+        height: root.cell-h;
+        value: root.block.c7;
+        mono: root.block.m7;
+        is-header: root.is-header;
+        show-left-divider: true;
+    }
+
+    // Crisp 1px hairlines avoiding double-thick horizontal borders between adjacent rows
+    if root.is-header : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 1px;
+        background: #CBD5E1;
+    }
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: root.is-header ? #CBD5E1 : #E2E8F0;
+    }
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: root.is-header ? #CBD5E1 : #E2E8F0;
+    }
+    Rectangle {
+        x: 0px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: root.is-header ? #CBD5E1 : (root.block.is-last-row ? #CBD5E1 : #E2E8F0);
+    }
 }
 
 export component StageReport inherits Rectangle {
-    in-out property <int> report-tab: 0; // 0: Markdown 报告 (.md), 1: 审计日志 (N)
+    in-out property <int> report-tab: 0; // 0: Markdown 报告 (.md), 1: 审计日志 (N), 2: 案件证据篮 (N)
     in property <string> markdown-preview: "";
+    in property <[string]> markdown-raw-lines: [];
+    in property <[MdBlockItem]> markdown-blocks: [];
+    in-out property <bool> markdown-raw-mode: false;
+    in-out property <bool> report-concise-mode: false;
     in property <[AuditRowItem]> audit-rows: [];
+    in property <[FindingRowItem]> finding-rows: [];
+    in property <int> finding-pending-count: 0;
+    in property <int> finding-verified-count: 0;
+    in property <int> finding-excluded-count: 0;
+    in-out property <int> finding-filter-idx: 0; // 0: 全部, 1: 待核验, 2: 已验真, 3: 已排除
+    in-out property <int> selected-finding-id: -1;
+    in-out property <string> finding-reviewer-draft: "";
     in property <bool> chain-verified-once: false;
     in property <bool> chain-valid: true;
     in property <string> chain-badge-text: "";
 
     callback refresh-report();
+    callback report-concise-mode-changed(bool);
     callback verify-chain-clicked();
     callback export-logs-clicked();
     callback export-markdown-clicked();
+    callback set-finding-status(int, string, string);
+    callback jump-finding-anchor(int);
+    callback jump-finding-graph(int);
+    callback finding-filter-changed(int);
 
     background: #F4F6F9;
 
@@ -65,6 +329,15 @@ export component StageReport inherits Rectangle {
                         active: root.report-tab == 1;
                         clicked => {
                             root.report-tab = 1;
+                            root.refresh-report();
+                        }
+                    }
+                    ToggleButton {
+                        y: 10px;
+                        label: "案件证据篮 (" + (root.finding-pending-count + root.finding-verified-count + root.finding-excluded-count) + ")";
+                        active: root.report-tab == 2;
+                        clicked => {
+                            root.report-tab = 2;
                             root.refresh-report();
                         }
                     }
@@ -111,7 +384,7 @@ export component StageReport inherits Rectangle {
             }
         }
 
-        // 视图 0：白底圆角卡片 + ScrollView + Text 全宽只读展示纯 Markdown
+        // 视图 0：白底圆角卡片，默认渲染排版浏览模式（支持一键切换只读源码视图）
         if root.report-tab == 0 : Rectangle {
             vertical-stretch: 1;
             background: #FFFFFF;
@@ -120,20 +393,330 @@ export component StageReport inherits Rectangle {
             border-color: #E2E8F0;
             clip: true;
 
-            ScrollView {
-                width: 100%;
-                height: 100%;
+            VerticalLayout {
+                // 卡片顶部模式栏
+                Rectangle {
+                    height: 36px;
+                    background: #F8FAFC;
 
-                VerticalLayout {
-                    padding: 20px;
-                    width: parent.visible-width;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        alignment: space-between;
 
-                    Text {
-                        text: root.markdown-preview;
-                        font-family: "Consolas";
-                        font-size: 12px;
-                        color: #0F172A;
-                        wrap: word-wrap;
+                        Text {
+                            text: root.markdown-raw-mode ? "Markdown 源码视图（只读）" : "Markdown 报告 · 浏览模式";
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: #334155;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToggleButton {
+                                y: 5px;
+                                label: "完整报告";
+                                active: !root.report-concise-mode;
+                                clicked => {
+                                    if root.report-concise-mode {
+                                        root.report-concise-mode = false;
+                                        root.report-concise-mode-changed(false);
+                                    }
+                                }
+                            }
+                            ToggleButton {
+                                y: 5px;
+                                label: "精简交付";
+                                active: root.report-concise-mode;
+                                clicked => {
+                                    if !root.report-concise-mode {
+                                        root.report-concise-mode = true;
+                                        root.report-concise-mode-changed(true);
+                                    }
+                                }
+                            }
+                            Rectangle { y: 8px; width: 1px; height: 20px; background: #CBD5E1; }
+                            ToggleButton {
+                                y: 5px;
+                                label: "浏览模式";
+                                active: !root.markdown-raw-mode;
+                                clicked => { root.markdown-raw-mode = false; }
+                            }
+                            ToggleButton {
+                                y: 5px;
+                                label: "源码";
+                                active: root.markdown-raw-mode;
+                                clicked => { root.markdown-raw-mode = true; }
+                            }
+                        }
+                    }
+
+                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    if !root.markdown-raw-mode && root.markdown-blocks.length == 0 : Text {
+                        text: "请先在「01 案件」创建或打开案件后查看取证报告";
+                        font-size: 13px;
+                        color: #64748B;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    if !root.markdown-raw-mode && root.markdown-blocks.length > 0 : ListView {
+                        width: 100%;
+                        height: 100%;
+
+                        for block[idx] in root.markdown-blocks : VerticalLayout {
+                            padding-left: 28px;
+                            padding-right: 28px;
+                            padding-top: idx == 0 ? 20px : 0px;
+                            padding-bottom: idx + 1 == root.markdown-blocks.length ? 28px : 0px;
+                            spacing: 0px;
+
+                                // 0: H1
+                                if block.kind == 0 : VerticalLayout {
+                                    padding-top: 2px;
+                                    padding-bottom: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: block.text;
+                                        font-size: 20px;
+                                        font-weight: 700;
+                                        color: #0F172A;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle {
+                                        height: 2px;
+                                        width: 100%;
+                                        background: #0F766E;
+                                    }
+                                }
+
+                                // 1: H2
+                                if block.kind == 1 : VerticalLayout {
+                                    padding-top: 18px;
+                                    padding-bottom: 10px;
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            width: 4px;
+                                            border-radius: 2px;
+                                            background: #0F766E;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: block.text;
+                                            font-size: 15.5px;
+                                            font-weight: 700;
+                                            color: #0A4F4A;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 1px;
+                                        width: 100%;
+                                        background: #E2E8F0;
+                                    }
+                                }
+
+                                // 2: H3
+                                if block.kind == 2 : VerticalLayout {
+                                    padding-top: 14px;
+                                    padding-bottom: 8px;
+                                    Text {
+                                        text: block.text;
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        color: #1E293B;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                // 3: Quote
+                                if block.kind == 3 : VerticalLayout {
+                                    padding-top: 4px;
+                                    padding-bottom: 10px;
+
+                                    Rectangle {
+                                        background: #F0FDFA;
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        border-color: #CCFBF1;
+                                        clip: true;
+
+                                        HorizontalLayout {
+                                            spacing: 0px;
+                                            Rectangle {
+                                                width: 4px;
+                                                background: #0F766E;
+                                            }
+                                            HorizontalLayout {
+                                                horizontal-stretch: 1;
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                padding-top: 8px;
+                                                padding-bottom: 8px;
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    text: block.text;
+                                                    font-size: 12.5px;
+                                                    color: #134E4A;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 4: Paragraph
+                                if block.kind == 4 : VerticalLayout {
+                                    padding-top: 3px;
+                                    padding-bottom: 9px;
+                                    Text {
+                                        text: block.text;
+                                        font-size: 13px;
+                                        color: #334155;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                // 5: Bullet / List item
+                                if block.kind == 5 : VerticalLayout {
+                                    padding-top: 2px;
+                                    padding-bottom: 5px;
+                                    padding-left: block.indent-level > 0 ? 22px : 4px;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            width: 16px;
+                                            text: block.marker;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            color: #0F766E;
+                                            vertical-alignment: top;
+                                        }
+                                        if block.lead != "" : HorizontalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: block.lead;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: #0F172A;
+                                                vertical-alignment: top;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: block.text;
+                                                font-size: 13px;
+                                                color: #334155;
+                                                wrap: word-wrap;
+                                                vertical-alignment: top;
+                                            }
+                                        }
+                                        if block.lead == "" : Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: block.text;
+                                            font-size: 13px;
+                                            color: #334155;
+                                            wrap: word-wrap;
+                                            vertical-alignment: top;
+                                        }
+                                    }
+                                }
+
+                                // 6: TableHeader
+                                if block.kind == 6 : VerticalLayout {
+                                    padding-top: 8px;
+                                    padding-bottom: block.is-last-row ? 12px : 0px;
+                                    MdTableRowBand {
+                                        block: block;
+                                        is-header: true;
+                                    }
+                                }
+
+                                // 7: TableRow
+                                if block.kind == 7 : VerticalLayout {
+                                    padding-bottom: block.is-last-row ? 12px : 0px;
+                                    MdTableRowBand {
+                                        block: block;
+                                        is-header: false;
+                                    }
+                                }
+
+                                // 8: CodeBlock
+                                if block.kind == 8 : VerticalLayout {
+                                    padding-top: 6px;
+                                    padding-bottom: 10px;
+
+                                    Rectangle {
+                                        background: #F8FAFC;
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        border-color: #E2E8F0;
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: block.text;
+                                                font-family: "Consolas";
+                                                font-size: 12px;
+                                                color: #0F172A;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 9: Rule
+                                if block.kind == 9 : VerticalLayout {
+                                    padding-top: 10px;
+                                    padding-bottom: 10px;
+                                    Rectangle {
+                                        height: 1px;
+                                        width: 100%;
+                                        background: #CBD5E1;
+                                    }
+                                }
+                        }
+                    }
+
+                    if root.markdown-raw-mode : ListView {
+                        width: 100%;
+                        height: 100%;
+
+                        for line[idx] in root.markdown-raw-lines : HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            padding-top: idx == 0 ? 16px : 1px;
+                            padding-bottom: idx + 1 == root.markdown-raw-lines.length ? 20px : 1px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: line;
+                                font-family: "Consolas";
+                                font-size: 12px;
+                                color: #0F172A;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                 }
             }
@@ -158,7 +741,7 @@ export component StageReport inherits Rectangle {
                         spacing: 10px;
                         Text { width: 52px; text: "序号"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
                         Text { width: 176px; text: "UTC 时间"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                        Text { width: 92px; text: "操作人"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                        Text { width: 136px; text: "操作人"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
                         Text { width: 184px; text: "动作"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
                         Text { horizontal-stretch: 1; text: "操作对象"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
                         Text { width: 84px; text: "状态"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; horizontal-alignment: center; }
@@ -176,7 +759,16 @@ export component StageReport inherits Rectangle {
                             spacing: 10px;
                             Text { width: 52px; text: row.seq; font-size: 12px; font-family: "Consolas"; color: #475569; vertical-alignment: center; }
                             Text { width: 176px; text: row.time; font-size: 12px; font-family: "Consolas"; color: #334155; vertical-alignment: center; }
-                            Text { width: 92px; text: row.actor; font-size: 12.5px; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                            Text {
+                                width: 136px;
+                                text: row.actor;
+                                font-size: 12px;
+                                font-family: row.is-mcp-actor ? "Consolas" : "Microsoft YaHei UI";
+                                font-weight: row.is-mcp-actor ? 700 : 400;
+                                color: row.is-mcp-actor ? #0F766E : #0F172A;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
                             Text { width: 184px; text: row.action; font-size: 12px; font-family: "Consolas"; font-weight: 600; color: #0A4F4A; vertical-alignment: center; overflow: elide; }
                             Text { horizontal-stretch: 1; text: row.target; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; overflow: elide; }
                             Rectangle {
@@ -199,6 +791,388 @@ export component StageReport inherits Rectangle {
                             }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                    }
+                }
+            }
+        }
+
+        // 视图 2：Stage 04 案件证据篮（Findings Ledger）人工验真与排除工作台
+        if root.report-tab == 2 : Rectangle {
+            vertical-stretch: 1;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+            clip: true;
+
+            VerticalLayout {
+                // 顶部筛选栏与状态统计
+                Rectangle {
+                    height: 42px;
+                    background: #F8FAFC;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            FilterPill {
+                                y: 8px;
+                                label: "全部 (" + (root.finding-pending-count + root.finding-verified-count + root.finding-excluded-count) + ")";
+                                active: root.finding-filter-idx == 0;
+                                clicked => {
+                                    root.finding-filter-idx = 0;
+                                    root.finding-filter-changed(0);
+                                }
+                            }
+                            FilterPill {
+                                y: 8px;
+                                label: "待核验 (" + root.finding-pending-count + ")";
+                                active: root.finding-filter-idx == 1;
+                                clicked => {
+                                    root.finding-filter-idx = 1;
+                                    root.finding-filter-changed(1);
+                                }
+                            }
+                            FilterPill {
+                                y: 8px;
+                                label: "已验真 (" + root.finding-verified-count + ")";
+                                active: root.finding-filter-idx == 2;
+                                clicked => {
+                                    root.finding-filter-idx = 2;
+                                    root.finding-filter-changed(2);
+                                }
+                            }
+                            FilterPill {
+                                y: 8px;
+                                label: "已排除 (" + root.finding-excluded-count + ")";
+                                active: root.finding-filter-idx == 3;
+                                clicked => {
+                                    root.finding-filter-idx = 3;
+                                    root.finding-filter-changed(3);
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                }
+
+                if root.finding-rows.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: "暂无证据线索";
+                        font-size: 13px;
+                        color: #64748B;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.finding-rows.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for item in root.finding-rows : Rectangle {
+                        height: 112px;
+                        background: item.id == root.selected-finding-id ? #F0FDFA : (item.status == "excluded" ? #FAFAFA : #FFFFFF);
+
+                        card-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-finding-id = item.id;
+                                root.finding-reviewer-draft = item.reviewer-note;
+                            }
+                        }
+
+                        if item.id == root.selected-finding-id : Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: 3px;
+                            height: parent.height;
+                            background: #0F766E;
+                        }
+
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 6px;
+
+                            // 第一行：序号 + 类别徽章 + 标题 + 物理锚点 + 复核状态 + 操作按钮
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: "#" + item.id;
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #475569;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    y: 2px;
+                                    height: 22px;
+                                    border-radius: 4px;
+                                    background: #F1F5F9;
+                                    border-width: 1px;
+                                    border-color: #CBD5E1;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: item.category;
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: #334155;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: item.title;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: item.status == "excluded" ? #64748B : #0F172A;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                Rectangle {
+                                    y: 2px;
+                                    height: 22px;
+                                    max-width: 240px;
+                                    border-radius: 4px;
+                                    background: #F0FDFA;
+                                    border-width: 1px;
+                                    border-color: #99F6E4;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: item.evidence-anchor;
+                                            font-family: "Consolas";
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            color: #0A4F4A;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    y: 2px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: item.status == "verified" ? #DFF5F2 : (item.status == "excluded" ? #F1F5F9 : #FEF3C7);
+                                    border-width: 1px;
+                                    border-color: item.status == "verified" ? #99F6E4 : (item.status == "excluded" ? #CBD5E1 : #FCD34D);
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        Text {
+                                            text: item.status-label;
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            color: item.status == "verified" ? #0A4F4A : (item.status == "excluded" ? #64748B : #92400E);
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if item.can-jump : SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "定位证据";
+                                    clicked => { root.jump-finding-anchor(item.id); }
+                                }
+                                SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "图谱";
+                                    clicked => { root.jump-finding-graph(item.id); }
+                                }
+                                if item.status != "verified" : PrimaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "验真";
+                                    clicked => {
+                                        root.set-finding-status(
+                                            item.id,
+                                            "verified",
+                                            item.id == root.selected-finding-id ? root.finding-reviewer-draft : item.reviewer-note
+                                        );
+                                    }
+                                }
+                                if item.status != "excluded" : SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "排除";
+                                    clicked => {
+                                        root.set-finding-status(
+                                            item.id,
+                                            "excluded",
+                                            item.id == root.selected-finding-id ? root.finding-reviewer-draft : item.reviewer-note
+                                        );
+                                    }
+                                }
+                                if item.status != "pending" : SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "待核验";
+                                    clicked => {
+                                        root.set-finding-status(
+                                            item.id,
+                                            "pending",
+                                            item.id == root.selected-finding-id ? root.finding-reviewer-draft : item.reviewer-note
+                                        );
+                                    }
+                                }
+                            }
+
+                            // 第二行：原始字节/文本摘录
+                            Text {
+                                text: "摘录: " + item.raw-excerpt;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #334155;
+                                overflow: elide;
+                            }
+
+                            // 第三行：推理依据 + 复核意见 + 来源时间
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: (item.reviewer-note != "" ? ("[意见: " + item.reviewer-note + "]  ") : "") + "推理: " + item.reasoning;
+                                    font-size: 12px;
+                                    color: #475569;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: item.actor + " · " + item.created-at;
+                                    font-family: "Consolas";
+                                    font-size: 11px;
+                                    color: #64748B;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                    }
+                }
+
+                // 选中线索详情与复核工作区（无截断展示摘录与推理，支持持久化复核意见）
+                if root.selected-finding-id > 0 && root.finding-rows.length > 0 : Rectangle {
+                    height: 246px;
+                    background: #F8FAFC;
+
+                    Rectangle { y: 0px; height: 1px; width: 100%; background: #CBD5E1; }
+
+                    for f in root.finding-rows : Rectangle {
+                        visible: f.id == root.selected-finding-id;
+                        height: f.id == root.selected-finding-id ? parent.height : 0px;
+
+                        if f.id == root.selected-finding-id : VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "线索 #" + f.id + " · " + f.title;
+                                    font-size: 13.5px;
+                                    font-weight: 700;
+                                    color: #0F172A;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: f.actor + " · " + f.created-at + " · 锚点: " + f.evidence-anchor;
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    color: #0F766E;
+                                    vertical-alignment: center;
+                                }
+                                SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "收起详情";
+                                    clicked => { root.selected-finding-id = -1; }
+                                }
+                            }
+
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    width: parent.visible-width;
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "完整原始摘录：" + f.raw-excerpt;
+                                        font-family: "Consolas";
+                                        font-size: 12px;
+                                        color: #1E293B;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "完整推理依据：" + f.reasoning;
+                                        font-size: 12px;
+                                        color: #334155;
+                                        wrap: word-wrap;
+                                    }
+                                    if f.reviewer-note != "" : Text {
+                                        text: "已存复核意见：" + f.reviewer-note;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        color: #0A4F4A;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 8px;
+                                LightInput {
+                                    horizontal-stretch: 1;
+                                    text <=> root.finding-reviewer-draft;
+                                    placeholder-text: "输入复核意见...";
+                                    accepted => {
+                                        root.set-finding-status(f.id, f.status, root.finding-reviewer-draft);
+                                    }
+                                }
+                                if f.can-jump : SecondaryButton {
+                                    text: "定位证据";
+                                    clicked => { root.jump-finding-anchor(f.id); }
+                                }
+                                SecondaryButton {
+                                    text: "图谱";
+                                    clicked => { root.jump-finding-graph(f.id); }
+                                }
+                                PrimaryButton {
+                                    text: f.status == "verified" ? "保存验真意见" : "验真";
+                                    clicked => { root.set-finding-status(f.id, "verified", root.finding-reviewer-draft); }
+                                }
+                                SecondaryButton {
+                                    text: "待核验";
+                                    clicked => { root.set-finding-status(f.id, "pending", root.finding-reviewer-draft); }
+                                }
+                                SecondaryButton {
+                                    text: "排除";
+                                    clicked => { root.set-finding-status(f.id, "excluded", root.finding-reviewer-draft); }
+                                }
+                            }
+                        }
                     }
                 }
             }

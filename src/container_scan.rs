@@ -4,7 +4,7 @@ use crate::rules_engine::RulesEngine;
 use crate::strings_ioc::{extract_ioc_clues, extract_searchable_text};
 use crate::types::{IocClue, IocHitRecord};
 use cfb::CompoundFile;
-use encoding_rs::{UTF_16LE, WINDOWS_1252};
+use encoding_rs::{GB18030, UTF_16LE, WINDOWS_1252};
 use std::io::{Cursor, Read};
 use zip::{CompressionMethod, ZipArchive};
 
@@ -440,6 +440,8 @@ fn extract_ooxml_core_meta(xml: &str, meta: &mut Vec<(String, String)>) {
         ("dcterms:created", "Created"),
         ("dcterms:modified", "Modified"),
         ("Application", "Application"),
+        ("Company", "Company"),
+        ("Template", "Template"),
     ] {
         let open = format!("<{tag}");
         let close = format!("</{tag}>");
@@ -682,6 +684,19 @@ fn parse_ole2_summary_info(data: &[u8], meta: &mut Vec<(String, String)>) {
     if byte_order != 0xFFFE {
         return;
     }
+    let os_major = data[4];
+    let os_minor = data[5];
+    let os_platform = u16::from_le_bytes([data[6], data[7]]);
+    let os_desc = match os_platform {
+        0 => Some(format!("Win16 {os_major}.{os_minor}")),
+        1 => Some(format!("macOS {os_major}.{os_minor}")),
+        2 => Some(format!("Win32 {os_major}.{os_minor}")),
+        _ => None,
+    };
+    if let Some(os_str) = os_desc {
+        meta.push(("CreatedOS".to_string(), os_str));
+    }
+
     let num_sections = u32::from_le_bytes([data[24], data[25], data[26], data[27]]) as usize;
     if num_sections == 0 || data.len() < 48 {
         return;
@@ -713,18 +728,36 @@ fn parse_ole2_summary_info(data: &[u8], meta: &mut Vec<(String, String)>) {
             2 => "Title",
             3 => "Subject",
             4 => "Author",
+            5 => "Keywords",
+            6 => "Comments",
+            7 => "Template",
             8 => "LastSavedBy",
+            12 => "Created",
+            13 => "LastSaved",
             18 => "AppName",
             _ => continue,
         };
         if prop_type == 30 && val_off + 8 <= data.len() {
-            // VT_LPSTR
+            // VT_LPSTR: try UTF-8, then GB18030 (CP936 superset), then Windows-1252
             let len = u32::from_le_bytes(data[val_off + 4..val_off + 8].try_into().unwrap()) as usize;
             let end = val_off + 8 + len.min(data.len() - (val_off + 8));
-            let s = String::from_utf8_lossy(&data[val_off + 8..end])
-                .trim_end_matches('\0')
-                .trim()
-                .to_string();
+            let raw = &data[val_off + 8..end];
+            let trimmed = raw
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or(raw);
+            let decoded = match std::str::from_utf8(trimmed) {
+                Ok(utf8) => utf8.to_string(),
+                Err(_) => {
+                    let (gb_cow, _, gb_err) = GB18030.decode(trimmed);
+                    if !gb_err {
+                        gb_cow.into_owned()
+                    } else {
+                        WINDOWS_1252.decode(trimmed).0.into_owned()
+                    }
+                }
+            };
+            let s = decoded.trim().to_string();
             if !s.is_empty() {
                 meta.push((label.to_string(), s));
             }
@@ -737,6 +770,12 @@ fn parse_ole2_summary_info(data: &[u8], meta: &mut Vec<(String, String)>) {
             let s = cow.trim_end_matches('\0').trim().to_string();
             if !s.is_empty() {
                 meta.push((label.to_string(), s));
+            }
+        } else if prop_type == 64 && val_off + 12 <= data.len() {
+            // VT_FILETIME (100ns since 1601-01-01 UTC)
+            let ft = u64::from_le_bytes(data[val_off + 4..val_off + 12].try_into().unwrap());
+            if let Some((utc_str, _)) = crate::parsers::filetime_to_utc(ft) {
+                meta.push((label.to_string(), format!("{utc_str} UTC")));
             }
         }
     }

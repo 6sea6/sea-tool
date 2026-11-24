@@ -1,11 +1,50 @@
 import { Palette } from "std-widgets.slint";
-import { ReadOnlyBadge } from "theme_widgets.slint";
+import { ReadOnlyBadge, PrimaryButton, SecondaryButton, LightProgressBar, UiActions, McpHexCompareUiRow } from "theme_widgets.slint";
 import { StageCase, CaseListItem } from "stage_case.slint";
-import { StageStruct, SectorSegmentItem, PartitionRowItem, KeyValueItem } from "stage_struct.slint";
-import { StageFiles, FileRowItem, IocItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem } from "stage_files.slint";
-import { StageReport, AuditRowItem } from "stage_report.slint";
+import { StageStruct, SectorSegmentItem, PartitionRowItem, KeyValueItem, TemplateFieldItem, RawSearchHitItem } from "stage_struct.slint";
+import { StageFiles, FileSummary, DirTreeNodeItem, FileRowItem, IocItem, FileAnnotationItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, HostArtifactRowItem, BookmarkRowItem, EdgeRowItem, GraphNodeUiItem, GraphSegmentUiItem, GraphArrowUiItem, GraphEdgeBadgeUiItem, GraphNeighborUiItem, GraphQuickInspectState } from "stage_files.slint";
+import { StageReport, AuditRowItem, MdBlockItem, FindingRowItem } from "stage_report.slint";
+import {
+    StageMcp,
+    McpTraceRowItem,
+    McpSearchHitUiItem,
+    McpAnomalyUiBadge,
+    McpVolPartUiRow,
+    McpKvUiRow,
+    McpJsonLineUiRow,
+    McpDlpHitUiRow,
+    McpInspectorState,
+    McpFindingCardUiItem,
+    McpCaseChipUiItem,
+    McpAssetPartUiItem,
+    McpToolCatalogUiItem,
+} from "stage_mcp.slint";
 
-export { CaseListItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, FileRowItem, IocItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, AuditRowItem }
+export { UiActions, FileSummary, CaseListItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, TemplateFieldItem, RawSearchHitItem, DirTreeNodeItem, FileRowItem, IocItem, FileAnnotationItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, HostArtifactRowItem, BookmarkRowItem, EdgeRowItem, GraphNodeUiItem, GraphSegmentUiItem, GraphArrowUiItem, GraphEdgeBadgeUiItem, GraphNeighborUiItem, GraphQuickInspectState, AuditRowItem, MdBlockItem, FindingRowItem, McpTraceRowItem, McpSearchHitUiItem, McpHexCompareUiRow, McpAnomalyUiBadge, McpVolPartUiRow, McpKvUiRow, McpJsonLineUiRow, McpDlpHitUiRow, McpInspectorState, McpFindingCardUiItem, McpCaseChipUiItem, McpAssetPartUiItem, McpToolCatalogUiItem }
+
+component HudPhaseChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> is-current: false;
+    in property <bool> visited: false;
+
+    height: 20px;
+    border-radius: 4px;
+    background: root.is-current ? #0F766E : (root.visited ? #DFF5F2 : #F1F5F9);
+    border-width: 1px;
+    border-color: root.is-current ? #0F766E : (root.visited ? #99F6E4 : #E2E8F0);
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: root.is-current || root.visited ? 700 : 500;
+            color: root.is-current ? #FFFFFF : (root.visited ? #0A4F4A : #64748B);
+            vertical-alignment: center;
+        }
+    }
+}
 
 component RailButton inherits Rectangle {
     in property <string> num-text;
@@ -13,6 +52,7 @@ component RailButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <bool> show-alert-dot: false;
+    in property <color> alert-dot-color: #B91C1C;
     callback clicked();
 
     height: 54px;
@@ -53,13 +93,14 @@ component RailButton inherits Rectangle {
         width: 8px;
         height: 8px;
         border-radius: 4px;
-        background: #B91C1C;
+        background: root.alert-dot-color;
     }
 }
 
 export component MainWindow inherits Window {
     no-frame: true;
     title: "Sea Tool";
+    icon: @image-url("assets/seatool.png");
     preferred-width: 1280px;
     preferred-height: 780px;
     min-width: 1020px;
@@ -74,15 +115,22 @@ export component MainWindow inherits Window {
 
     // 无边框窗口控制状态
     in-out property <bool> is-window-maximized: false;
+    in property <bool> native-window-border;
 
     // 全局状态
-    in-out property <int> active-stage: 0; // 0: 案件, 1: 结构, 2: 文件, 3: 报告
+    in-out property <int> active-stage: 0; // 0: 案件, 1: 结构, 2: 文件, 3: 报告, 4: MCP
     in-out property <int> case-state: 0; // 0: 未建案, 1: 待导源, 2: 已固定
     in property <string> source-filename: "";
     in property <string> sha256-prefix: "";
     in property <int> audit-count: 0;
     in-out property <string> toast-message: "";
+    in-out property <string> toast-action-path: "";
     in property <bool> toast-is-error: false;
+    in property <string> nav-back-label: "";
+    in property <string> nav-forward-label: "";
+    in property <string> nav-jump-target: "";
+    in-out property <bool> nav-banner-visible: false;
+    in property <bool> can-cancel-busy: false;
 
     // Stage 01 属性
     in-out property <string> new-case-code: "";
@@ -107,10 +155,13 @@ export component MainWindow inherits Window {
     in property <string> source-format-size: "";
     in property <string> source-sha256: "";
     in property <string> source-md5: "";
+    in-out property <string> expected-hash-input: "";
     in property <string> verify-status-text: "";
     in property <int> verify-state: 0;
+    in-out property <string> pending-replace-evidence-path: "";
 
     // Stage 02 属性
+    in-out property <int> struct-subview: 0;
     in property <bool> has-boot-anomaly: false;
     in property <string> anomaly-message: "";
     in property <[string]> dbr-options: [];
@@ -119,6 +170,29 @@ export component MainWindow inherits Window {
     in property <[PartitionRowItem]> partitions: [];
     in property <[KeyValueItem]> struct-params: [];
     in property <string> tsk-status: "";
+    in property <string> active-fs-family: "";
+    in-out property <string> sector-jump-input: "0";
+    in property <string> sector-location-label: "LBA #0 · 偏移 0x00000000";
+    in-out property <bool> sector-show-decoded: false;
+    in-out property <int> sector-encoding-index: 0;
+    in-out property <int> sector-template-index: 0;
+    in property <string> sector-hex-text: "";
+    in property <[McpHexCompareUiRow]> sector-hex-rows: [];
+    in-out property <int> selected-template-field-idx: -1;
+    in property <string> sector-decoded-text: "";
+    in property <string> sector-template-title: "";
+    in property <string> sector-template-summary: "";
+    in property <[TemplateFieldItem]> sector-template-fields: [];
+    in-out property <int> workbench-right-tab: 0;
+    in-out property <string> raw-export-offset: "0x0";
+    in-out property <string> raw-export-length: "512";
+    in-out property <int> raw-search-mode: 0;
+    in-out property <string> raw-search-query: "";
+    in-out property <string> raw-search-mod: "";
+    in-out property <string> raw-search-rem: "";
+    in property <bool> raw-search-running: false;
+    in property <string> raw-search-status: "";
+    in property <[RawSearchHitItem]> raw-search-hits: [];
 
     // Stage 03 属性
     in property <int> count-all: 0;
@@ -129,33 +203,100 @@ export component MainWindow inherits Window {
     in property <int> count-mismatch: 0;
     in property <int> count-tagged: 0;
     in-out property <int> files-subview: 0;
-    in property <string> timezone-badge: "UTC+08:00 (Default) -> UTC";
+    in property <string> timezone-badge: "UTC+08:00";
+    in property <string> display-tz-label: "UTC";
+    in-out property <int> tz-override-index: 0;
+    in property <int> count-timeline-all: 0;
+    in property <[string]> edge-node-options: [];
+    in-out property <int> selected-edge-node-idx: 0;
     in property <[CarvedRowItem]> carved-rows: [];
+    in-out property <int> selected-carved-id: -1;
+    in property <string> carved-preview-text: "";
     in property <[TimelineRowItem]> timeline-rows: [];
     in property <[TimelineBurstBucketItem]> timeline-bursts: [];
     in property <string> timeline-burst-summary: "";
+    in-out property <int> tl-source-index: 0;
+    in-out property <string> tl-search-query: "";
+    in-out property <bool> tl-suspect-only: false;
+    in property <string> timeline-bucket-filter-label: "";
+    in-out property <int> selected-timeline-event-id: -1;
+    in-out property <int> selected-timeline-file-id: -1;
+    in property <[HostArtifactRowItem]> host-artifacts: [];
+    in property <[string]> artifact-cat-options: ["全部类别"];
+    in-out property <int> artifact-cat-index: 0;
+    in property <[BookmarkRowItem]> evidence-bookmarks: [];
+    in property <[EdgeRowItem]> evidence-edges: [];
+    in property <[GraphNodeUiItem]> graph-nodes: [];
+    in property <[GraphSegmentUiItem]> graph-segments: [];
+    in property <[GraphArrowUiItem]> graph-arrows: [];
+    in property <[GraphEdgeBadgeUiItem]> graph-edge-badges: [];
+    in property <float> graph-canvas-width: 640;
+    in property <float> graph-canvas-height: 280;
+    in-out property <string> selected-graph-node-id: "";
+    in-out property <int> selected-graph-edge-id: -1;
+    in-out property <string> selected-graph-title: "";
+    in-out property <string> selected-graph-detail: "";
+    in-out property <bool> selected-graph-can-jump: false;
+    in-out property <bool> graph-inspector-open: false;
+    in property <GraphQuickInspectState> graph-inspect-state;
+    in property <[KeyValueItem]> graph-inspect-kv: [];
+    in property <[GraphNeighborUiItem]> graph-inspect-neighbors: [];
+    in property <image> graph-inspect-image;
+    in property <string> graph-inspect-strings: "";
+    in property <string> graph-inspect-preview-note: "";
+    in property <[McpHexCompareUiRow]> graph-inspect-hex-rows: [];
+    in-out property <int> graph-inspect-preview-tab: 0;
+    in-out property <string> edge-from-text: "";
+    in-out property <int> edge-kind-index: 0;
+    in-out property <string> edge-to-text: "";
+    in-out property <string> edge-rationale-text: "";
+    in-out property <string> custom-scan-query: "";
+    in-out property <string> annotation-draft: "";
     in-out property <int> active-pill: 0;
+    in-out property <bool> show-dir-tree: true;
+    in property <[DirTreeNodeItem]> dir-tree-nodes: [];
+    in-out property <int> selected-tree-index: 0;
+    in-out property <int> selected-partition-filter: -1;
+    in-out property <string> selected-dir-filter: "";
+    in property <string> active-scope-label: "";
     in property <[string]> dir-options: ["全部目录"];
     in-out property <int> dir-index: 0;
     in property <[string]> ext-options: ["全部后缀"];
     in-out property <int> ext-index: 0;
+    in property <[string]> magic-type-options: ["全部类型"];
+    in-out property <int> magic-type-index: 0;
+    in property <[string]> sort-options: ["排序: 归属层级", "排序: 原始顺序", "排序: 大小降序", "排序: 时间降序"];
+    in-out property <int> sort-index: 0;
     in-out property <string> file-search-query: "";
+    in property <string> file-list-status: "";
+    in property <string> timeline-status: "";
     in property <[FileRowItem]> file-rows: [];
     in-out property <int> selected-file-id: -1;
-    in-out property <bool> detail-open: false;
     in property <bool> has-selected-file: false;
+    in property <image> content-image;
+    in property <string> content-text;
+    in property <string> content-note;
+    in property <FileSummary> sel-summary;
     in property <string> sel-path: "";
     in property <string> sel-mac-time: "";
     in property <string> sel-physical-loc: "";
     in property <string> sel-header-sig: "";
     in property <string> sel-sha256: "";
+    in property <string> sel-md5: "";
+    in property <bool> sel-has-sector: false;
+    in-out property <int> file-encoding-index: 0;
     in-out property <bool> show-hex-mode: false;
     in property <string> sel-strings-text: "";
     in property <string> sel-hex-text: "";
+    in property <[McpHexCompareUiRow]> sel-hex-rows: [];
+    in property <int> sel-pinned-finding-id: -1;
+    in-out property <bool> show-detail-pane: true;
     in property <string> preview-window-label: "0x00000000..0x00001000 / 0 B";
     in property <bool> can-prev-window: false;
     in property <bool> can-next-window: false;
     in property <[IocItem]> sel-iocs: [];
+    in property <[KeyValueItem]> sel-doc-meta: [];
+    in property <[FileAnnotationItem]> sel-annotations: [];
     in property <string> sel-mismatch-alert: "";
     in property <string> sel-deleted-alert: "";
     in property <string> sel-exif-gps: "";
@@ -164,10 +305,123 @@ export component MainWindow inherits Window {
     // Stage 04 属性
     in-out property <int> report-tab: 0;
     in property <string> markdown-preview: "";
+    in property <[string]> markdown-raw-lines: [];
+    in property <[MdBlockItem]> markdown-blocks: [];
+    in-out property <bool> markdown-raw-mode: false;
+    in-out property <bool> report-concise-mode: false;
     in property <[AuditRowItem]> audit-rows: [];
+    in property <[FindingRowItem]> finding-rows: [];
+    in property <int> finding-pending-count: 0;
+    in property <int> finding-verified-count: 0;
+    in property <int> finding-excluded-count: 0;
+    in-out property <int> finding-filter-idx: 0;
+    in-out property <int> selected-finding-id: -1;
     in property <bool> chain-verified-once: false;
     in property <bool> chain-valid: true;
     in property <string> chain-badge-text: "";
+
+    // Stage 05 MCP 属性与全局 AI 执行方向状态
+    in property <bool> mcp-running: false;
+    in property <string> mcp-endpoint: "http://127.0.0.1:8787/mcp";
+    in property <string> mcp-server-error: "";
+    in-out property <string> mcp-port-text: "8787";
+    in property <string> mcp-bearer-token: "";
+    in-out property <bool> mcp-show-token: false;
+    in property <string> mcp-workspace-root: "";
+    in property <int> mcp-active-sessions: 0;
+    in property <string> mcp-active-client: "";
+    in property <bool> mcp-auto-start: true;
+    in property <bool> mcp-allow-raw-pii: false;
+    in-out property <bool> mcp-setup-drawer-open: false;
+    in-out property <int> mcp-config-tab: 0;
+    in property <string> mcp-http-config-json: "";
+    in property <string> mcp-bridge-config-json: "";
+    in property <string> mcp-tool-catalog-text: "";
+    in property <string> mcp-selfcheck-result: "";
+    in property <bool> mcp-ai-executing: false;
+    in property <bool> mcp-has-block: false;
+    in property <bool> mcp-has-activity: false;
+    in-out property <bool> mcp-hud-visible: true;
+    in property <int> mcp-current-phase-idx: -1;
+    in property <int> mcp-phase0-count: 0;
+    in property <int> mcp-phase1-count: 0;
+    in property <int> mcp-phase2-count: 0;
+    in property <int> mcp-phase3-count: 0;
+    in property <int> mcp-phase4-count: 0;
+    in property <string> mcp-phase0-caption: "";
+    in property <string> mcp-phase1-caption: "";
+    in property <string> mcp-phase2-caption: "";
+    in property <string> mcp-phase3-caption: "";
+    in property <string> mcp-phase4-caption: "";
+    in property <string> mcp-direction-headline: "等待 AI 客户端连接或工具调用...";
+    in property <string> mcp-short-direction: "";
+    in property <string> mcp-trajectory-text: "尚未形成分析轨迹";
+    in property <string> mcp-active-case-hint: "";
+    in property <bool> mcp-has-live-progress: false;
+    in property <float> mcp-live-progress-ratio: 0.0;
+    in property <string> mcp-live-progress-text: "";
+    in property <int> mcp-total-calls: 0;
+    in property <int> mcp-blocked-calls: 0;
+    in-out property <int> mcp-trace-filter: 0;
+    in property <[McpTraceRowItem]> mcp-trace-rows: [];
+    in-out property <int> mcp-selected-call-id: -1;
+    in property <bool> mcp-has-selected-trace: false;
+    in property <string> mcp-sel-title: "";
+    in property <string> mcp-sel-tool-name: "";
+    in property <string> mcp-sel-status-label: "";
+    in property <int> mcp-sel-status-code: 1;
+    in property <string> mcp-sel-actor: "";
+    in property <string> mcp-sel-duration: "";
+    in property <string> mcp-sel-phase-label: "";
+    in property <string> mcp-sel-time: "";
+    in property <string> mcp-sel-case-id: "";
+    in property <string> mcp-sel-args: "";
+    in property <string> mcp-sel-result: "";
+    in property <bool> mcp-sel-can-jump: false;
+    in property <string> mcp-sel-jump-label: "";
+    in-out property <int> mcp-inspector-tab: 0;
+    in property <McpInspectorState> mcp-inspector-state;
+    in-out property <int> mcp-selected-search-hit-idx: 0;
+    in-out property <int> mcp-hex-encoding-mode: 0;
+    in-out property <bool> mcp-req-json-expanded: true;
+    in-out property <bool> mcp-resp-json-expanded: true;
+    in property <[McpSearchHitUiItem]> mcp-search-hits: [];
+    in property <[McpHexCompareUiRow]> mcp-hex-compare-rows: [];
+    in property <[McpAnomalyUiBadge]> mcp-vol-anomalies: [];
+    in property <[McpVolPartUiRow]> mcp-vol-partitions: [];
+    in property <[McpKvUiRow]> mcp-vol-params: [];
+    in property <[McpJsonLineUiRow]> mcp-req-json-lines: [];
+    in property <[McpJsonLineUiRow]> mcp-resp-json-lines: [];
+    in property <[McpDlpHitUiRow]> mcp-dlp-hits: [];
+    in-out property <int> mcp-left-main-tab: 0;
+    in-out property <int> mcp-inspector-mode: 0;
+    in property <int> mcp-findings-total-count: 0;
+    in-out property <int> mcp-findings-filter: 0;
+    in property <string> mcp-findings-case-label: "";
+    in-out property <int> mcp-selected-finding-card-id: 0;
+    in property <[McpFindingCardUiItem]> mcp-finding-cards: [];
+    in property <int> mcp-discovered-cases-count: 0;
+    in property <[McpCaseChipUiItem]> mcp-asset-cases: [];
+    in property <bool> mcp-has-mounted-volume: false;
+    in property <string> mcp-mounted-volume-headline: "";
+    in property <string> mcp-mounted-volume-subline: "";
+    in property <bool> mcp-mounted-volume-has-anomaly: false;
+    in property <[McpAssetPartUiItem]> mcp-asset-partitions: [];
+    in property <int> mcp-tool-total-count: 30;
+    in-out property <int> mcp-tool-phase-filter: -1;
+    in-out property <int> mcp-selected-tool-idx: -1;
+    in property <[McpToolCatalogUiItem]> mcp-tool-items: [];
+    in property <string> mcp-sel-tool-catalog-name: "";
+    in property <string> mcp-sel-tool-catalog-title: "";
+    in property <string> mcp-sel-tool-catalog-phase: "";
+    in property <string> mcp-sel-tool-catalog-perm: "";
+    in property <bool> mcp-sel-tool-catalog-mutating: false;
+    in property <string> mcp-sel-tool-catalog-desc: "";
+    in property <string> mcp-sel-tool-schema-json: "";
+    in-out property <string> mcp-manual-tool-args-json: "{}";
+    in property <bool> mcp-manual-tool-running: false;
+    in property <string> mcp-manual-tool-status: "";
+    in property <bool> mcp-manual-tool-is-error: false;
 
     // 无边框窗口回调
     callback window-drag-start();
@@ -177,35 +431,126 @@ export component MainWindow inherits Window {
     callback window-resize(int);
 
     // 业务回调接口
+    callback navigate-back-clicked();
+    callback navigate-forward-clicked();
+    callback dismiss-nav-banner-clicked();
+    callback cancel-busy-clicked();
     callback pick-workspace-dir();
     callback create-case-clicked();
     callback case-filter-changed();
+    callback refresh-cases-clicked();
     callback open-case-at(int);
     callback switch-case-clicked();
     callback pick-evidence-clicked();
+    callback pick-replace-evidence-clicked();
+    callback confirm-replace-evidence();
+    callback cancel-replace-evidence();
     callback reverify-hash-clicked();
+    callback verify-expected-hash-clicked();
+    callback export-raw-image-clicked();
     callback unload-evidence-clicked();
     callback close-case-clicked();
     callback relocate-dbr(int);
     callback partition-clicked(int);
+    callback jump-partition-workbench(int);
+    callback open-sector-workbench();
+    callback template-field-clicked(int);
+    callback sector-jump-clicked();
+    callback sector-step-clicked(int);
+    callback sector-anchor-clicked(int);
+    callback sector-view-params-changed();
+    callback bookmark-current-sector-clicked();
+    callback export-raw-range-clicked();
+    callback raw-search-clicked();
+    callback raw-search-preset-clicked(int);
+    callback raw-search-hit-clicked(int);
+    callback remove-raw-search-hit(int);
     callback file-filter-changed();
+    callback file-search-edited();
+    callback tree-node-clicked(int);
+    callback tree-node-toggle-expand(int);
+    callback clear-scope-clicked();
     callback export-csv-clicked();
     callback file-row-clicked(int);
+    callback file-row-double-clicked(int);
+    callback open-selected-clicked();
     callback tag-changed(int);
     callback export-copy-clicked();
     callback prev-window-clicked();
     callback next-window-clicked();
+    callback file-encoding-changed();
+    callback jump-selected-file-sector();
+    callback export-selected-window-clicked();
+    callback add-annotation-clicked();
+    callback bookmark-selected-file-clicked();
+    callback pin-selected-file-to-findings();
+    callback custom-scan-clicked();
+    callback load-rules-file-clicked();
+    callback timezone-override-changed(int);
+    callback carved-row-clicked(int);
+    callback export-carved-clicked(int);
+    callback bookmark-carved-clicked(int);
+    callback jump-carved-sector-clicked(int);
+    callback timeline-filter-changed();
+    callback timeline-search-edited();
+    callback timeline-burst-clicked(int);
+    callback clear-timeline-bucket-clicked();
+    callback focus-timeline-window-clicked(int, int);
+    callback timeline-row-clicked(int);
+    callback export-bodyfile-clicked();
+    callback artifact-filter-changed();
+    callback add-evidence-edge-clicked();
+    callback graph-node-selected(string);
+    callback graph-node-activate(string);
+    callback graph-open-file-clicked(int);
+    callback graph-export-file-clicked(int);
+    callback graph-jump-sector-clicked(string);
+    callback graph-finding-status-clicked(int, string);
+    callback graph-finding-anchor-jump-clicked(int);
+    callback bookmark-jump-sector(int);
+    callback file-list-step(int);
+    callback fill-edge-endpoint(int, int);
     callback refresh-report();
+    callback report-concise-mode-changed(bool);
     callback verify-chain-clicked();
     callback export-logs-clicked();
     callback export-markdown-clicked();
+    callback mcp-toggle-server(string);
+    callback mcp-rotate-token();
+    callback mcp-toggle-auto-start();
+    callback mcp-toggle-raw-pii();
+    callback mcp-copy-text(string, string);
+    callback mcp-run-selfcheck();
+    callback mcp-clear-monitor();
+    callback mcp-trace-filter-changed(int);
+    callback mcp-trace-row-clicked(int);
+    callback mcp-jump-to-target();
+    callback mcp-phase-clicked(int);
+    callback mcp-select-search-hit(int);
+    callback mcp-hex-encoding-changed(int);
+    callback mcp-toggle-json-fold(int, string);
+    callback mcp-json-fold-preset(int);
+    callback mcp-left-main-tab-changed(int);
+    callback mcp-findings-filter-changed(int);
+    callback mcp-finding-anchor-clicked(int, int, int);
+    callback mcp-finding-direct-jump-clicked(int, int, int);
+    callback mcp-finding-status-clicked(int, string);
+    callback mcp-asset-case-clicked(string);
+    callback mcp-tool-phase-filter-changed(int);
+    callback mcp-tool-item-clicked(int);
+    callback mcp-reset-manual-tool-args();
+    callback mcp-run-manual-tool-clicked(string);
+    callback set-finding-status(int, string, string);
+    callback jump-finding-anchor(int);
+    callback jump-finding-graph(int);
+    callback finding-filter-changed(int);
 
     // 最外层包裹 1px #CBD5E1 边框的无边框根容器
     Rectangle {
         width: 100%;
         height: 100%;
         background: #F4F6F9;
-        border-width: root.is-window-maximized ? 0px : 1px;
+        border-width: root.is-window-maximized || root.native-window-border ? 0px : 1px;
         border-color: #CBD5E1;
         clip: true;
 
@@ -302,15 +647,118 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                             }
 
+                            if root.nav-back-label != "" || root.nav-forward-label != "" : HorizontalLayout {
+                                y: 7px;
+                                spacing: 4px;
+                                if root.nav-back-label != "" : SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "← 返回 " + root.nav-back-label;
+                                    clicked => { root.navigate-back-clicked(); }
+                                }
+                                if root.nav-forward-label != "" : SecondaryButton {
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "→";
+                                    clicked => { root.navigate-forward-clicked(); }
+                                }
+                            }
+
                             if root.case-state == 1 : ReadOnlyBadge {
                                 y: 7px;
                                 warn: true;
-                                text: "待导入源文件";
+                                text: "待导入";
                             }
 
                             if root.case-state == 2 : ReadOnlyBadge {
                                 y: 7px;
-                                text: "rb 只读已固定";
+                                text: "只读";
+                            }
+                        }
+                    }
+
+                    if root.is-busy : Rectangle {
+                        height: 38px;
+                        HorizontalLayout {
+                            padding-right: 8px;
+                            spacing: 6px;
+                            Rectangle {
+                                y: 7px;
+                                height: 24px;
+                                max-width: 240px;
+                                border-radius: 12px;
+                                background: #F0FDFA;
+                                border-width: 1px;
+                                border-color: #99F6E4;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: root.progress-text != "" ? root.progress-text : "后台执行中...";
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: #0A4F4A;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if root.can-cancel-busy : SecondaryButton {
+                                y: 7px;
+                                height: 24px;
+                                font-size: 11px;
+                                text: "取消";
+                                clicked => { root.cancel-busy-clicked(); }
+                            }
+                        }
+                    }
+
+                    // 顶部实时 MCP / AI 执行方向状态胶囊（可点击直接进入 05 MCP 监控面板）
+                    Rectangle {
+                        height: 38px;
+                        HorizontalLayout {
+                            padding-right: 8px;
+                            Rectangle {
+                                y: 7px;
+                                height: 24px;
+                                max-width: 280px;
+                                border-radius: 12px;
+                                background: root.mcp-has-block ? #FEF2F2 : (root.mcp-ai-executing ? #FEF3C7 : (root.mcp-running ? (mcp-pill-ta.has-hover ? #CCFBF1 : #DFF5F2) : (mcp-pill-ta.has-hover ? #E2E8F0 : #F1F5F9)));
+                                border-width: 1px;
+                                border-color: root.mcp-has-block ? #FECACA : (root.mcp-ai-executing ? #FCD34D : (root.mcp-running ? #99F6E4 : #CBD5E1));
+
+                                mcp-pill-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.active-stage = 4;
+                                        root.dismiss-nav-banner-clicked();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 6px;
+
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        y: 8px;
+                                        border-radius: 3.5px;
+                                        background: root.mcp-has-block ? #B91C1C : (root.mcp-ai-executing ? #D97706 : (root.mcp-running ? #0F766E : #94A3B8));
+                                    }
+                                    Text {
+                                        text: root.mcp-ai-executing ? ("AI · " + root.mcp-short-direction) : (root.mcp-has-block ? "MCP 安全拦截" : (root.mcp-running ? ("MCP :" + root.mcp-port-text + (root.mcp-active-sessions > 0 ? " · " + root.mcp-active-sessions + " 连接" : " · 就绪")) : "MCP 未启动"));
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: root.mcp-has-block ? #B91C1C : (root.mcp-ai-executing ? #92400E : (root.mcp-running ? #0A4F4A : #475569));
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
                             }
                         }
                     }
@@ -418,7 +866,10 @@ export component MainWindow inherits Window {
                             label-text: "案件";
                             active: root.active-stage == 0;
                             enabled: true;
-                            clicked => { root.active-stage = 0; }
+                            clicked => {
+                                root.active-stage = 0;
+                                root.dismiss-nav-banner-clicked();
+                            }
                         }
                         RailButton {
                             num-text: "02";
@@ -426,14 +877,20 @@ export component MainWindow inherits Window {
                             active: root.active-stage == 1;
                             enabled: root.case-state == 2;
                             show-alert-dot: root.has-boot-anomaly;
-                            clicked => { root.active-stage = 1; }
+                            clicked => {
+                                root.active-stage = 1;
+                                root.dismiss-nav-banner-clicked();
+                            }
                         }
                         RailButton {
                             num-text: "03";
                             label-text: "文件";
                             active: root.active-stage == 2;
                             enabled: root.case-state == 2;
-                            clicked => { root.active-stage = 2; }
+                            clicked => {
+                                root.active-stage = 2;
+                                root.dismiss-nav-banner-clicked();
+                            }
                         }
                         RailButton {
                             num-text: "04";
@@ -442,7 +899,20 @@ export component MainWindow inherits Window {
                             enabled: root.case-state >= 1;
                             clicked => {
                                 root.active-stage = 3;
+                                root.dismiss-nav-banner-clicked();
                                 root.refresh-report();
+                            }
+                        }
+                        RailButton {
+                            num-text: "05";
+                            label-text: "MCP";
+                            active: root.active-stage == 4;
+                            enabled: true;
+                            show-alert-dot: root.mcp-running || root.mcp-has-block;
+                            alert-dot-color: root.mcp-has-block ? #B91C1C : (root.mcp-ai-executing ? #D97706 : #0F766E);
+                            clicked => {
+                                root.active-stage = 4;
+                                root.dismiss-nav-banner-clicked();
                             }
                         }
 
@@ -481,142 +951,591 @@ export component MainWindow inherits Window {
                     Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: #E2E8F0; }
                 }
 
-                // 右侧满幅主画布（#F4F6F9 底，直通到底）
+                // 右侧满幅主画布（#F4F6F9 底，直通到底，顶部就地显示跳转返回条，底部按需显示 AI 实时方向条）
                 Rectangle {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
                     background: #F4F6F9;
                     clip: true;
 
-                    if root.active-stage == 0 : StageCase {
+                    VerticalLayout {
                         width: 100%;
                         height: 100%;
-                        case-state <=> root.case-state;
-                        new-case-code <=> root.new-case-code;
-                        new-target-object <=> root.new-target-object;
-                        new-actor <=> root.new-actor;
-                        workspace-root <=> root.workspace-root;
-                        time-filter-index <=> root.time-filter-index;
-                        case-search-query <=> root.case-search-query;
-                        case-list: root.case-list;
-                        selected-case-index <=> root.selected-case-index;
-                        active-case-name: root.active-case-name;
-                        active-case-id: root.active-case-id;
-                        active-target-object: root.active-target-object;
-                        active-actor: root.active-actor;
-                        active-created-at: root.active-created-at;
-                        active-case-dir: root.active-case-dir;
-                        isolation-error: root.isolation-error;
-                        is-busy: root.is-busy;
-                        progress-value: root.progress-value;
-                        progress-text: root.progress-text;
-                        source-filename: root.source-filename;
-                        source-path: root.source-path;
-                        source-format-size: root.source-format-size;
-                        source-sha256: root.source-sha256;
-                        source-md5: root.source-md5;
-                        verify-status-text: root.verify-status-text;
-                        verify-state: root.verify-state;
+                        spacing: 0px;
 
-                        pick-workspace-dir => { root.pick-workspace-dir(); }
-                        create-case-clicked => { root.create-case-clicked(); }
-                        case-filter-changed => { root.case-filter-changed(); }
-                        open-case-at(idx) => { root.open-case-at(idx); }
-                        switch-case-clicked => { root.switch-case-clicked(); }
-                        pick-evidence-clicked => { root.pick-evidence-clicked(); }
-                        reverify-hash-clicked => { root.reverify-hash-clicked(); }
-                        unload-evidence-clicked => { root.unload-evidence-clicked(); }
-                        close-case-clicked => { root.close-case-clicked(); }
+                        if root.nav-banner-visible && (root.nav-back-label != "" || root.nav-forward-label != "") : Rectangle {
+                            height: 36px;
+                            background: #F0FDFA;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 10px;
+                                spacing: 8px;
+
+                                if root.nav-back-label != "" : PrimaryButton {
+                                    y: 5px;
+                                    height: 26px;
+                                    font-size: 12px;
+                                    text: "← 返回 " + root.nav-back-label;
+                                    clicked => { root.navigate-back-clicked(); }
+                                }
+                                if root.nav-forward-label != "" : SecondaryButton {
+                                    y: 5px;
+                                    height: 26px;
+                                    font-size: 12px;
+                                    text: "前进: " + root.nav-forward-label + " →";
+                                    clicked => { root.navigate-forward-clicked(); }
+                                }
+                                if root.nav-jump-target != "" : Text {
+                                    horizontal-stretch: 1;
+                                    text: root.nav-jump-target;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: #0A4F4A;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if root.nav-jump-target == "" : Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: "Alt+← / 鼠标侧键往返";
+                                    font-family: "Consolas";
+                                    font-size: 11px;
+                                    color: #0F766E;
+                                    vertical-alignment: center;
+                                }
+                                SecondaryButton {
+                                    y: 6px;
+                                    height: 24px;
+                                    font-size: 11px;
+                                    text: "×";
+                                    clicked => { root.dismiss-nav-banner-clicked(); }
+                                }
+                            }
+
+                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #99F6E4; }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+
+                            if root.active-stage == 0 : StageCase {
+                                width: 100%;
+                                height: 100%;
+                                case-state <=> root.case-state;
+                                new-case-code <=> root.new-case-code;
+                                new-target-object <=> root.new-target-object;
+                                new-actor <=> root.new-actor;
+                                workspace-root <=> root.workspace-root;
+                                time-filter-index <=> root.time-filter-index;
+                                case-search-query <=> root.case-search-query;
+                                case-list: root.case-list;
+                                selected-case-index <=> root.selected-case-index;
+                                active-case-name: root.active-case-name;
+                                active-case-id: root.active-case-id;
+                                active-target-object: root.active-target-object;
+                                active-actor: root.active-actor;
+                                active-created-at: root.active-created-at;
+                                active-case-dir: root.active-case-dir;
+                                isolation-error: root.isolation-error;
+                                is-busy: root.is-busy;
+                                can-cancel-busy: root.can-cancel-busy;
+                                progress-value: root.progress-value;
+                                progress-text: root.progress-text;
+                                source-filename: root.source-filename;
+                                source-path: root.source-path;
+                                source-format-size: root.source-format-size;
+                                source-sha256: root.source-sha256;
+                                source-md5: root.source-md5;
+                                expected-hash-input <=> root.expected-hash-input;
+                                verify-status-text: root.verify-status-text;
+                                verify-state: root.verify-state;
+                                pending-replace-evidence-path <=> root.pending-replace-evidence-path;
+
+                                pick-workspace-dir => { root.pick-workspace-dir(); }
+                                create-case-clicked => { root.create-case-clicked(); }
+                                case-filter-changed => { root.case-filter-changed(); }
+                                refresh-cases-clicked => { root.refresh-cases-clicked(); }
+                                open-case-at(idx) => { root.open-case-at(idx); }
+                                switch-case-clicked => { root.switch-case-clicked(); }
+                                pick-evidence-clicked => { root.pick-evidence-clicked(); }
+                                pick-replace-evidence-clicked => { root.pick-replace-evidence-clicked(); }
+                                confirm-replace-evidence => { root.confirm-replace-evidence(); }
+                                cancel-replace-evidence => { root.cancel-replace-evidence(); }
+                                cancel-busy-clicked => { root.cancel-busy-clicked(); }
+                                reverify-hash-clicked => { root.reverify-hash-clicked(); }
+                                verify-expected-hash-clicked => { root.verify-expected-hash-clicked(); }
+                                export-raw-image-clicked => { root.export-raw-image-clicked(); }
+                                unload-evidence-clicked => { root.unload-evidence-clicked(); }
+                                close-case-clicked => { root.close-case-clicked(); }
+                            }
+
+                            if root.active-stage == 1 : StageStruct {
+                                width: 100%;
+                                height: 100%;
+                                struct-subview <=> root.struct-subview;
+                                has-boot-anomaly: root.has-boot-anomaly;
+                                anomaly-message: root.anomaly-message;
+                                dbr-options: root.dbr-options;
+                                selected-dbr-index <=> root.selected-dbr-index;
+                                sector-segments: root.sector-segments;
+                                partitions: root.partitions;
+                                struct-params: root.struct-params;
+                                tsk-status: root.tsk-status;
+                                active-fs-family: root.active-fs-family;
+                                sector-jump-input <=> root.sector-jump-input;
+                                sector-location-label: root.sector-location-label;
+                                sector-show-decoded <=> root.sector-show-decoded;
+                                sector-encoding-index <=> root.sector-encoding-index;
+                                sector-template-index <=> root.sector-template-index;
+                                sector-hex-text: root.sector-hex-text;
+                                sector-hex-rows: root.sector-hex-rows;
+                                selected-template-field-idx <=> root.selected-template-field-idx;
+                                sector-decoded-text: root.sector-decoded-text;
+                                sector-template-title: root.sector-template-title;
+                                sector-template-summary: root.sector-template-summary;
+                                sector-template-fields: root.sector-template-fields;
+                                workbench-right-tab <=> root.workbench-right-tab;
+                                raw-export-offset <=> root.raw-export-offset;
+                                raw-export-length <=> root.raw-export-length;
+                                raw-search-mode <=> root.raw-search-mode;
+                                raw-search-query <=> root.raw-search-query;
+                                raw-search-mod <=> root.raw-search-mod;
+                                raw-search-rem <=> root.raw-search-rem;
+                                raw-search-running: root.raw-search-running;
+                                raw-search-status: root.raw-search-status;
+                                raw-search-hits: root.raw-search-hits;
+                                relocate-dbr(idx) => { root.relocate-dbr(idx); }
+                                partition-clicked(idx) => { root.partition-clicked(idx); }
+                                jump-partition-workbench(idx) => { root.jump-partition-workbench(idx); }
+                                open-sector-workbench => { root.open-sector-workbench(); }
+                                template-field-clicked(idx) => { root.template-field-clicked(idx); }
+                                sector-jump-clicked => { root.sector-jump-clicked(); }
+                                sector-step-clicked(delta) => { root.sector-step-clicked(delta); }
+                                sector-anchor-clicked(kind) => { root.sector-anchor-clicked(kind); }
+                                sector-view-params-changed => { root.sector-view-params-changed(); }
+                                bookmark-current-sector-clicked => { root.bookmark-current-sector-clicked(); }
+                                export-raw-range-clicked => { root.export-raw-range-clicked(); }
+                                raw-search-clicked => { root.raw-search-clicked(); }
+                                raw-search-preset-clicked(preset) => { root.raw-search-preset-clicked(preset); }
+                                raw-search-hit-clicked(hidx) => { root.raw-search-hit-clicked(hidx); }
+                                remove-raw-search-hit(hidx) => { root.remove-raw-search-hit(hidx); }
+                            }
+
+                            if root.active-stage == 2 : StageFiles {
+                                width: 100%;
+                                height: 100%;
+                                count-all: root.count-all;
+                                count-ioc: root.count-ioc;
+                                count-deleted: root.count-deleted;
+                                count-hidden: root.count-hidden;
+                                count-ads: root.count-ads;
+                                count-mismatch: root.count-mismatch;
+                                count-tagged: root.count-tagged;
+                                files-subview <=> root.files-subview;
+                                timezone-badge: root.timezone-badge;
+                                display-tz-label: root.display-tz-label;
+                                tz-override-index <=> root.tz-override-index;
+                                count-timeline-all: root.count-timeline-all;
+                                edge-node-options: root.edge-node-options;
+                                selected-edge-node-idx <=> root.selected-edge-node-idx;
+                                carved-rows: root.carved-rows;
+                                selected-carved-id <=> root.selected-carved-id;
+                                carved-preview-text: root.carved-preview-text;
+                                timeline-rows: root.timeline-rows;
+                                timeline-bursts: root.timeline-bursts;
+                                timeline-burst-summary: root.timeline-burst-summary;
+                                tl-source-index <=> root.tl-source-index;
+                                tl-search-query <=> root.tl-search-query;
+                                tl-suspect-only <=> root.tl-suspect-only;
+                                timeline-bucket-filter-label: root.timeline-bucket-filter-label;
+                                selected-timeline-event-id <=> root.selected-timeline-event-id;
+                                selected-timeline-file-id <=> root.selected-timeline-file-id;
+                                host-artifacts: root.host-artifacts;
+                                artifact-cat-options: root.artifact-cat-options;
+                                artifact-cat-index <=> root.artifact-cat-index;
+                                evidence-bookmarks: root.evidence-bookmarks;
+                                evidence-edges: root.evidence-edges;
+                                graph-nodes: root.graph-nodes;
+                                graph-segments: root.graph-segments;
+                                graph-arrows: root.graph-arrows;
+                                graph-edge-badges: root.graph-edge-badges;
+                                graph-canvas-width: root.graph-canvas-width;
+                                graph-canvas-height: root.graph-canvas-height;
+                                selected-graph-node-id <=> root.selected-graph-node-id;
+                                selected-graph-edge-id <=> root.selected-graph-edge-id;
+                                selected-graph-title <=> root.selected-graph-title;
+                                selected-graph-detail <=> root.selected-graph-detail;
+                                selected-graph-can-jump <=> root.selected-graph-can-jump;
+                                graph-inspector-open <=> root.graph-inspector-open;
+                                graph-inspect-state: root.graph-inspect-state;
+                                graph-inspect-kv: root.graph-inspect-kv;
+                                graph-inspect-neighbors: root.graph-inspect-neighbors;
+                                graph-inspect-image: root.graph-inspect-image;
+                                graph-inspect-strings: root.graph-inspect-strings;
+                                graph-inspect-preview-note: root.graph-inspect-preview-note;
+                                graph-inspect-hex-rows: root.graph-inspect-hex-rows;
+                                graph-inspect-preview-tab <=> root.graph-inspect-preview-tab;
+                                edge-from-text <=> root.edge-from-text;
+                                edge-kind-index <=> root.edge-kind-index;
+                                edge-to-text <=> root.edge-to-text;
+                                edge-rationale-text <=> root.edge-rationale-text;
+                                custom-scan-query <=> root.custom-scan-query;
+                                annotation-draft <=> root.annotation-draft;
+                                active-pill <=> root.active-pill;
+                                show-dir-tree <=> root.show-dir-tree;
+                                dir-tree-nodes: root.dir-tree-nodes;
+                                selected-tree-index <=> root.selected-tree-index;
+                                selected-partition-filter <=> root.selected-partition-filter;
+                                selected-dir-filter <=> root.selected-dir-filter;
+                                active-scope-label: root.active-scope-label;
+                                dir-options: root.dir-options;
+                                dir-index <=> root.dir-index;
+                                ext-options: root.ext-options;
+                                ext-index <=> root.ext-index;
+                                magic-type-options: root.magic-type-options;
+                                magic-type-index <=> root.magic-type-index;
+                                sort-options: root.sort-options;
+                                sort-index <=> root.sort-index;
+                                search-query <=> root.file-search-query;
+                                file-list-status: root.file-list-status;
+                                timeline-status: root.timeline-status;
+                                file-rows: root.file-rows;
+                                selected-file-id <=> root.selected-file-id;
+                                has-selected-file: root.has-selected-file;
+                                content-image: root.content-image;
+                                content-text: root.content-text;
+                                content-note: root.content-note;
+                                sel-summary: root.sel-summary;
+                                sel-path: root.sel-path;
+                                sel-mac-time: root.sel-mac-time;
+                                sel-physical-loc: root.sel-physical-loc;
+                                sel-header-sig: root.sel-header-sig;
+                                sel-sha256: root.sel-sha256;
+                                sel-md5: root.sel-md5;
+                                sel-has-sector: root.sel-has-sector;
+                                file-encoding-index <=> root.file-encoding-index;
+                                show-hex-mode <=> root.show-hex-mode;
+                                sel-strings-text: root.sel-strings-text;
+                                sel-hex-text: root.sel-hex-text;
+                                sel-hex-rows: root.sel-hex-rows;
+                                sel-pinned-finding-id: root.sel-pinned-finding-id;
+                                show-detail-pane <=> root.show-detail-pane;
+                                preview-window-label: root.preview-window-label;
+                                can-prev-window: root.can-prev-window;
+                                can-next-window: root.can-next-window;
+                                sel-iocs: root.sel-iocs;
+                                sel-doc-meta: root.sel-doc-meta;
+                                sel-annotations: root.sel-annotations;
+                                sel-mismatch-alert: root.sel-mismatch-alert;
+                                sel-deleted-alert: root.sel-deleted-alert;
+                                sel-exif-gps: root.sel-exif-gps;
+                                sel-tag-index <=> root.sel-tag-index;
+
+                                filter-changed => { root.file-filter-changed(); }
+                                search-edited => { root.file-search-edited(); }
+                                tree-node-clicked(idx) => { root.tree-node-clicked(idx); }
+                                tree-node-toggle-expand(idx) => { root.tree-node-toggle-expand(idx); }
+                                clear-scope-clicked => { root.clear-scope-clicked(); }
+                                export-csv-clicked => { root.export-csv-clicked(); }
+                                file-row-clicked(id) => { root.file-row-clicked(id); }
+                                file-row-double-clicked(id) => { root.file-row-double-clicked(id); }
+                                open-selected-clicked => { root.open-selected-clicked(); }
+                                tag-changed(idx) => { root.tag-changed(idx); }
+                                export-copy-clicked => { root.export-copy-clicked(); }
+                                prev-window-clicked => { root.prev-window-clicked(); }
+                                next-window-clicked => { root.next-window-clicked(); }
+                                file-encoding-changed => { root.file-encoding-changed(); }
+                                jump-selected-file-sector => { root.jump-selected-file-sector(); }
+                                export-selected-window-clicked => { root.export-selected-window-clicked(); }
+                                add-annotation-clicked => { root.add-annotation-clicked(); }
+                                bookmark-selected-file-clicked => { root.bookmark-selected-file-clicked(); }
+                                pin-selected-file-to-findings => { root.pin-selected-file-to-findings(); }
+                                custom-scan-clicked => { root.custom-scan-clicked(); }
+                                load-rules-file-clicked => { root.load-rules-file-clicked(); }
+                                timezone-override-changed(idx) => { root.timezone-override-changed(idx); }
+                                carved-row-clicked(id) => { root.carved-row-clicked(id); }
+                                export-carved-clicked(id) => { root.export-carved-clicked(id); }
+                                bookmark-carved-clicked(id) => { root.bookmark-carved-clicked(id); }
+                                jump-carved-sector-clicked(id) => { root.jump-carved-sector-clicked(id); }
+                                timeline-filter-changed => { root.timeline-filter-changed(); }
+                                timeline-search-edited => { root.timeline-search-edited(); }
+                                timeline-burst-clicked(idx) => { root.timeline-burst-clicked(idx); }
+                                clear-timeline-bucket-clicked => { root.clear-timeline-bucket-clicked(); }
+                                focus-timeline-window-clicked(ev_id, mins) => { root.focus-timeline-window-clicked(ev_id, mins); }
+                                timeline-row-clicked(fid) => { root.timeline-row-clicked(fid); }
+                                export-bodyfile-clicked => { root.export-bodyfile-clicked(); }
+                                artifact-filter-changed => { root.artifact-filter-changed(); }
+                                add-evidence-edge-clicked => { root.add-evidence-edge-clicked(); }
+                                graph-node-selected(nid) => { root.graph-node-selected(nid); }
+                                graph-node-activate(nid) => { root.graph-node-activate(nid); }
+                                graph-open-file-clicked(fid) => { root.graph-open-file-clicked(fid); }
+                                graph-export-file-clicked(fid) => { root.graph-export-file-clicked(fid); }
+                                graph-jump-sector-clicked(nid) => { root.graph-jump-sector-clicked(nid); }
+                                graph-finding-status-clicked(fid, st) => { root.graph-finding-status-clicked(fid, st); }
+                                graph-finding-anchor-jump-clicked(fid) => { root.graph-finding-anchor-jump-clicked(fid); }
+                                bookmark-jump-sector(bid) => { root.bookmark-jump-sector(bid); }
+                                file-list-step(delta) => { root.file-list-step(delta); }
+                                fill-edge-endpoint(pidx, which) => { root.fill-edge-endpoint(pidx, which); }
+                            }
+
+                            if root.active-stage == 3 : StageReport {
+                                width: 100%;
+                                height: 100%;
+                                report-tab <=> root.report-tab;
+                                markdown-preview: root.markdown-preview;
+                                markdown-raw-lines: root.markdown-raw-lines;
+                                markdown-blocks: root.markdown-blocks;
+                                markdown-raw-mode <=> root.markdown-raw-mode;
+                                report-concise-mode <=> root.report-concise-mode;
+                                audit-rows: root.audit-rows;
+                                finding-rows: root.finding-rows;
+                                finding-pending-count: root.finding-pending-count;
+                                finding-verified-count: root.finding-verified-count;
+                                finding-excluded-count: root.finding-excluded-count;
+                                finding-filter-idx <=> root.finding-filter-idx;
+                                selected-finding-id <=> root.selected-finding-id;
+                                chain-verified-once: root.chain-verified-once;
+                                chain-valid: root.chain-valid;
+                                chain-badge-text: root.chain-badge-text;
+                                refresh-report => { root.refresh-report(); }
+                                report-concise-mode-changed(c) => { root.report-concise-mode-changed(c); }
+                                verify-chain-clicked => { root.verify-chain-clicked(); }
+                                export-logs-clicked => { root.export-logs-clicked(); }
+                                export-markdown-clicked => { root.export-markdown-clicked(); }
+                                set-finding-status(fid, st, note) => { root.set-finding-status(fid, st, note); }
+                                jump-finding-anchor(fid) => { root.jump-finding-anchor(fid); }
+                                jump-finding-graph(fid) => { root.jump-finding-graph(fid); }
+                                finding-filter-changed(idx) => { root.finding-filter-changed(idx); }
+                            }
+
+                            if root.active-stage == 4 : StageMcp {
+                                width: 100%;
+                                height: 100%;
+                                mcp-running: root.mcp-running;
+                                mcp-endpoint: root.mcp-endpoint;
+                                mcp-server-error: root.mcp-server-error;
+                                mcp-port-text <=> root.mcp-port-text;
+                                mcp-bearer-token: root.mcp-bearer-token;
+                                show-token <=> root.mcp-show-token;
+                                mcp-workspace-root: root.mcp-workspace-root;
+                                active-sessions: root.mcp-active-sessions;
+                                active-client: root.mcp-active-client;
+                                mcp-auto-start: root.mcp-auto-start;
+                                mcp-allow-raw-pii: root.mcp-allow-raw-pii;
+                                setup-drawer-open <=> root.mcp-setup-drawer-open;
+                                config-tab <=> root.mcp-config-tab;
+                                http-config-json: root.mcp-http-config-json;
+                                bridge-config-json: root.mcp-bridge-config-json;
+                                tool-catalog-text: root.mcp-tool-catalog-text;
+                                selfcheck-result: root.mcp-selfcheck-result;
+                                ai-executing: root.mcp-ai-executing;
+                                last-was-block: root.mcp-has-block;
+                                current-phase-idx: root.mcp-current-phase-idx;
+                                phase0-count: root.mcp-phase0-count;
+                                phase1-count: root.mcp-phase1-count;
+                                phase2-count: root.mcp-phase2-count;
+                                phase3-count: root.mcp-phase3-count;
+                                phase4-count: root.mcp-phase4-count;
+                                phase0-caption: root.mcp-phase0-caption;
+                                phase1-caption: root.mcp-phase1-caption;
+                                phase2-caption: root.mcp-phase2-caption;
+                                phase3-caption: root.mcp-phase3-caption;
+                                phase4-caption: root.mcp-phase4-caption;
+                                direction-headline: root.mcp-direction-headline;
+                                trajectory-text: root.mcp-trajectory-text;
+                                active-case-hint: root.mcp-active-case-hint;
+                                has-live-progress: root.mcp-has-live-progress;
+                                live-progress-ratio: root.mcp-live-progress-ratio;
+                                live-progress-text: root.mcp-live-progress-text;
+                                total-calls: root.mcp-total-calls;
+                                blocked-calls: root.mcp-blocked-calls;
+                                trace-filter <=> root.mcp-trace-filter;
+                                trace-rows: root.mcp-trace-rows;
+                                selected-call-id <=> root.mcp-selected-call-id;
+                                has-selected-trace: root.mcp-has-selected-trace;
+                                sel-title: root.mcp-sel-title;
+                                sel-tool-name: root.mcp-sel-tool-name;
+                                sel-status-label: root.mcp-sel-status-label;
+                                sel-status-code: root.mcp-sel-status-code;
+                                sel-actor: root.mcp-sel-actor;
+                                sel-duration: root.mcp-sel-duration;
+                                sel-phase-label: root.mcp-sel-phase-label;
+                                sel-time: root.mcp-sel-time;
+                                sel-case-id: root.mcp-sel-case-id;
+                                sel-args: root.mcp-sel-args;
+                                sel-result: root.mcp-sel-result;
+                                sel-can-jump: root.mcp-sel-can-jump;
+                                sel-jump-label: root.mcp-sel-jump-label;
+                                inspector-tab <=> root.mcp-inspector-tab;
+                                inspector-state: root.mcp-inspector-state;
+                                selected-search-hit-idx <=> root.mcp-selected-search-hit-idx;
+                                hex-encoding-mode <=> root.mcp-hex-encoding-mode;
+                                req-json-expanded <=> root.mcp-req-json-expanded;
+                                resp-json-expanded <=> root.mcp-resp-json-expanded;
+                                search-hits: root.mcp-search-hits;
+                                hex-compare-rows: root.mcp-hex-compare-rows;
+                                vol-anomalies: root.mcp-vol-anomalies;
+                                vol-partitions: root.mcp-vol-partitions;
+                                vol-params: root.mcp-vol-params;
+                                req-json-lines: root.mcp-req-json-lines;
+                                resp-json-lines: root.mcp-resp-json-lines;
+                                dlp-hits: root.mcp-dlp-hits;
+                                left-main-tab <=> root.mcp-left-main-tab;
+                                inspector-mode <=> root.mcp-inspector-mode;
+                                findings-total-count: root.mcp-findings-total-count;
+                                findings-filter <=> root.mcp-findings-filter;
+                                findings-case-label: root.mcp-findings-case-label;
+                                selected-finding-card-id <=> root.mcp-selected-finding-card-id;
+                                finding-cards: root.mcp-finding-cards;
+                                discovered-cases-count: root.mcp-discovered-cases-count;
+                                asset-cases: root.mcp-asset-cases;
+                                has-mounted-volume: root.mcp-has-mounted-volume;
+                                mounted-volume-headline: root.mcp-mounted-volume-headline;
+                                mounted-volume-subline: root.mcp-mounted-volume-subline;
+                                mounted-volume-has-anomaly: root.mcp-mounted-volume-has-anomaly;
+                                asset-partitions: root.mcp-asset-partitions;
+                                tool-total-count: root.mcp-tool-total-count;
+                                tool-phase-filter <=> root.mcp-tool-phase-filter;
+                                selected-tool-idx <=> root.mcp-selected-tool-idx;
+                                tool-items: root.mcp-tool-items;
+                                sel-tool-catalog-name: root.mcp-sel-tool-catalog-name;
+                                sel-tool-catalog-title: root.mcp-sel-tool-catalog-title;
+                                sel-tool-catalog-phase: root.mcp-sel-tool-catalog-phase;
+                                sel-tool-catalog-perm: root.mcp-sel-tool-catalog-perm;
+                                sel-tool-catalog-mutating: root.mcp-sel-tool-catalog-mutating;
+                                sel-tool-catalog-desc: root.mcp-sel-tool-catalog-desc;
+                                sel-tool-schema-json: root.mcp-sel-tool-schema-json;
+                                manual-tool-args-json <=> root.mcp-manual-tool-args-json;
+                                manual-tool-running: root.mcp-manual-tool-running;
+                                manual-tool-status: root.mcp-manual-tool-status;
+                                manual-tool-is-error: root.mcp-manual-tool-is-error;
+
+                                toggle-server-clicked(p) => { root.mcp-toggle-server(p); }
+                                rotate-token-clicked => { root.mcp-rotate-token(); }
+                                toggle-auto-start-clicked => { root.mcp-toggle-auto-start(); }
+                                toggle-raw-pii-clicked => { root.mcp-toggle-raw-pii(); }
+                                copy-text-clicked(lbl, txt) => { root.mcp-copy-text(lbl, txt); }
+                                run-selfcheck-clicked => { root.mcp-run-selfcheck(); }
+                                clear-monitor-clicked => { root.mcp-clear-monitor(); }
+                                trace-filter-changed(f) => { root.mcp-trace-filter-changed(f); }
+                                trace-row-clicked(id) => { root.mcp-trace-row-clicked(id); }
+                                jump-to-target-clicked => { root.mcp-jump-to-target(); }
+                                phase-node-clicked(pidx) => { root.mcp-phase-clicked(pidx); }
+                                select-search-hit(hidx) => { root.mcp-select-search-hit(hidx); }
+                                hex-encoding-changed(mode) => { root.mcp-hex-encoding-changed(mode); }
+                                toggle-json-fold(sec, path) => { root.mcp-toggle-json-fold(sec, path); }
+                                json-fold-preset(preset) => { root.mcp-json-fold-preset(preset); }
+                                left-main-tab-changed(t) => { root.mcp-left-main-tab-changed(t); }
+                                findings-filter-changed(f) => { root.mcp-findings-filter-changed(f); }
+                                finding-anchor-clicked(cid, mk, midx) => { root.mcp-finding-anchor-clicked(cid, mk, midx); }
+                                finding-direct-jump-clicked(cid, mk, midx) => { root.mcp-finding-direct-jump-clicked(cid, mk, midx); }
+                                finding-status-clicked(fid, st) => { root.mcp-finding-status-clicked(fid, st); }
+                                asset-case-clicked(cid) => { root.mcp-asset-case-clicked(cid); }
+                                tool-phase-filter-changed(p) => { root.mcp-tool-phase-filter-changed(p); }
+                                tool-item-clicked(idx) => { root.mcp-tool-item-clicked(idx); }
+                                reset-manual-tool-args => { root.mcp-reset-manual-tool-args(); }
+                                run-manual-tool-clicked(args) => { root.mcp-run-manual-tool-clicked(args); }
+                            }
+                        }
+
+                        // 全局跨阶段底部 AI 执行方向 HUD 条（仅在非 05 MCP 页且有 MCP 活动时按需显示）
+                        if root.active-stage != 4 && root.mcp-hud-visible && root.mcp-has-activity : Rectangle {
+                            height: 34px;
+                            background: root.mcp-has-block ? #FEF2F2 : #FFFFFF;
+
+                            Rectangle { y: 0px; height: 1px; width: 100%; background: root.mcp-has-block ? #FECACA : #CBD5E1; }
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 8px;
+
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: 13px;
+                                    border-radius: 4px;
+                                    background: root.mcp-has-block ? #B91C1C : (root.mcp-ai-executing ? #D97706 : #0F766E);
+                                }
+
+                                Text {
+                                    text: root.mcp-active-client != "" ? root.mcp-active-client : "AI MCP";
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: #334155;
+                                    vertical-alignment: center;
+                                }
+
+                                HorizontalLayout {
+                                    y: 7px;
+                                    spacing: 4px;
+                                    HudPhaseChip { label: "定位"; is-current: root.mcp-current-phase-idx == 0; visited: root.mcp-phase0-count > 0; }
+                                    HudPhaseChip { label: "结构"; is-current: root.mcp-current-phase-idx == 1; visited: root.mcp-phase1-count > 0; }
+                                    HudPhaseChip { label: "文件"; is-current: root.mcp-current-phase-idx == 2; visited: root.mcp-phase2-count > 0; }
+                                    HudPhaseChip { label: "线索"; is-current: root.mcp-current-phase-idx == 3; visited: root.mcp-phase3-count > 0; }
+                                    HudPhaseChip { label: "报告"; is-current: root.mcp-current-phase-idx == 4; visited: root.mcp-phase4-count > 0; }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.mcp-direction-headline;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: root.mcp-has-block ? #B91C1C : #0F172A;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                if root.mcp-has-live-progress : HorizontalLayout {
+                                    spacing: 6px;
+                                    LightProgressBar {
+                                        y: 13px;
+                                        width: 84px;
+                                        progress: root.mcp-live-progress-ratio;
+                                    }
+                                }
+
+                                SecondaryButton {
+                                    y: 5px;
+                                    height: 24px;
+                                    font-size: 11.5px;
+                                    text: "监控面板";
+                                    clicked => { root.active-stage = 4; }
+                                }
+
+                                Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    y: 6px;
+                                    border-radius: 4px;
+                                    background: hud-close-ta.has-hover ? #F1F5F9 : transparent;
+                                    hud-close-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.mcp-hud-visible = false; }
+                                    }
+                                    Text {
+                                        text: "×";
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        color: #64748B;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
                     }
 
-                    if root.active-stage == 1 : StageStruct {
-                        width: 100%;
-                        height: 100%;
-                        has-boot-anomaly: root.has-boot-anomaly;
-                        anomaly-message: root.anomaly-message;
-                        dbr-options: root.dbr-options;
-                        selected-dbr-index <=> root.selected-dbr-index;
-                        sector-segments: root.sector-segments;
-                        partitions: root.partitions;
-                        struct-params: root.struct-params;
-                        tsk-status: root.tsk-status;
-                        relocate-dbr(idx) => { root.relocate-dbr(idx); }
-                        partition-clicked(idx) => { root.partition-clicked(idx); }
-                    }
-
-                    if root.active-stage == 2 : StageFiles {
-                        width: 100%;
-                        height: 100%;
-                        count-all: root.count-all;
-                        count-ioc: root.count-ioc;
-                        count-deleted: root.count-deleted;
-                        count-hidden: root.count-hidden;
-                        count-ads: root.count-ads;
-                        count-mismatch: root.count-mismatch;
-                        count-tagged: root.count-tagged;
-                        files-subview <=> root.files-subview;
-                        timezone-badge: root.timezone-badge;
-                        carved-rows: root.carved-rows;
-                        timeline-rows: root.timeline-rows;
-                        timeline-bursts: root.timeline-bursts;
-                        timeline-burst-summary: root.timeline-burst-summary;
-                        active-pill <=> root.active-pill;
-                        dir-options: root.dir-options;
-                        dir-index <=> root.dir-index;
-                        ext-options: root.ext-options;
-                        ext-index <=> root.ext-index;
-                        search-query <=> root.file-search-query;
-                        file-rows: root.file-rows;
-                        selected-file-id <=> root.selected-file-id;
-                        detail-open <=> root.detail-open;
-                        has-selected-file: root.has-selected-file;
-                        sel-path: root.sel-path;
-                        sel-mac-time: root.sel-mac-time;
-                        sel-physical-loc: root.sel-physical-loc;
-                        sel-header-sig: root.sel-header-sig;
-                        sel-sha256: root.sel-sha256;
-                        show-hex-mode <=> root.show-hex-mode;
-                        sel-strings-text: root.sel-strings-text;
-                        sel-hex-text: root.sel-hex-text;
-                        preview-window-label: root.preview-window-label;
-                        can-prev-window: root.can-prev-window;
-                        can-next-window: root.can-next-window;
-                        sel-iocs: root.sel-iocs;
-                        sel-mismatch-alert: root.sel-mismatch-alert;
-                        sel-deleted-alert: root.sel-deleted-alert;
-                        sel-exif-gps: root.sel-exif-gps;
-                        sel-tag-index <=> root.sel-tag-index;
-
-                        filter-changed => { root.file-filter-changed(); }
-                        export-csv-clicked => { root.export-csv-clicked(); }
-                        file-row-clicked(id) => { root.file-row-clicked(id); }
-                        tag-changed(idx) => { root.tag-changed(idx); }
-                        export-copy-clicked => { root.export-copy-clicked(); }
-                        prev-window-clicked => { root.prev-window-clicked(); }
-                        next-window-clicked => { root.next-window-clicked(); }
-                    }
-
-                    if root.active-stage == 3 : StageReport {
-                        width: 100%;
-                        height: 100%;
-                        report-tab <=> root.report-tab;
-                        markdown-preview: root.markdown-preview;
-                        audit-rows: root.audit-rows;
-                        chain-verified-once: root.chain-verified-once;
-                        chain-valid: root.chain-valid;
-                        chain-badge-text: root.chain-badge-text;
-                        refresh-report => { root.refresh-report(); }
-                        verify-chain-clicked => { root.verify-chain-clicked(); }
-                        export-logs-clicked => { root.export-logs-clicked(); }
-                        export-markdown-clicked => { root.export-markdown-clicked(); }
-                    }
-
-                    // 非阻塞右上角 Toast / 异常提示浮条
+                    // 非阻塞右下角 Toast / 异常提示浮条（附带「打开目录」动作按钮）
                     if root.toast-message != "" : Rectangle {
                         x: parent.width - self.width - 18px;
-                        y: 14px;
-                        width: min(parent.width - 36px, 460px);
-                        height: 34px;
+                        y: parent.height - self.height - 44px;
+                        width: min(parent.width - 36px, 520px);
+                        height: 36px;
                         border-radius: 6px;
                         background: root.toast-is-error ? #FEF2F2 : #DFF5F2;
                         border-width: 1px;
@@ -635,14 +1554,24 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
+                            if root.toast-action-path != "" : SecondaryButton {
+                                y: 6px;
+                                height: 24px;
+                                font-size: 11.5px;
+                                text: "打开目录";
+                                clicked => { UiActions.open-path-in-folder(root.toast-action-path); }
+                            }
                             Rectangle {
                                 width: 22px;
                                 height: 22px;
-                                y: 6px;
+                                y: 7px;
                                 border-radius: 4px;
                                 TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.toast-message = ""; }
+                                    clicked => {
+                                        root.toast-message = "";
+                                        root.toast-action-path = "";
+                                    }
                                 }
                                 Text {
                                     text: "×";

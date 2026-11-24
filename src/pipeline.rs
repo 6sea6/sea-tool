@@ -8,6 +8,7 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
@@ -163,6 +164,14 @@ pub struct RingPrefetcher {
 
 impl RingPrefetcher {
     pub fn start(dev: Arc<dyn VirtualBlockDevice>, config: &PipelineConfig) -> Self {
+        Self::start_cancellable(dev, config, None)
+    }
+
+    pub fn start_cancellable(
+        dev: Arc<dyn VirtualBlockDevice>,
+        config: &PipelineConfig,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let ring_slots = config.ring_slots.max(1);
         let chunk_bytes = config.chunk_bytes.max(512);
         let overlap_cap = config.overlap_bytes;
@@ -176,11 +185,17 @@ impl RingPrefetcher {
             let mut prev_span_end: Option<u64> = None;
 
             for (span_start, span_end) in spans {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return bytes_read;
+                }
                 let mut prev_tail: Vec<u8> = Vec::new();
                 let mut cur = span_start;
                 let gap_before_span = prev_span_end.map(|pe| pe < span_start).unwrap_or(false);
 
                 while cur < span_end {
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return bytes_read;
+                    }
                     let core_len = ((span_end - cur) as usize).min(chunk_bytes);
                     let core_end = cur + core_len as u64;
                     let is_span_first = cur == span_start;
@@ -202,22 +217,11 @@ impl RingPrefetcher {
                         buf[..overlap_len].copy_from_slice(&prev_tail[tail_start..]);
                     }
 
-                    let mut got = 0usize;
-                    while got < core_len {
-                        match dev.read_at(cur + got as u64, &mut buf[overlap_len + got..]) {
-                            Ok(0) => break,
-                            Ok(n) => got += n,
-                            Err(e) => {
-                                let _ = tx.send(Err(e));
-                                return bytes_read;
-                            }
-                        }
+                    if let Err(e) = dev.read_exact_at(cur, &mut buf[overlap_len..]) {
+                        let _ = tx.send(Err(e));
+                        return bytes_read;
                     }
-                    if got < core_len {
-                        buf.truncate(overlap_len + got);
-                    }
-                    let actual_core_end = cur + got as u64;
-                    bytes_read += got as u64;
+                    bytes_read += core_len as u64;
 
                     let keep_tail = overlap_cap.min(buf.len());
                     prev_tail.clear();
@@ -229,7 +233,7 @@ impl RingPrefetcher {
                         frame_index,
                         buf_start_offset: cur - overlap_len as u64,
                         core_start_offset: cur,
-                        core_end_offset: actual_core_end,
+                        core_end_offset: core_end,
                         overlap_len,
                         delta_left,
                         delta_right,
@@ -240,10 +244,7 @@ impl RingPrefetcher {
                         return bytes_read;
                     }
                     frame_index += 1;
-                    if got < core_len {
-                        break;
-                    }
-                    cur = actual_core_end;
+                    cur = core_end;
                 }
                 prev_span_end = Some(span_end);
             }
@@ -279,8 +280,18 @@ struct HashMsg {
     data: Arc<Vec<u8>>,
 }
 
-fn feed_zeros(sha: &mut Sha256, md5: &mut Md5, b3: &mut blake3::Hasher, mut count: u64, zero_buf: &[u8]) {
+fn feed_zeros(
+    sha: &mut Sha256,
+    md5: &mut Md5,
+    b3: &mut blake3::Hasher,
+    mut count: u64,
+    zero_buf: &[u8],
+    abort: Option<&AtomicBool>,
+) -> bool {
     while count > 0 {
+        if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+            return false;
+        }
         let take = (count as usize).min(zero_buf.len());
         let z = &zero_buf[..take];
         sha.update(z);
@@ -288,6 +299,7 @@ fn feed_zeros(sha: &mut Sha256, md5: &mut Md5, b3: &mut blake3::Hasher, mut coun
         b3.update(z);
         count -= take as u64;
     }
+    true
 }
 
 /// Execution options controlling whether virtual sparse holes are fed into `logical_hash`.
@@ -320,16 +332,33 @@ where
     F: FnMut(&ChunkFrame) -> Result<(), String>,
     P: FnMut(u64, u64),
 {
+    run_single_pass_pipeline_cancellable(dev, source_path, config, None, on_frame, on_progress)
+}
+
+/// Cancellable variant of `run_single_pass_pipeline`.
+pub fn run_single_pass_pipeline_cancellable<F, P>(
+    dev: Arc<dyn VirtualBlockDevice>,
+    source_path: Option<&Path>,
+    config: &PipelineConfig,
+    cancel: Option<&AtomicBool>,
+    on_frame: F,
+    on_progress: P,
+) -> Result<PipelineOutput, String>
+where
+    F: FnMut(&ChunkFrame) -> Result<(), String>,
+    P: FnMut(u64, u64),
+{
     let is_sparse_virtual = !dev.container_info().format_name.starts_with("RAW")
         && dev.container_info().format_name != "Fixed VHD";
     let default_zeros = !(is_sparse_virtual && dev.logical_size() > 16 * 1024 * 1024 * 1024);
-    run_single_pass_pipeline_with_options(
+    run_single_pass_pipeline_with_options_cancellable(
         dev,
         source_path,
         config,
         &PipelineOptions {
             hash_virtual_zeros: default_zeros,
         },
+        cancel,
         on_frame,
         on_progress,
     )
@@ -341,6 +370,31 @@ pub fn run_single_pass_pipeline_with_options<F, P>(
     source_path: Option<&Path>,
     config: &PipelineConfig,
     options: &PipelineOptions,
+    on_frame: F,
+    on_progress: P,
+) -> Result<PipelineOutput, String>
+where
+    F: FnMut(&ChunkFrame) -> Result<(), String>,
+    P: FnMut(u64, u64),
+{
+    run_single_pass_pipeline_with_options_cancellable(
+        dev,
+        source_path,
+        config,
+        options,
+        None,
+        on_frame,
+        on_progress,
+    )
+}
+
+/// Cancellable & configurable single-pass streaming pipeline.
+pub fn run_single_pass_pipeline_with_options_cancellable<F, P>(
+    dev: Arc<dyn VirtualBlockDevice>,
+    source_path: Option<&Path>,
+    config: &PipelineConfig,
+    options: &PipelineOptions,
+    cancel: Option<&AtomicBool>,
     mut on_frame: F,
     mut on_progress: P,
 ) -> Result<PipelineOutput, String>
@@ -351,7 +405,9 @@ where
     let logical_size = dev.logical_size();
     let format_name = dev.container_info().format_name.clone();
     let hash_virtual_zeros = options.hash_virtual_zeros;
-    let prefetcher = RingPrefetcher::start(Arc::clone(&dev), config);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let prefetcher =
+        RingPrefetcher::start_cancellable(Arc::clone(&dev), config, Some(Arc::clone(&aborted)));
     let zero_bytes_skipped = prefetcher.zero_bytes_skipped;
     let stream_adapter = DeviceAsImageStream(Arc::clone(&dev));
 
@@ -363,7 +419,8 @@ where
 
     on_progress(0, logical_size);
 
-    let (logical_hash, container_hash) = std::thread::scope(|s| {
+    let aborted_worker = Arc::clone(&aborted);
+    let hash_scope_res = std::thread::scope(|s| {
         let hash_worker = s.spawn(move || -> Result<(HashResult, Option<HashResult>), String> {
             let zero_buf = vec![0u8; STREAM_CHUNK_BYTES];
             let mut sha = Sha256::new();
@@ -372,8 +429,20 @@ where
             let mut cursor: u64 = 0;
 
             while let Ok(msg) = hash_rx.recv() {
+                if aborted_worker.load(Ordering::Relaxed) {
+                    return Err("任务已由取证人员取消".to_string());
+                }
                 if hash_virtual_zeros && msg.core_start > cursor {
-                    feed_zeros(&mut sha, &mut md5, &mut b3, msg.core_start - cursor, &zero_buf);
+                    if !feed_zeros(
+                        &mut sha,
+                        &mut md5,
+                        &mut b3,
+                        msg.core_start - cursor,
+                        &zero_buf,
+                        Some(&aborted_worker),
+                    ) {
+                        return Err("任务已由取证人员取消".to_string());
+                    }
                 }
                 cursor = cursor.max(msg.core_start);
                 let core = &msg.data[msg.overlap_len..];
@@ -385,8 +454,21 @@ where
                 }
             }
 
+            if aborted_worker.load(Ordering::Relaxed) {
+                return Err("任务已由取证人员取消".to_string());
+            }
+
             if hash_virtual_zeros && cursor < logical_size {
-                feed_zeros(&mut sha, &mut md5, &mut b3, logical_size - cursor, &zero_buf);
+                if !feed_zeros(
+                    &mut sha,
+                    &mut md5,
+                    &mut b3,
+                    logical_size - cursor,
+                    &zero_buf,
+                    Some(&aborted_worker),
+                ) {
+                    return Err("任务已由取证人员取消".to_string());
+                }
             }
 
             let mut container_res = None;
@@ -448,6 +530,11 @@ where
         });
 
         while let Some(frame_res) = prefetcher.next_frame() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                aborted.store(true, Ordering::Relaxed);
+                callback_err = Some("任务已由取证人员取消".to_string());
+                break;
+            }
             match frame_res {
                 Ok(frame) => {
                     let _ = hash_tx.send(HashMsg {
@@ -482,13 +569,20 @@ where
                     }
 
                     if let Err(e) = on_frame(&frame) {
+                        aborted.store(true, Ordering::Relaxed);
                         callback_err = Some(e);
+                        break;
+                    }
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        aborted.store(true, Ordering::Relaxed);
+                        callback_err = Some("任务已由取证人员取消".to_string());
                         break;
                     }
                     frames_processed += 1;
                     on_progress(frame.core_end_offset, logical_size);
                 }
                 Err(e) => {
+                    aborted.store(true, Ordering::Relaxed);
                     callback_err = Some(e);
                     break;
                 }
@@ -499,12 +593,13 @@ where
         hash_worker
             .join()
             .unwrap_or_else(|_| Err("HashActor 线程意外中断。".to_string()))
-    })?;
+    });
 
     let bytes_read_from_disk = prefetcher.finish();
     if let Some(e) = callback_err {
         return Err(e);
     }
+    let (logical_hash, container_hash) = hash_scope_res?;
     on_progress(logical_size, logical_size);
 
     Ok(PipelineOutput {

@@ -61,7 +61,7 @@ pub fn probe_exfat_bpb(dev: &dyn VirtualBlockDevice, start_sector: u64) -> Optio
     }
     let bps_shift = vbr[108];
     let spc_shift = vbr[109];
-    if !(9..=12).contains(&bps_shift) || spc_shift > 25 {
+    if !(9..=12).contains(&bps_shift) || bps_shift as u16 + spc_shift as u16 > 25 {
         return None;
     }
     let bytes_per_sector = 1u32 << bps_shift;
@@ -588,6 +588,7 @@ pub fn scan_exfat_volume_full(
             mtime_utc: item.mtime_utc,
             atime_utc: item.atime_utc,
             ctime_utc: item.ctime_utc,
+            etime_utc: String::new(),
             status_label: format_status_label(
                 item.is_deleted,
                 item.is_hidden,
@@ -629,6 +630,8 @@ pub fn scan_exfat_volume_full(
             recycle_orig_path: None,
             deleted_at_utc: None,
             blake3: inspect.blake3,
+            md5: inspect.md5,
+            doc_metadata: Vec::new(),
         });
     }
 
@@ -777,5 +780,6 @@ mod tests {
         assert!(gone.is_deleted);
         assert_eq!(gone.recoverability_state, "Intact");
         assert!(gone.strings_preview.contains("exfat_del_ok"));
+        crate::assert_pure_volume_import(&dev.data, "exFAT", 2);
     }
 }

@@ -379,6 +379,7 @@ pub fn scan_i30_indx_buffer_slack(
             mtime_utc,
             atime_utc,
             ctime_utc,
+            etime_utc: String::new(),
             status_label: format_status_label(true, is_hidden, false, false),
             is_deleted: true,
             is_hidden,
@@ -408,7 +409,7 @@ pub fn scan_i30_indx_buffer_slack(
             mft_record_num: hit.mft_rec,
             ads_stream_name: None,
             first_cluster: None,
-            first_sector: Some(indx_sector),
+            first_sector: None,
             partition_index,
             extent_blob: Vec::new(),
             recoverability_state: "IndexSlack".to_string(),
@@ -417,6 +418,8 @@ pub fn scan_i30_indx_buffer_slack(
             recycle_orig_path: None,
             deleted_at_utc: None,
             blake3: None,
+            md5: None,
+            doc_metadata: Vec::new(),
         });
     }
 
@@ -567,11 +570,17 @@ fn ntfs_log_op_name(op: u16) -> &'static str {
     }
 }
 
+#[inline]
+fn is_plausible_lsn(lsn: u64) -> bool {
+    lsn > 0 && (lsn >> 48) == 0
+}
+
 /// Parses `$LogFile` `RSTR` + `RCRD` 4 KiB pages with USA Fixup, counting Redo/Undo transactions.
 pub fn parse_logfile_pages(data: &[u8], _partition_index: usize) -> LogFileSummary {
     let mut summary = LogFileSummary::default();
     let mut txn_ids = HashSet::new();
     let mut op_counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut spill_bytes: usize = 0;
 
     for page_raw in data.chunks_exact(4096) {
         if &page_raw[0..4] == b"RSTR" {
@@ -579,16 +588,21 @@ pub fn parse_logfile_pages(data: &[u8], _partition_index: usize) -> LogFileSumma
             if apply_usa_fixup(&mut page).is_ok() {
                 summary.rstr_pages += 1;
                 let lsn = u64_le(&page[48..56]);
-                if lsn > summary.last_lsn {
+                if is_plausible_lsn(lsn) && lsn > summary.last_lsn {
                     summary.last_lsn = lsn;
                 }
             }
         } else if &page_raw[0..4] == b"RCRD" {
             let mut page = page_raw.to_vec();
             if apply_usa_fixup(&mut page).is_err() {
+                spill_bytes = 0;
                 continue;
             }
             summary.rcrd_pages += 1;
+            let last_end_lsn = u64_le(&page[8..16]);
+            if is_plausible_lsn(last_end_lsn) && last_end_lsn > summary.last_lsn {
+                summary.last_lsn = last_end_lsn;
+            }
             let usa_off = u16_le(&page[4..6]) as usize;
             let usa_cnt = u16_le(&page[6..8]) as usize;
             let rec_start = ((usa_off + usa_cnt * 2 + 7) & !7).clamp(0x40, 4096);
@@ -600,13 +614,30 @@ pub fn parse_logfile_pages(data: &[u8], _partition_index: usize) -> LogFileSumma
             };
 
             let mut pos = rec_start;
+            if spill_bytes > 0 {
+                let data_area = 4096usize.saturating_sub(rec_start);
+                if spill_bytes >= data_area {
+                    spill_bytes -= data_area;
+                    continue;
+                }
+                pos = rec_start + ((spill_bytes + 7) & !7);
+                spill_bytes = 0;
+            }
+
             while pos + 48 <= page_limit {
                 let this_lsn = u64_le(&page[pos..pos + 8]);
                 let client_data_len = u32_le(&page[pos + 24..pos + 28]) as usize;
+                let rec_flags = u16_le(&page[pos + 28..pos + 30]);
                 let rec_type = u32_le(&page[pos + 32..pos + 36]);
                 let txn_id = u32_le(&page[pos + 36..pos + 40]);
 
-                if this_lsn == 0 || client_data_len == 0 || client_data_len > 4096 {
+                let is_cont = (rec_flags & 1) != 0;
+                let max_data = if is_cont { 65536 } else { 4096 };
+                if !is_plausible_lsn(this_lsn)
+                    || !matches!(rec_type, 1 | 2)
+                    || client_data_len == 0
+                    || client_data_len > max_data
+                {
                     break;
                 }
                 if this_lsn > summary.last_lsn {
@@ -626,6 +657,10 @@ pub fn parse_logfile_pages(data: &[u8], _partition_index: usize) -> LogFileSumma
                 }
                 let step = ((48 + client_data_len) + 7) & !7;
                 if step == 0 {
+                    break;
+                }
+                if is_cont && pos.saturating_add(step) > 4096 {
+                    spill_bytes = pos.saturating_add(48 + client_data_len).saturating_sub(4096);
                     break;
                 }
                 pos += step;
@@ -1092,7 +1127,27 @@ pub fn analyze_and_enrich_ntfs(
     files: &mut Vec<ForensicFileEntry>,
     timings: &HashMap<u64, NtfsTimingSnapshot>,
 ) -> Result<NtfsDeepReport, String> {
-    let mut report = analyze_ntfs_deep_with_partition(dev, bpb, partition_index, Some(timings))?;
+    let large_disk = dev.logical_size() >= 2 * 1024 * 1024 * 1024;
+    let mut report = if large_disk {
+        let mut fast = NtfsDeepReport::default();
+        let mut keys: Vec<u64> = timings.keys().copied().collect();
+        keys.sort_unstable();
+        for rec_num in keys {
+            let t = &timings[&rec_num];
+            if let Some(reason) = check_timestomp(
+                t.si_c, t.si_m, t.si_e, t.si_a, t.fn_c, t.fn_m, t.fn_e,
+            ) {
+                fast.timestomp_findings.push((rec_num, reason));
+            }
+        }
+        fast.notes.push(
+            "大镜像快速模式：已执行 MFT Timestomping 与 $Recycle.Bin 配对，跳过全盘 $I30/$LogFile/$UsnJrnl 深度遍历"
+                .to_string(),
+        );
+        fast
+    } else {
+        analyze_ntfs_deep_with_partition(dev, bpb, partition_index, Some(timings))?
+    };
 
     // 1. Apply Timestomping findings to matching entries
     let finding_map: HashMap<u64, String> = report.timestomp_findings.iter().cloned().collect();
@@ -1153,7 +1208,7 @@ pub fn analyze_and_enrich_ntfs(
                     timestamp_utc: info.deleted_at_utc.clone(),
                     epoch_millis: info.deleted_epoch_millis,
                     source: TimelineSource::RecycleBin,
-                    macb_flags: "...D".to_string(),
+                    macb_flags: "DEL".to_string(),
                     file_id: Some(entry.id),
                     partition_index: Some(partition_index),
                     path_or_subject: info.orig_path.clone(),
@@ -1429,6 +1484,42 @@ mod tests {
         assert_eq!(summary.transaction_records, 1);
         assert_eq!(summary.distinct_transactions, 1);
         assert_eq!(summary.last_lsn, 501);
+
+        // Multi-page continuation RCRD record whose spilled bytes on page 2 look like a fake Win64 kernel pointer
+        let mut multi_pages = vec![0u8; 3 * 4096];
+        multi_pages[0..4096].copy_from_slice(&log_pages[0..4096]);
+        let rcrd1 = &mut multi_pages[4096..8192];
+        rcrd1[0..4].copy_from_slice(b"RCRD");
+        rcrd1[4..6].copy_from_slice(&40u16.to_le_bytes());
+        rcrd1[6..8].copy_from_slice(&9u16.to_le_bytes());
+        rcrd1[24..26].copy_from_slice(&4096u16.to_le_bytes());
+        rcrd1[64..72].copy_from_slice(&501u64.to_le_bytes());
+        rcrd1[64 + 24..64 + 28].copy_from_slice(&5000u32.to_le_bytes());
+        rcrd1[64 + 28..64 + 30].copy_from_slice(&1u16.to_le_bytes()); // LFS_RECORD_MULTI_PAGE
+        rcrd1[64 + 32..64 + 36].copy_from_slice(&1u32.to_le_bytes());
+        rcrd1[64 + 36..64 + 40].copy_from_slice(&9u32.to_le_bytes());
+        rcrd1[64 + 48..64 + 50].copy_from_slice(&0x0010u16.to_le_bytes());
+        rcrd1[40..42].copy_from_slice(&3u16.to_le_bytes());
+        for s in 1..9 {
+            rcrd1[s * 512 - 2..s * 512].copy_from_slice(&3u16.to_le_bytes());
+        }
+        let rcrd2 = &mut multi_pages[8192..12288];
+        rcrd2[0..4].copy_from_slice(b"RCRD");
+        rcrd2[4..6].copy_from_slice(&40u16.to_le_bytes());
+        rcrd2[6..8].copy_from_slice(&9u16.to_le_bytes());
+        rcrd2[24..26].copy_from_slice(&2048u16.to_le_bytes());
+        rcrd2[64..72].copy_from_slice(&0xFFFF_F805_1122_3344u64.to_le_bytes());
+        rcrd2[64 + 24..64 + 28].copy_from_slice(&16u32.to_le_bytes());
+        rcrd2[64 + 32..64 + 36].copy_from_slice(&1u32.to_le_bytes());
+        rcrd2[64 + 36..64 + 40].copy_from_slice(&99u32.to_le_bytes());
+        rcrd2[40..42].copy_from_slice(&4u16.to_le_bytes());
+        for s in 1..9 {
+            rcrd2[s * 512 - 2..s * 512].copy_from_slice(&4u16.to_le_bytes());
+        }
+        let multi_summary = parse_logfile_pages(&multi_pages, 1);
+        assert_eq!(multi_summary.rcrd_pages, 2);
+        assert_eq!(multi_summary.transaction_records, 1);
+        assert_eq!(multi_summary.last_lsn, 501);
     }
 
     #[test]

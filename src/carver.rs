@@ -20,6 +20,7 @@ enum SigPattern {
     Ole2 = 4,
     Sqlite = 5,
     Pe = 6,
+    Gif = 7,
 }
 
 impl SigPattern {
@@ -31,7 +32,8 @@ impl SigPattern {
             3 => Self::Zip,
             4 => Self::Ole2,
             5 => Self::Sqlite,
-            _ => Self::Pe,
+            6 => Self::Pe,
+            _ => Self::Gif,
         }
     }
 
@@ -44,6 +46,7 @@ impl SigPattern {
             Self::Ole2 => "OLE2",
             Self::Sqlite => "SQLite",
             Self::Pe => "PE",
+            Self::Gif => "GIF",
         }
     }
 }
@@ -59,6 +62,8 @@ fn carver_automaton() -> &'static AhoCorasick {
             &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1],       // OLE2
             b"SQLite format 3\0",                                    // SQLite 3
             b"MZ",                                                   // PE
+            b"GIF87a",                                               // GIF87a
+            b"GIF89a",                                               // GIF89a
         ];
         AhoCorasick::new(patterns).expect("valid static carver signatures")
     })
@@ -518,6 +523,140 @@ fn parse_pe_span(buf: &[u8]) -> Option<ParsedCarveSpan> {
     })
 }
 
+fn skip_gif_subblocks(buf: &[u8], mut pos: usize, limit: usize) -> Option<usize> {
+    while pos < limit {
+        let sz = buf[pos] as usize;
+        pos += 1;
+        if sz == 0 {
+            return Some(pos);
+        }
+        if pos + sz > limit {
+            return None;
+        }
+        pos += sz;
+    }
+    None
+}
+
+fn parse_gif_span(buf: &[u8]) -> Option<ParsedCarveSpan> {
+    if buf.len() < 14 || (!buf.starts_with(b"GIF87a") && !buf.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u16_le(&buf[6..8]);
+    let height = u16_le(&buf[8..10]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let limit = buf.len().min(MAX_CARVE_FILE_BYTES);
+    let packed = buf[10];
+    let mut pos = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << (((packed & 0x07) as usize) + 1);
+        let gct_bytes = gct_entries.saturating_mul(3);
+        if pos + gct_bytes > limit {
+            return Some(ParsedCarveSpan {
+                size: limit as u64,
+                complete: false,
+                note: format!("GIF 头部 ({width}x{height}) 但在全局调色板处截断"),
+            });
+        }
+        pos += gct_bytes;
+    }
+
+    let mut frame_count = 0usize;
+    while pos < limit {
+        match buf[pos] {
+            0x3B => {
+                if frame_count == 0 {
+                    return None;
+                }
+                return Some(ParsedCarveSpan {
+                    size: (pos + 1) as u64,
+                    complete: true,
+                    note: format!("完整 GIF 结构定界 ({width}x{height}, {frame_count} 帧, 含 0x3B 尾标)"),
+                });
+            }
+            0x21 => {
+                if pos + 2 >= limit {
+                    return Some(ParsedCarveSpan {
+                        size: limit as u64,
+                        complete: false,
+                        note: format!("GIF 扩展块截断 ({width}x{height})"),
+                    });
+                }
+                let Some(next_pos) = skip_gif_subblocks(buf, pos + 2, limit) else {
+                    return Some(ParsedCarveSpan {
+                        size: limit as u64,
+                        complete: false,
+                        note: format!("GIF 扩展子块未闭合 ({width}x{height})"),
+                    });
+                };
+                pos = next_pos;
+            }
+            0x2C => {
+                if pos + 10 >= limit {
+                    return Some(ParsedCarveSpan {
+                        size: limit as u64,
+                        complete: false,
+                        note: format!("GIF 图像描述符截断 ({width}x{height})"),
+                    });
+                }
+                let l_packed = buf[pos + 9];
+                pos += 10;
+                if (l_packed & 0x80) != 0 {
+                    let lct_entries = 1usize << (((l_packed & 0x07) as usize) + 1);
+                    let lct_bytes = lct_entries.saturating_mul(3);
+                    if pos + lct_bytes >= limit {
+                        return Some(ParsedCarveSpan {
+                            size: limit as u64,
+                            complete: false,
+                            note: format!("GIF 局部调色板截断 ({width}x{height})"),
+                        });
+                    }
+                    pos += lct_bytes;
+                }
+                if pos >= limit {
+                    break;
+                }
+                let lzw_min = buf[pos];
+                if !(2..=12).contains(&lzw_min) {
+                    return None;
+                }
+                pos += 1;
+                frame_count += 1;
+                let Some(next_pos) = skip_gif_subblocks(buf, pos, limit) else {
+                    return Some(ParsedCarveSpan {
+                        size: limit as u64,
+                        complete: false,
+                        note: format!("GIF LZW 图像数据未闭合 ({width}x{height})"),
+                    });
+                };
+                pos = next_pos;
+            }
+            _ => {
+                if frame_count > 0 {
+                    return Some(ParsedCarveSpan {
+                        size: pos as u64,
+                        complete: false,
+                        note: format!("GIF 未发现 0x3B 尾标 ({width}x{height}, {frame_count} 帧)"),
+                    });
+                }
+                return None;
+            }
+        }
+    }
+
+    if frame_count > 0 {
+        Some(ParsedCarveSpan {
+            size: limit as u64,
+            complete: false,
+            note: format!("GIF 数据超窗未发现 0x3B 尾标 ({width}x{height}, {frame_count} 帧)"),
+        })
+    } else {
+        None
+    }
+}
+
 fn parse_signature_span(sig: SigPattern, slice: &[u8]) -> Option<ParsedCarveSpan> {
     match sig {
         SigPattern::Jpeg => parse_jpeg_span(slice),
@@ -527,6 +666,7 @@ fn parse_signature_span(sig: SigPattern, slice: &[u8]) -> Option<ParsedCarveSpan
         SigPattern::Ole2 => parse_ole2_span(slice),
         SigPattern::Sqlite => parse_sqlite_span(slice),
         SigPattern::Pe => parse_pe_span(slice),
+        SigPattern::Gif => parse_gif_span(slice),
     }
 }
 
@@ -543,7 +683,8 @@ fn deduplicate_nested_hits(mut hits: Vec<CarvedHit>) -> Vec<CarvedHit> {
             is_container
                 && outer.completeness == "Complete"
                 && hit.disk_offset > outer.disk_offset
-                && hit_end <= outer_end
+                && hit.disk_offset < outer_end
+                && (hit_end <= outer_end || hit.completeness != "Complete")
         });
         if !contained_in_outer {
             kept.push(hit);
@@ -927,5 +1068,136 @@ mod tests {
 
         let pe_hit = hits.iter().find(|h| h.signature_kind == "PE").unwrap();
         assert_eq!(pe_hit.estimated_size, 1280);
+    }
+
+    #[test]
+    fn incomplete_inner_zip_extending_past_outer_container_is_deduplicated() {
+        // 1. Multi-entry outer Complete OLE2 containing an inner PK\x03\x04 local header
+        let mut disk = vec![0u8; 32 * 1024];
+        let ole_off = 4096;
+        disk[ole_off..ole_off + 8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        disk[ole_off + 28..ole_off + 30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        disk[ole_off + 30..ole_off + 32].copy_from_slice(&9u16.to_le_bytes());
+        disk[ole_off + 44..ole_off + 48].copy_from_slice(&1u32.to_le_bytes());
+        disk[ole_off + 48..ole_off + 52].copy_from_slice(&1u32.to_le_bytes());
+        disk[ole_off + 60..ole_off + 64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        disk[ole_off + 68..ole_off + 72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        for i in 0..109 {
+            let v = if i == 0 { 0u32 } else { 0xFFFF_FFFFu32 };
+            disk[ole_off + 76 + i * 4..ole_off + 80 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        disk[ole_off + 512..ole_off + 1024].fill(0xFF);
+        disk[ole_off + 512..ole_off + 516].copy_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
+        disk[ole_off + 516..ole_off + 520].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+
+        // 2. Multi-entry Complete ZIP created with ZipWriter (2 inner PK\x03\x04 local headers;
+        //    the 2nd PK\x03\x04 fails relative EOCD check and extends past outer_end as Truncated)
+        let mut zip_cur = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_cur);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(b"<w:document>first entry</w:document>").unwrap();
+            zw.start_file("word/styles.xml", opts).unwrap();
+            zw.write_all(b"<w:styles>second entry</w:styles>").unwrap();
+            zw.finish().unwrap();
+        }
+        let multi_zip = zip_cur.into_inner();
+        let zip_off = 16384;
+        disk[zip_off..zip_off + multi_zip.len()].copy_from_slice(&multi_zip);
+        // Inner PK\x03\x04 inside Complete OLE2 as well
+        let inner_pk_off = ole_off + 1100;
+        disk[inner_pk_off..inner_pk_off + 30].copy_from_slice(&multi_zip[0..30]);
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+        let hits = carve_unallocated(&dev, &DiskAllocationMap::new(512)).unwrap();
+        let ole_hits: Vec<_> = hits.iter().filter(|h| h.signature_kind == "OLE2").collect();
+        let zip_hits: Vec<_> = hits.iter().filter(|h| h.signature_kind == "ZIP/OOXML").collect();
+        assert_eq!(ole_hits.len(), 1);
+        assert_eq!(ole_hits[0].completeness, "Complete");
+        assert_eq!(zip_hits.len(), 1, "expected only outer Complete ZIP/OOXML hit, got {hits:?}");
+        assert_eq!(zip_hits[0].disk_offset, zip_off as u64);
+        assert_eq!(zip_hits[0].completeness, "Complete");
+
+        // Also ensure synthetic Truncated hit inside Complete OLE2 extending past outer_end is dropped
+        let raw_hits = vec![
+            CarvedHit {
+                id: 1,
+                signature_kind: "OLE2".to_string(),
+                disk_offset: 4096,
+                sector: 8,
+                estimated_size: 1536,
+                completeness: "Complete".to_string(),
+                sha256: None,
+                blake3: None,
+                partition_index: Some(1),
+                note: String::new(),
+            },
+            CarvedHit {
+                id: 2,
+                signature_kind: "ZIP/OOXML".to_string(),
+                disk_offset: 4096 + 1024,
+                sector: 10,
+                estimated_size: 4096,
+                completeness: "Truncated".to_string(),
+                sha256: None,
+                blake3: None,
+                partition_index: Some(1),
+                note: String::new(),
+            },
+        ];
+        let dedup = deduplicate_nested_hits(raw_hits);
+        assert_eq!(dedup.len(), 1);
+        assert_eq!(dedup[0].signature_kind, "OLE2");
+    }
+
+    #[test]
+    fn gif_carving_detects_structure_and_respects_allocation_mask() {
+        let mut gif89 = Vec::new();
+        gif89.extend_from_slice(b"GIF89a");
+        gif89.extend_from_slice(&2u16.to_le_bytes()); // width = 2
+        gif89.extend_from_slice(&2u16.to_le_bytes()); // height = 2
+        gif89.push(0x80); // GCT present, 2 entries (6 bytes)
+        gif89.push(0x00);
+        gif89.push(0x00);
+        gif89.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]); // 6B GCT
+        gif89.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]); // GCE ext
+        gif89.push(0x2C); // Image descriptor
+        gif89.extend_from_slice(&[0u8; 9]); // x,y,w,h,packed
+        gif89.push(0x02); // LZW min code size
+        gif89.extend_from_slice(&[0x02, 0x4C, 0x01, 0x00]); // 2-byte data sub-block + 0x00 terminator
+        gif89.push(0x3B); // trailer
+
+        let mut disk = vec![0u8; 16 * 512];
+        // Unallocated GIF89a at sector 4 (2048)
+        let unalloc_off = 4 * 512;
+        disk[unalloc_off..unalloc_off + gif89.len()].copy_from_slice(&gif89);
+        // Allocated GIF87a at sector 1 (512) -> must be masked out
+        let mut gif87 = gif89.clone();
+        gif87[..6].copy_from_slice(b"GIF87a");
+        disk[512..512 + gif87.len()].copy_from_slice(&gif87);
+
+        let mut alloc = DiskAllocationMap::new(512);
+        alloc.mark_allocated(1);
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+        let hits = carve_unallocated(&dev, &alloc).unwrap();
+        let gif_hits: Vec<_> = hits.iter().filter(|h| h.signature_kind == "GIF").collect();
+        assert_eq!(gif_hits.len(), 1);
+        assert_eq!(gif_hits[0].disk_offset, unalloc_off as u64);
+        assert_eq!(gif_hits[0].estimated_size, gif89.len() as u64);
+        assert_eq!(gif_hits[0].completeness, "Complete");
     }
 }

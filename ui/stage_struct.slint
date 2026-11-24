@@ -1,4 +1,17 @@
-import { ComboBox, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
+import {
+    LightInput,
+    LightComboBox,
+    PrimaryButton,
+    SecondaryButton,
+    FilterPill,
+    ToggleButton,
+    ReadOnlyBadge,
+    VerticalSplitter,
+    CopyMicroButton,
+    McpHexCompareUiRow,
+    StructuredHexView,
+} from "theme_widgets.slint";
 
 export struct SectorSegmentItem {
     name: string,
@@ -14,6 +27,7 @@ export struct PartitionRowItem {
     sector-count: string,
     type-desc: string,
     bootable: string,
+    is-active: bool,
 }
 
 export struct KeyValueItem {
@@ -21,7 +35,52 @@ export struct KeyValueItem {
     value: string,
 }
 
+export struct TemplateFieldItem {
+    offset-hex: string,
+    rel-offset: int,
+    size-bytes: int,
+    size-text: string,
+    name: string,
+    raw-hex: string,
+    value: string,
+}
+
+export struct RawSearchHitItem {
+    hit-index: int,
+    location-text: string,
+    sector: int,
+    hex-context: string,
+    ascii-context: string,
+}
+
+component FsKindChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+
+    height: 24px;
+    border-radius: 4px;
+    background: root.active ? #DFF5F2 : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: #99F6E4;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            font-family: "Consolas";
+            font-size: 11.5px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? #0A4F4A : #94A3B8;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component StageStruct inherits Rectangle {
+    // 0: 卷与分区结构, 1: 扇区工作台
+    in-out property <int> struct-subview: 0;
+
     in property <bool> has-boot-anomaly: false;
     in property <string> anomaly-message: "";
     in property <[string]> dbr-options: [];
@@ -31,305 +90,1024 @@ export component StageStruct inherits Rectangle {
     in property <[PartitionRowItem]> partitions: [];
     in property <[KeyValueItem]> struct-params: [];
     in property <string> tsk-status: "";
+    in property <string> active-fs-family: "";
+
+    // 底层扇区工作台状态
+    in-out property <string> sector-jump-input: "0";
+    in property <string> sector-location-label: "LBA #0 · 偏移 0x00000000";
+    in-out property <bool> sector-show-decoded: false;
+    in property <[string]> sector-encoding-options: ["自动识别", "ASCII", "UTF-8", "GB18030", "UTF-16LE"];
+    in-out property <int> sector-encoding-index: 0;
+    in property <[string]> sector-template-options: [
+        "模板: 自动识别",
+        "模板: MBR 分区表",
+        "模板: EBR 扩展链",
+        "模板: GPT 分区表",
+        "模板: FAT12/16/32 BPB",
+        "模板: NTFS BPB",
+        "模板: FAT 32B 目录项",
+        "模板: NTFS MFT 记录",
+    ];
+    in-out property <int> sector-template-index: 0;
+    in property <string> sector-hex-text: "";
+    in property <[McpHexCompareUiRow]> sector-hex-rows: [];
+    in-out property <int> selected-template-field-idx: -1;
+    in property <string> sector-decoded-text: "";
+    in property <string> sector-template-title: "";
+    in property <string> sector-template-summary: "";
+    in property <[TemplateFieldItem]> sector-template-fields: [];
+
+    in-out property <int> workbench-right-tab: 0; // 0: 结构化模板, 1: 全盘搜索/位置管理器
+    in-out property <string> raw-export-offset: "0x0";
+    in-out property <string> raw-export-length: "512";
+
+    in-out property <int> raw-search-mode: 0; // 0: Hex, 1: 文本
+    in-out property <string> raw-search-query: "";
+    in-out property <string> raw-search-mod: "";
+    in-out property <string> raw-search-rem: "";
+    in property <bool> raw-search-running: false;
+    in property <string> raw-search-status: "";
+    in property <[RawSearchHitItem]> raw-search-hits: [];
+
+    property <float> default-hex-share: 0.50;
+    property <float> hex-pane-share: root.default-hex-share;
+    property <length> hex-max-width: max(320px, root.width - 390px);
+    property <length> hex-pane-width: clamp(root.width * root.hex-pane-share, 320px, root.hex-max-width);
 
     callback relocate-dbr(int);
     callback partition-clicked(int);
+    callback jump-partition-workbench(int);
+    callback template-field-clicked(int);
+    callback open-sector-workbench();
+    callback sector-jump-clicked();
+    callback sector-step-clicked(int);
+    callback sector-anchor-clicked(int);
+    callback sector-view-params-changed();
+    callback bookmark-current-sector-clicked();
+    callback export-raw-range-clicked();
+    callback raw-search-clicked();
+    callback raw-search-preset-clicked(int);
+    callback raw-search-hit-clicked(int);
+    callback remove-raw-search-hit(int);
 
     background: #F4F6F9;
 
-    // 100% 全宽全高流式铺满右侧主画布（外围 18px 内边距）
-    ScrollView {
-        width: 100%;
-        height: 100%;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
 
-        VerticalLayout {
-            padding: 18px;
-            spacing: 14px;
-            width: parent.visible-width;
+        // 顶部子视图切换栏：卷与分区结构 | 底层扇区工作台
+        Rectangle {
+            height: 40px;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
 
-            // 仅在检出引导损坏/空卷异常时渲染浅红告警横条与引导扇区切换器
-            if root.has-boot-anomaly : Rectangle {
-                background: #FEF2F2;
-                border-width: 1px;
-                border-color: #FECACA;
-                border-radius: 6px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: space-between;
 
                 HorizontalLayout {
-                    padding: 14px;
-                    spacing: 12px;
-
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 4px;
-                        Text {
-                            text: "引导扇区异常诊断与内存重定位";
-                            font-size: 13.5px;
-                            font-weight: 700;
-                            color: #B91C1C;
-                        }
-                        Text {
-                            text: root.anomaly-message;
-                            font-size: 12.5px;
-                            color: #B91C1C;
-                            wrap: word-wrap;
-                        }
+                    spacing: 8px;
+                    ToggleButton {
+                        y: 7px;
+                        label: "卷与分区结构";
+                        active: root.struct-subview == 0;
+                        clicked => { root.struct-subview = 0; }
                     }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: center;
-                        Text {
-                            text: "引导扇区";
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            color: #B91C1C;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            width: 240px;
-                            model: root.dbr-options;
-                            current-index <=> root.selected-dbr-index;
-                            selected => { root.relocate-dbr(root.selected-dbr-index); }
+                    ToggleButton {
+                        y: 7px;
+                        label: "扇区工作台";
+                        active: root.struct-subview == 1;
+                        clicked => {
+                            root.struct-subview = 1;
+                            root.open-sector-workbench();
                         }
                     }
                 }
-            }
-
-            // 健康多分区或存在多候选引导扇区时的浅色切换条（无需异常状态即可切换视图）
-            if !root.has-boot-anomaly && (root.dbr-options.length > 1 || root.partitions.length > 1) : Rectangle {
-                background: #FFFFFF;
-                border-width: 1px;
-                border-color: #E2E8F0;
-                border-radius: 8px;
 
                 HorizontalLayout {
-                    padding: 14px;
-                    spacing: 12px;
-
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 3px;
-                        Text {
-                            text: "多分区 / 虚拟引导扇区切换";
-                            font-size: 13.5px;
-                            font-weight: 700;
-                            color: #0F172A;
-                        }
-                        Text {
-                            text: "已联合扫描全部有效分区文件树；可切换指定引导扇区查看对应 BPB 结构，或点击下方分区行切换。";
-                            font-size: 12px;
-                            color: #64748B;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: center;
-                        Text {
-                            text: "当前引导扇区";
-                            font-size: 12.5px;
-                            font-weight: 600;
-                            color: #334155;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            width: 240px;
-                            model: root.dbr-options;
-                            current-index <=> root.selected-dbr-index;
-                            selected => { root.relocate-dbr(root.selected-dbr-index); }
-                        }
-                    }
+                    spacing: 4px;
+                    FsKindChip { y: 8px; label: "NTFS"; active: root.active-fs-family == "NTFS"; }
+                    FsKindChip { y: 8px; label: "FAT"; active: root.active-fs-family == "FAT"; }
+                    FsKindChip { y: 8px; label: "exFAT"; active: root.active-fs-family == "exFAT"; }
+                    FsKindChip { y: 8px; label: "EXT4"; active: root.active-fs-family == "EXT4"; }
                 }
             }
+        }
 
-            // 低饱和浅色扇区分布比例条（1px 细边框 + 深色文字）
-            Rectangle {
-                background: #FFFFFF;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #E2E8F0;
+        // 子视图 0：卷与分区结构（保留全部原有功能并支持一键跳入扇区工作台）
+        if root.struct-subview == 0 : ScrollView {
+            vertical-stretch: 1;
+            width: 100%;
 
-                VerticalLayout {
-                    padding: 18px;
-                    spacing: 12px;
+            VerticalLayout {
+                padding: 2px;
+                spacing: 14px;
+                width: parent.visible-width;
+
+                // 仅在检出引导损坏/空卷异常时渲染浅红告警横条与引导扇区切换器
+                if root.has-boot-anomaly : Rectangle {
+                    background: #FEF2F2;
+                    border-width: 1px;
+                    border-color: #FECACA;
+                    border-radius: 6px;
 
                     HorizontalLayout {
+                        padding: 14px;
                         spacing: 12px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "扇区空间结构分布";
-                            font-size: 14.5px;
-                            font-weight: 700;
-                            color: #0F172A;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: root.tsk-status;
-                            font-size: 12px;
-                            color: #64748B;
-                            vertical-alignment: center;
-                        }
-                    }
 
-                    HorizontalLayout {
-                        spacing: 3px;
-                        for seg in root.sector-segments : Rectangle {
-                            horizontal-stretch: seg.weight;
-                            height: 34px;
-                            border-radius: 4px;
-                            background: seg.color;
-                            border-width: 1px;
-                            border-color: seg.border-color;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
                             Text {
-                                text: seg.name;
-                                font-size: 12px;
+                                text: "引导扇区异常诊断与内存重定位";
+                                font-size: 13.5px;
+                                font-weight: 700;
+                                color: #B91C1C;
+                            }
+                            Text {
+                                text: root.anomaly-message;
+                                font-size: 12.5px;
+                                color: #B91C1C;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: center;
+                            Text {
+                                text: "引导扇区";
+                                font-size: 12.5px;
                                 font-weight: 600;
-                                color: #0F172A;
-                                horizontal-alignment: center;
+                                color: #B91C1C;
                                 vertical-alignment: center;
-                                overflow: elide;
+                            }
+                            LightComboBox {
+                                width: 240px;
+                                model: root.dbr-options;
+                                current-index <=> root.selected-dbr-index;
+                                selected => { root.relocate-dbr(root.selected-dbr-index); }
                             }
                         }
                     }
+                }
+
+                // 健康多分区或存在多候选引导扇区时的浅色切换条
+                if !root.has-boot-anomaly && (root.dbr-options.length > 1 || root.partitions.length > 1) : Rectangle {
+                    background: #FFFFFF;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    border-radius: 8px;
 
                     HorizontalLayout {
-                        spacing: 16px;
-                        for seg in root.sector-segments : HorizontalLayout {
-                            spacing: 6px;
-                            Rectangle {
-                                width: 12px;
-                                height: 12px;
-                                y: 2px;
-                                border-radius: 2px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 12px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "引导扇区切换";
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            color: #0F172A;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: center;
+                            Text {
+                                text: "当前引导扇区";
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: #334155;
+                                vertical-alignment: center;
+                            }
+                            LightComboBox {
+                                width: 240px;
+                                model: root.dbr-options;
+                                current-index <=> root.selected-dbr-index;
+                                selected => { root.relocate-dbr(root.selected-dbr-index); }
+                            }
+                        }
+                    }
+                }
+
+                // 低饱和浅色扇区分布比例条
+                Rectangle {
+                    background: #FFFFFF;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "扇区空间结构分布";
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "查看活动 DBR 扇区";
+                                clicked => {
+                                    root.struct-subview = 1;
+                                    root.sector-anchor-clicked(2);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 3px;
+                            for seg in root.sector-segments : Rectangle {
+                                horizontal-stretch: seg.weight;
+                                height: 34px;
+                                border-radius: 4px;
                                 background: seg.color;
                                 border-width: 1px;
                                 border-color: seg.border-color;
+                                Text {
+                                    text: seg.name;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: #0F172A;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
-                            Text {
-                                text: seg.name + " (" + seg.range-text + ")";
-                                font-size: 12px;
-                                font-family: "Consolas";
-                                color: #334155;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 16px;
+                            for seg in root.sector-segments : HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 12px;
+                                    height: 12px;
+                                    y: 2px;
+                                    border-radius: 2px;
+                                    background: seg.color;
+                                    border-width: 1px;
+                                    border-color: seg.border-color;
+                                }
+                                Text {
+                                    text: seg.name + " (" + seg.range-text + ")";
+                                    font-size: 12px;
+                                    font-family: "Consolas";
+                                    color: #334155;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // 条件渲染分区表：单分区（partitions.length <= 1）隐藏重复表格
-            if root.partitions.length > 1 : Rectangle {
-                background: #FFFFFF;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #E2E8F0;
-
-                VerticalLayout {
-                    padding: 18px;
-                    spacing: 8px;
-
+                // 单分区紧凑摘要条 + 直接定位工作台
+                if root.partitions.length == 1 : Rectangle {
+                    background: #FFFFFF;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
                     HorizontalLayout {
-                        spacing: 8px;
+                        padding: 14px;
+                        spacing: 10px;
                         Text {
+                            text: "唯一激活卷：" + root.partitions[0].index + " · 起始 #" + root.partitions[0].start-sector + " · " + root.partitions[0].sector-count + " 扇区 · " + root.partitions[0].type-desc;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: #0F172A;
+                            vertical-alignment: center;
+                            overflow: elide;
                             horizontal-stretch: 1;
-                            text: "分区布局列表";
+                        }
+                        SecondaryButton {
+                            height: 28px;
+                            text: "扇区工作台";
+                            clicked => { root.jump-partition-workbench(0); }
+                        }
+                    }
+                }
+
+                // 多分区列表
+                if root.partitions.length > 1 : Rectangle {
+                    background: #FFFFFF;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "分区布局列表";
+                                font-size: 14.5px;
+                                font-weight: 700;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 32px;
+                            background: #F8FAFC;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                Text { width: 56px; text: "序号"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { width: 124px; text: "起始扇区"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { width: 124px; text: "扇区总数"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { horizontal-stretch: 1; text: "分区类型"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { width: 76px; text: "活动标志"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                Text { width: 88px; text: "扇区定位"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                            }
+                        }
+
+                        for p[idx] in root.partitions : Rectangle {
+                            height: 34px;
+                            border-radius: 4px;
+                            background: p.is-active ? #DFF5F2 : (p-ta.has-hover ? #F1F5F9 : transparent);
+
+                            p-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.partition-clicked(idx); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                Text { width: 56px; text: p.index; font-size: 12px; font-family: "Consolas"; font-weight: p.is-active ? 700 : 400; color: p.is-active ? #0A4F4A : #0F172A; vertical-alignment: center; }
+                                Text { width: 124px; text: p.start-sector; font-size: 12px; font-family: "Consolas"; font-weight: p.is-active ? 700 : 400; color: p.is-active ? #0A4F4A : #0F172A; vertical-alignment: center; }
+                                Text { width: 124px; text: p.sector-count; font-size: 12px; font-family: "Consolas"; font-weight: p.is-active ? 700 : 400; color: p.is-active ? #0A4F4A : #0F172A; vertical-alignment: center; }
+                                Text { horizontal-stretch: 1; text: p.type-desc; font-size: 12.5px; font-weight: p.is-active ? 700 : 400; color: p.is-active ? #0A4F4A : #0F172A; vertical-alignment: center; overflow: elide; }
+                                Text { width: 76px; text: p.bootable; font-size: 12px; color: p.is-active ? #0A4F4A : #475569; vertical-alignment: center; }
+                                SecondaryButton {
+                                    y: 4px;
+                                    width: 88px;
+                                    height: 26px;
+                                    font-size: 11.5px;
+                                    text: "扇区工作台";
+                                    clicked => {
+                                        root.jump-partition-workbench(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 按文件系统裁剪的键值参数网格
+                Rectangle {
+                    background: #FFFFFF;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "卷结构参数";
                             font-size: 14.5px;
                             font-weight: 700;
                             color: #0F172A;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: "单击分区行可切换至对应分区 DBR";
-                            font-size: 12px;
-                            color: #64748B;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    Rectangle {
-                        height: 32px;
-                        background: #F8FAFC;
-                        border-radius: 4px;
-                        border-width: 1px;
-                        border-color: #E2E8F0;
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            Text { width: 64px; text: "序号"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                            Text { width: 130px; text: "起始扇区"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                            Text { width: 130px; text: "扇区总数"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                            Text { horizontal-stretch: 1; text: "分区类型"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                            Text { width: 84px; text: "活动标志"; font-size: 12px; font-weight: 700; color: #334155; vertical-alignment: center; }
-                        }
-                    }
-
-                    for p[idx] in root.partitions : Rectangle {
-                        height: 32px;
-                        border-radius: 4px;
-                        background: p-ta.has-hover ? #DFF5F2 : transparent;
-
-                        p-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.partition-clicked(idx); }
                         }
 
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            Text { width: 64px; text: p.index; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
-                            Text { width: 130px; text: p.start-sector; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
-                            Text { width: 130px; text: p.sector-count; font-size: 12px; font-family: "Consolas"; color: #0F172A; vertical-alignment: center; }
-                            Text { horizontal-stretch: 1; text: p.type-desc; font-size: 12.5px; color: #0F172A; vertical-alignment: center; overflow: elide; }
-                            Text { width: 84px; text: p.bootable; font-size: 12px; color: #475569; vertical-alignment: center; }
+                        for kv in root.struct-params : Rectangle {
+                            height: 34px;
+                            background: #F8FAFC;
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 12px;
+                                Text {
+                                    width: 200px;
+                                    text: kv.key;
+                                    font-size: 13px;
+                                    color: #475569;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: kv.value;
+                                    font-size: 12.5px;
+                                    font-family: "Consolas";
+                                    font-weight: 600;
+                                    color: #0F172A;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
 
-            // 按文件系统裁剪的键值参数网格
+        // 子视图 1：WinHex 级只读底层扇区工作台（扇区/偏移跳转 + 8 种结构化二进制模板 + 模数原始搜索 + 只读选块导出）
+        if root.struct-subview == 1 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+
+            // 顶部扇区导航与快捷锚点条
             Rectangle {
                 background: #FFFFFF;
-                border-radius: 8px;
+                border-radius: 6px;
                 border-width: 1px;
                 border-color: #E2E8F0;
 
-                VerticalLayout {
-                    padding: 18px;
-                    spacing: 8px;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 6px;
 
-                    Text {
-                        text: "卷结构参数（BPB / 元数据偏移）";
-                        font-size: 14.5px;
-                        font-weight: 700;
-                        color: #0F172A;
+                    LightInput {
+                        width: 176px;
+                        height: 28px;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        text <=> root.sector-jump-input;
+                        placeholder-text: "扇区号 或 0x字节偏移";
+                        accepted => { root.sector-jump-clicked(); }
+                    }
+                    PrimaryButton {
+                        height: 28px;
+                        font-size: 12px;
+                        text: "跳转";
+                        clicked => { root.sector-jump-clicked(); }
+                    }
+                    SecondaryButton {
+                        height: 28px;
+                        font-size: 12px;
+                        text: "-8";
+                        clicked => { root.sector-step-clicked(-8); }
+                    }
+                    SecondaryButton {
+                        height: 28px;
+                        font-size: 12px;
+                        text: "上一扇区";
+                        clicked => { root.sector-step-clicked(-1); }
+                    }
+                    SecondaryButton {
+                        height: 28px;
+                        font-size: 12px;
+                        text: "下一扇区";
+                        clicked => { root.sector-step-clicked(1); }
+                    }
+                    SecondaryButton {
+                        height: 28px;
+                        font-size: 12px;
+                        text: "+8";
+                        clicked => { root.sector-step-clicked(8); }
                     }
 
-                    for kv in root.struct-params : Rectangle {
-                        height: 34px;
-                        background: #F8FAFC;
-                        border-radius: 4px;
-                        border-width: 1px;
-                        border-color: #E2E8F0;
+                    FilterPill {
+                        y: 1px;
+                        label: "MBR #0";
+                        clicked => { root.sector-anchor-clicked(0); }
+                    }
+                    FilterPill {
+                        y: 1px;
+                        label: "GPT #1";
+                        clicked => { root.sector-anchor-clicked(1); }
+                    }
+                    FilterPill {
+                        y: 1px;
+                        label: "活动 DBR";
+                        clicked => { root.sector-anchor-clicked(2); }
+                    }
+                    FilterPill {
+                        y: 1px;
+                        label: "FAT1 / $MFT";
+                        clicked => { root.sector-anchor-clicked(3); }
+                    }
+                    FilterPill {
+                        y: 1px;
+                        label: "FDT / 根目录";
+                        clicked => { root.sector-anchor-clicked(4); }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    SecondaryButton {
+                        height: 28px;
+                        font-size: 12px;
+                        text: "锚点书签";
+                        clicked => { root.bookmark-current-sector-clicked(); }
+                    }
+                }
+            }
+
+            // 左右双栏主工作台
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                // 左栏：物理扇区 Hex / 多字符集解码浏览器 + 只读选块导出
+                Rectangle {
+                    width: root.hex-pane-width;
+                    background: #FFFFFF;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
                         HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            spacing: 12px;
-                            Text {
-                                width: 200px;
-                                text: kv.key;
-                                font-size: 13px;
-                                color: #475569;
-                                vertical-alignment: center;
-                            }
+                            height: 28px;
+                            spacing: 6px;
+
                             Text {
                                 horizontal-stretch: 1;
-                                text: kv.value;
-                                font-size: 12.5px;
+                                text: root.sector-location-label;
                                 font-family: "Consolas";
-                                font-weight: 600;
+                                font-size: 12px;
+                                font-weight: 700;
                                 color: #0F172A;
                                 vertical-alignment: center;
                                 overflow: elide;
+                            }
+                            ToggleButton {
+                                y: 1px;
+                                label: "Hex 视图";
+                                active: !root.sector-show-decoded;
+                                clicked => { root.sector-show-decoded = false; }
+                            }
+                            ToggleButton {
+                                y: 1px;
+                                label: "字符集解码";
+                                active: root.sector-show-decoded;
+                                clicked => { root.sector-show-decoded = true; }
+                            }
+                            LightComboBox {
+                                width: 108px;
+                                height: 28px;
+                                model: root.sector-encoding-options;
+                                current-index <=> root.sector-encoding-index;
+                                selected => { root.sector-view-params-changed(); }
+                            }
+                            CopyMicroButton {
+                                y: 4px;
+                                payload: root.sector-show-decoded ? root.sector-decoded-text : root.sector-hex-text;
+                                label: root.sector-show-decoded ? "复制解码" : "复制 Hex";
+                            }
+                        }
+
+                        if !root.sector-show-decoded : StructuredHexView {
+                            vertical-stretch: 1;
+                            rows: root.sector-hex-rows;
+                            ascii-header: "ASCII";
+                        }
+
+                        if root.sector-show-decoded : Rectangle {
+                            vertical-stretch: 1;
+                            background: #F8FAFC;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            border-radius: 5px;
+                            clip: true;
+
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    width: parent.visible-width;
+                                    alignment: start;
+                                    Text {
+                                        text: root.sector-decoded-text;
+                                        font-family: "Consolas";
+                                        font-size: 12px;
+                                        color: #0F172A;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 底部只读选块复制至新文件（WinHex Copy Block -> Into New File 合规只读等价实现）
+                        HorizontalLayout {
+                            height: 30px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "选块导出:";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: #334155;
+                                vertical-alignment: center;
+                            }
+                            LightInput {
+                                width: 118px;
+                                height: 28px;
+                                font-family: "Consolas";
+                                font-size: 12px;
+                                text <=> root.raw-export-offset;
+                                placeholder-text: "起始偏移 (0x...)";
+                            }
+                            Text {
+                                text: "+";
+                                font-family: "Consolas";
+                                font-size: 12px;
+                                color: #64748B;
+                                vertical-alignment: center;
+                            }
+                            LightInput {
+                                width: 92px;
+                                height: 28px;
+                                font-family: "Consolas";
+                                font-size: 12px;
+                                text <=> root.raw-export-length;
+                                placeholder-text: "字节数";
+                            }
+                            Text {
+                                text: "B";
+                                font-family: "Consolas";
+                                font-size: 12px;
+                                color: #64748B;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "导出块至 exports/";
+                                clicked => { root.export-raw-range-clicked(); }
+                            }
+                        }
+                    }
+                }
+
+                VerticalSplitter {
+                    dragged(dx) => {
+                        root.hex-pane-share = clamp(root.hex-pane-width + dx, 320px, root.hex-max-width) / root.width;
+                    }
+                    reset-clicked => { root.hex-pane-share = root.default-hex-share; }
+                }
+
+                // 右栏：结构化二进制模板解析 | 全盘原始特征搜索与位置管理器
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #FFFFFF;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 6px;
+
+                            ToggleButton {
+                                y: 1px;
+                                label: "结构化模板";
+                                active: root.workbench-right-tab == 0;
+                                clicked => { root.workbench-right-tab = 0; }
+                            }
+                            ToggleButton {
+                                y: 1px;
+                                label: "全盘搜索 (" + root.raw-search-hits.length + ")";
+                                active: root.workbench-right-tab == 1;
+                                clicked => { root.workbench-right-tab = 1; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.workbench-right-tab == 0 : LightComboBox {
+                                width: 176px;
+                                height: 28px;
+                                model: root.sector-template-options;
+                                current-index <=> root.sector-template-index;
+                                selected => { root.sector-view-params-changed(); }
+                            }
+                        }
+
+                        // 右侧 Tab 0：结构化二进制模板字段表
+                        if root.workbench-right-tab == 0 : VerticalLayout {
+                            vertical-stretch: 1;
+                            spacing: 6px;
+
+                            Rectangle {
+                                background: #F0FDFA;
+                                border-width: 1px;
+                                border-color: #99F6E4;
+                                border-radius: 5px;
+
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.sector-template-title;
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: #0A4F4A;
+                                    }
+                                    Text {
+                                        text: root.sector-template-summary;
+                                        font-size: 11.5px;
+                                        font-family: "Consolas";
+                                        color: #0F766E;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 28px;
+                                background: #F8FAFC;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: #E2E8F0;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    Text { width: 58px; text: "偏移"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                    Text { width: 44px; text: "长度"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                    Text { width: 146px; text: "结构字段"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                    Text { width: 110px; text: "原始字节"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                    Text { horizontal-stretch: 1; text: "取证解析值 / 计算推导"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                }
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                                background: #FFFFFF;
+                                border-width: 1px;
+                                border-color: #E2E8F0;
+                                border-radius: 5px;
+                                clip: true;
+
+                                if root.sector-template-fields.length == 0 : Text {
+                                    text: "当前扇区无模板字段";
+                                    color: #64748B;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.sector-template-fields.length > 0 : ListView {
+                                    for fld[fidx] in root.sector-template-fields : Rectangle {
+                                        height: 36px;
+                                        background: fidx == root.selected-template-field-idx ? #DFF5F2 : (fld-ta.has-hover ? #F0FDFA : (Math.mod(fidx, 2) == 1 ? #F8FAFC : #FFFFFF));
+
+                                        fld-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.selected-template-field-idx = fidx;
+                                                root.template-field-clicked(fidx);
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                width: 58px;
+                                                text: fld.offset-hex;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: #0F766E;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                width: 44px;
+                                                text: fld.size-text;
+                                                font-family: "Consolas";
+                                                font-size: 11px;
+                                                color: #64748B;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                width: 146px;
+                                                text: fld.name;
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: #0F172A;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                width: 110px;
+                                                text: fld.raw-hex;
+                                                font-family: "Consolas";
+                                                font-size: 11px;
+                                                color: #475569;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: fld.value;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: #0F172A;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 右侧 Tab 1：全盘原始特征搜索 + 偏移模数过滤 + WinHex 风格位置管理器
+                        if root.workbench-right-tab == 1 : VerticalLayout {
+                            vertical-stretch: 1;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                height: 28px;
+                                spacing: 6px;
+
+                                ToggleButton {
+                                    y: 1px;
+                                    label: "Hex";
+                                    active: root.raw-search-mode == 0;
+                                    clicked => { root.raw-search-mode = 0; }
+                                }
+                                ToggleButton {
+                                    y: 1px;
+                                    label: "文本";
+                                    active: root.raw-search-mode == 1;
+                                    clicked => { root.raw-search-mode = 1; }
+                                }
+                                LightInput {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    text <=> root.raw-search-query;
+                                    placeholder-text: root.raw-search-mode == 0 ? "输入 Hex 特征 (如 55 AA 或 F8 FF FF 0F)..." : "输入搜索字符串 (跟随左侧字符集)...";
+                                    accepted => { root.raw-search-clicked(); }
+                                }
+                                PrimaryButton {
+                                    height: 28px;
+                                    font-size: 12px;
+                                    text: root.raw-search-running ? "取消" : "全盘搜索";
+                                    clicked => { root.raw-search-clicked(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: 28px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "偏移 %";
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    color: #475569;
+                                    vertical-alignment: center;
+                                }
+                                LightInput {
+                                    width: 66px;
+                                    height: 26px;
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    text <=> root.raw-search-mod;
+                                    placeholder-text: "512";
+                                }
+                                Text {
+                                    text: "==";
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    color: #475569;
+                                    vertical-alignment: center;
+                                }
+                                LightInput {
+                                    width: 66px;
+                                    height: 26px;
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    text <=> root.raw-search-rem;
+                                    placeholder-text: "510";
+                                }
+
+                                FilterPill {
+                                    y: 1px;
+                                    label: "55 AA 扇区尾";
+                                    clicked => { root.raw-search-preset-clicked(0); }
+                                }
+                                FilterPill {
+                                    y: 1px;
+                                    label: "FAT1 表头";
+                                    clicked => { root.raw-search-preset-clicked(1); }
+                                }
+                                FilterPill {
+                                    y: 1px;
+                                    label: "MFT FILE";
+                                    clicked => { root.raw-search-preset-clicked(2); }
+                                }
+                            }
+
+                            if root.raw-search-status != "" : Text {
+                                text: root.raw-search-status;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #0F766E;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+                                background: #F8FAFC;
+                                border-width: 1px;
+                                border-color: #E2E8F0;
+                                border-radius: 5px;
+                                clip: true;
+
+                                if root.raw-search-hits.length == 0 : Text {
+                                    text: "输入特征或选择预设开始搜索";
+                                    font-size: 12px;
+                                    color: #64748B;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.raw-search-hits.length > 0 : ListView {
+                                    for hit in root.raw-search-hits : Rectangle {
+                                        height: 44px;
+                                        background: hit-ta.has-hover ? #DFF5F2 : #FFFFFF;
+
+                                        hit-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.raw-search-hit-clicked(hit.hit-index); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: hit.location-text;
+                                                    font-family: "Consolas";
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: #0A4F4A;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: hit.hex-context + "  |  " + hit.ascii-context;
+                                                    font-family: "Consolas";
+                                                    font-size: 11px;
+                                                    color: #475569;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            SecondaryButton {
+                                                y: 9px;
+                                                width: 32px;
+                                                height: 24px;
+                                                font-size: 12px;
+                                                text: "×";
+                                                clicked => { root.remove-raw-search-hit(hit.hit-index); }
+                                            }
+                                        }
+                                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                                    }
+                                }
                             }
                         }
                     }

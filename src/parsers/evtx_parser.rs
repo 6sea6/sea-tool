@@ -105,7 +105,15 @@ pub fn parse_evtx_detailed(bytes: &[u8]) -> Result<Vec<EvtxEventRecord>, String>
             chunk_idx += 1;
             continue;
         }
-        let free_space_off = u32::from_le_bytes(chunk[0x28..0x2C].try_into().unwrap()) as usize;
+        let free_off_spec = u32::from_le_bytes(chunk[0x30..0x34].try_into().unwrap()) as usize;
+        let free_off_legacy = u32::from_le_bytes(chunk[0x28..0x2C].try_into().unwrap()) as usize;
+        let free_space_off = if free_off_spec >= 512 && free_off_spec <= chunk.len() {
+            free_off_spec
+        } else if free_off_legacy >= 512 && free_off_legacy <= chunk.len() {
+            free_off_legacy
+        } else {
+            chunk.len()
+        };
         let limit = free_space_off.clamp(512, chunk.len());
 
         let mut rec_off = 512usize;
@@ -703,7 +711,8 @@ mod tests {
         );
 
         let free_off = chunk.len() as u32;
-        chunk[0x28..0x2C].copy_from_slice(&free_off.to_le_bytes());
+        chunk[0x28..0x2C].copy_from_slice(&128u32.to_le_bytes());
+        chunk[0x30..0x34].copy_from_slice(&free_off.to_le_bytes());
         chunk.resize(EVTX_CHUNK_SIZE, 0);
         evtx.extend_from_slice(&chunk);
 

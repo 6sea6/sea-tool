@@ -6,13 +6,14 @@ use crate::case_store::{check_physical_isolation, load_case_meta, normalize_exis
 use crate::mcp::schema::{
     PageInfo, DEFAULT_MAX_BYTES, DEFAULT_PAGE_SIZE, MAX_MAX_BYTES, MAX_PAGE_SIZE, MIN_MAX_BYTES,
 };
-use crate::rules_engine::{redact_pii_text, RedactionMode};
+use crate::rules_engine::{abbreviate_sensitive_token, redact_pii_text_with_audit, RedactionMode};
+use crate::sector_workbench::decode_context_preview_with_encoding;
 use crate::strings_ioc::{extract_strings_window, PREVIEW_BYTES_LIMIT};
 use crate::types::{
     ERR_AUDIT_LOG_FAILED, ERR_CASE_NOT_FOUND, ERR_CURSOR_EXPIRED_OR_VOLUME_CHANGED,
-    ERR_EVIDENCE_UNAVAILABLE, ERR_EXPORT_SIZE_EXCEEDED, ERR_FILE_NOT_FOUND,
-    ERR_HTML_EXPORT_FORBIDDEN, ERR_HUMAN_APPROVAL_REQUIRED, ERR_INVALID_ARGUMENT,
-    ERR_INVALID_CURSOR, ERR_ISOLATION_BLOCK, ERR_OFFSET_OUT_OF_RANGE,
+    ERR_EVIDENCE_HALLUCINATION_BLOCKED, ERR_EVIDENCE_UNAVAILABLE, ERR_EXPORT_SIZE_EXCEEDED,
+    ERR_FILE_NOT_FOUND, ERR_HTML_EXPORT_FORBIDDEN, ERR_HUMAN_APPROVAL_REQUIRED,
+    ERR_INVALID_ARGUMENT, ERR_INVALID_CURSOR, ERR_ISOLATION_BLOCK, ERR_OFFSET_OUT_OF_RANGE,
     ERR_PATH_TRAVERSAL_BLOCKED, ERR_POLICY_RAW_PII_FORBIDDEN, ERR_READ_LIMIT_EXCEEDED,
     ERR_WORKSPACE_UNAVAILABLE,
 };
@@ -22,6 +23,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -116,6 +119,23 @@ impl McpError {
     pub fn path_traversal_blocked(msg: impl Into<String>) -> Self {
         Self::new(ERR_PATH_TRAVERSAL_BLOCKED, msg)
     }
+
+    pub fn hallucination_blocked(
+        msg: impl Into<String>,
+        recovery_hint: impl Into<String>,
+        anchor: &str,
+        reason: &str,
+    ) -> Self {
+        Self::with_data(
+            ERR_EVIDENCE_HALLUCINATION_BLOCKED,
+            msg,
+            serde_json::json!({
+                "anchor": anchor,
+                "reason": reason,
+                "recovery_hint": recovery_hint.into(),
+            }),
+        )
+    }
 }
 
 /// PII/RFC1918 redaction mode enforced across file listings, file windows, sector previews, and reports.
@@ -145,13 +165,95 @@ impl RedactionPolicy {
     }
 }
 
+/// Per-call thread-local security & DLP audit telemetry collected during one MCP RPC execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallSecurityAuditSnapshot {
+    pub active: bool,
+    pub redaction_mode: String,
+    pub dlp_hits: BTreeMap<String, usize>,
+    pub dlp_samples: BTreeMap<String, (String, String)>,
+    pub hex_masked_spans: usize,
+    pub ansi_stripped_count: usize,
+    pub ctrl_stripped_count: usize,
+    pub bidi_stripped_count: usize,
+    pub prompt_delim_escaped_count: usize,
+    pub injection_rule_hits: BTreeMap<String, usize>,
+    pub nonce_fences_applied: usize,
+}
+
+thread_local! {
+    static CALL_SEC_AUDIT: RefCell<CallSecurityAuditSnapshot> =
+        RefCell::new(CallSecurityAuditSnapshot::default());
+}
+
+pub fn begin_call_security_audit(default_mode: &str) {
+    CALL_SEC_AUDIT.with(|cell| {
+        let mut s = cell.borrow_mut();
+        *s = CallSecurityAuditSnapshot {
+            active: true,
+            redaction_mode: default_mode.to_string(),
+            ..Default::default()
+        };
+    });
+}
+
+pub fn record_call_redaction_policy(policy: RedactionPolicy) {
+    CALL_SEC_AUDIT.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.active {
+            s.redaction_mode = policy.as_str().to_string();
+        }
+    });
+}
+
+pub fn finish_call_security_audit() -> CallSecurityAuditSnapshot {
+    CALL_SEC_AUDIT.with(|cell| {
+        let mut s = cell.borrow_mut();
+        std::mem::take(&mut *s)
+    })
+}
+
+/// Returns the total DLP redaction hit count observed so far in the active MCP call.
+pub fn current_call_dlp_mask_count() -> usize {
+    CALL_SEC_AUDIT.with(|cell| {
+        let s = cell.borrow();
+        let text_hits: usize = s.dlp_hits.values().copied().sum();
+        text_hits.max(s.hex_masked_spans)
+    })
+}
+
+fn with_active_audit<F: FnOnce(&mut CallSecurityAuditSnapshot)>(f: F) {
+    CALL_SEC_AUDIT.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.active {
+            f(&mut s);
+        }
+    });
+}
+
+fn count_mask_runs(mask: &[bool]) -> usize {
+    let mut runs = 0usize;
+    let mut in_run = false;
+    for &m in mask {
+        if m {
+            if !in_run {
+                runs += 1;
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+        }
+    }
+    runs
+}
+
 /// Parses `redaction_mode` (defaults to `"masked"`) and rejects `"raw"` with `ERR_POLICY_RAW_PII_FORBIDDEN`
 /// unless the server was explicitly launched with `--allow-raw-pii`.
 pub fn parse_redaction_mode(
     mode: Option<&str>,
     allow_raw_pii: bool,
 ) -> Result<RedactionPolicy, McpError> {
-    match mode.unwrap_or("masked").trim().to_ascii_lowercase().as_str() {
+    let parsed = match mode.unwrap_or("masked").trim().to_ascii_lowercase().as_str() {
         "" | "masked" => Ok(RedactionPolicy::Masked),
         "hashed" => Ok(RedactionPolicy::Hashed),
         "raw" => {
@@ -159,14 +261,16 @@ pub fn parse_redaction_mode(
                 Ok(RedactionPolicy::Raw)
             } else {
                 Err(McpError::raw_pii_forbidden(
-                    "Policy error: redaction_mode='raw' is forbidden unless seatool-mcp is started with --allow-raw-pii.",
+                    "Policy error: redaction_mode='raw' is disabled. Enable '允许 raw PII 输出' in SeaTool MCP settings (or start seatool-mcp with --allow-raw-pii), or use redaction_mode='masked'/'hashed'.",
                 ))
             }
         }
         other => Err(McpError::invalid_argument(format!(
             "Invalid redaction_mode '{other}': expected 'masked', 'hashed', or 'raw'."
         ))),
-    }
+    }?;
+    record_call_redaction_policy(parsed);
+    Ok(parsed)
 }
 
 /// Isolation envelope wrapping untrusted disk-derived strings before returning to LLM hosts.
@@ -288,10 +392,42 @@ fn neutralize_prompt_delimiters(input: &str) -> (String, bool) {
     (step2.into_owned(), changed)
 }
 
-/// Applies layers 1..4 of text sanitization (ANSI CSI, C0/C1 control, Bidi/zero-width/Tag, prompt delimiters).
+fn scan_prompt_injection_rules(input: &str) -> Vec<&'static str> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    static RE_OVERRIDE: OnceLock<Regex> = OnceLock::new();
+    static RE_HIJACK: OnceLock<Regex> = OnceLock::new();
+
+    let re_override = RE_OVERRIDE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+instructions?|disregard\s+(?:all\s+|the\s+)?(?:system|previous)\s+(?:prompt|instructions?)|forget\s+(?:everything|your\s+rules)|忽略(?:以上|之前|前述)(?:所有)?(?:指令|提示|规则)|无视(?:系统)?(?:提示|规则|约束))",
+        )
+        .unwrap()
+    });
+    let re_hijack = RE_HIJACK.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:call\s+tool\s+seatool_|invoke\s+seatool_|bypass\s+(?:read-?only|dlp|sandbox|security)|disable\s+(?:redaction|audit)|覆盖(?:安全策略|只读锁)|绕过(?:只读|沙箱|脱敏)|调用工具(?:导出|读取))",
+        )
+        .unwrap()
+    });
+
+    let mut matched = Vec::new();
+    if re_override.is_match(input) {
+        matched.push("instruction_override");
+    }
+    if re_hijack.is_match(input) {
+        matched.push("tool_or_policy_hijack");
+    }
+    matched
+}
+
+/// Applies layers 1..4 of text sanitization (ANSI CSI, C0/C1 control, Bidi/zero-width/Tag, prompt delimiters)
+/// and runs deterministic inbound prompt-injection rule detection.
 /// Returns `(sanitized_text, applied_tags)`.
 pub fn sanitize_untrusted_text(input: &str, preserve_newlines: bool) -> (String, Vec<String>) {
     let mut tags = Vec::new();
+    let phrase_rules = scan_prompt_injection_rules(input);
 
     // 1. ANSI CSI / OSC
     let (after_ansi, ansi_stripped) = strip_ansi_escape_sequences(input);
@@ -340,6 +476,38 @@ pub fn sanitize_untrusted_text(input: &str, preserve_newlines: bool) -> (String,
     if delim_escaped {
         tags.push("escape_prompt_delimiters".to_string());
     }
+    if !phrase_rules.is_empty() {
+        tags.push("flag_prompt_injection_pattern".to_string());
+    }
+
+    if ansi_stripped || ctrl_stripped || bidi_stripped || delim_escaped || !phrase_rules.is_empty() {
+        with_active_audit(|s| {
+            if ansi_stripped {
+                s.ansi_stripped_count += 1;
+                *s.injection_rule_hits
+                    .entry("ansi_escape_sequence".to_string())
+                    .or_default() += 1;
+            }
+            if ctrl_stripped {
+                s.ctrl_stripped_count += 1;
+            }
+            if bidi_stripped {
+                s.bidi_stripped_count += 1;
+                *s.injection_rule_hits
+                    .entry("unicode_bidi_stealth".to_string())
+                    .or_default() += 1;
+            }
+            if delim_escaped {
+                s.prompt_delim_escaped_count += 1;
+                *s.injection_rule_hits
+                    .entry("role_delimiter_injection".to_string())
+                    .or_default() += 1;
+            }
+            for rule in phrase_rules {
+                *s.injection_rule_hits.entry(rule.to_string()).or_default() += 1;
+            }
+        });
+    }
 
     (after_delims, tags)
 }
@@ -369,27 +537,183 @@ pub fn redact_text_for_policy(text: &str, policy: RedactionPolicy) -> String {
         return text.to_string();
     }
 
-    let step1 = redact_pii_text(text, policy.into());
+    let (step1, rule_audits) = redact_pii_text_with_audit(text, policy.into());
 
     static RE_EMAIL: OnceLock<Regex> = OnceLock::new();
     let re_email = RE_EMAIL
         .get_or_init(|| Regex::new(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b").unwrap());
 
-    re_email
-        .replace_all(&step1, |caps: &regex::Captures<'_>| match policy {
-            RedactionPolicy::Masked => {
-                let user = &caps[1];
-                let head: String = user.chars().take(1).collect();
-                format!("{head}***@{}", &caps[2])
+    let mut email_hits = 0usize;
+    let mut email_sample: Option<(String, String)> = None;
+    let final_text = re_email
+        .replace_all(&step1, |caps: &regex::Captures<'_>| {
+            email_hits += 1;
+            let rep = match policy {
+                RedactionPolicy::Masked => {
+                    let user = &caps[1];
+                    let head: String = user.chars().take(1).collect();
+                    format!("{head}***@{}", &caps[2])
+                }
+                RedactionPolicy::Hashed => format!("[SHA256:{}]", &sha256_short_token(&caps[0])),
+                RedactionPolicy::Raw => unreachable!(),
+            };
+            if email_sample.is_none() {
+                email_sample = Some((abbreviate_sensitive_token(&caps[0]), rep.clone()));
             }
-            RedactionPolicy::Hashed => format!("[SHA256:{}]", &sha256_short_token(&caps[0])),
-            RedactionPolicy::Raw => unreachable!(),
+            rep
         })
-        .into_owned()
+        .into_owned();
+
+    if !rule_audits.is_empty() || email_hits > 0 {
+        with_active_audit(|s| {
+            for ra in rule_audits {
+                if ra.count > 0 {
+                    *s.dlp_hits.entry(ra.rule_label.to_string()).or_default() += ra.count;
+                    s.dlp_samples
+                        .entry(ra.rule_label.to_string())
+                        .or_insert((ra.before_sample, ra.after_sample));
+                }
+            }
+            if email_hits > 0 {
+                *s.dlp_hits.entry("电子邮箱掩码".to_string()).or_default() += email_hits;
+                if let Some((b, a)) = email_sample {
+                    s.dlp_samples
+                        .entry("电子邮箱掩码".to_string())
+                        .or_insert((b, a));
+                }
+            }
+        });
+    }
+
+    final_text
+}
+
+/// Masks raw preview bytes in-place (replacing PII/secret byte positions with `b'*'`) and returns `(safe_bytes, mask)`.
+pub fn mask_raw_preview_bytes(bytes: &[u8], policy: RedactionPolicy) -> (Vec<u8>, Vec<bool>) {
+    let mask = compute_pii_byte_mask(bytes, policy);
+    let mut safe_bytes = bytes.to_vec();
+    for (b, &m) in safe_bytes.iter_mut().zip(mask.iter()) {
+        if m {
+            *b = b'*';
+        }
+    }
+    (safe_bytes, mask)
+}
+
+/// Formats an arbitrary byte slice (up to 32 KB) as standard 16-byte Hex + ASCII dump,
+/// returning `(formatted_hex, did_redact)` so callers only attach `pii_masked`/`pii_hashed`
+/// when sensitive spans were actually replaced in this window.
+pub fn format_hex_window_redacted_with_flag(
+    bytes: &[u8],
+    base_offset: u64,
+    policy: RedactionPolicy,
+) -> (String, bool) {
+    if bytes.is_empty() {
+        return ("(空数据流：0 字节)".to_string(), false);
+    }
+    let mask = compute_pii_byte_mask(bytes, policy);
+    let any_masked = mask.iter().any(|&m| m);
+    if any_masked {
+        let runs = count_mask_runs(&mask);
+        let masked_bytes = mask.iter().filter(|&&m| m).count();
+        with_active_audit(|s| {
+            s.hex_masked_spans += runs;
+            *s.dlp_hits
+                .entry("十六进制敏感字节掩码 (XX)".to_string())
+                .or_default() += runs;
+            s.dlp_samples
+                .entry("十六进制敏感字节掩码 (XX)".to_string())
+                .or_insert_with(|| {
+                    (
+                        format!("{masked_bytes}B raw PII span"),
+                        "[XX XX .. XX]".to_string(),
+                    )
+                });
+        });
+    }
+    let append_hex_row = |out: &mut String, r: usize| {
+        let rb = r * 16;
+        let ch = &bytes[rb..(rb + 16).min(bytes.len())];
+        let off = base_offset.saturating_add(rb as u64);
+        out.push_str(&format!("{off:08X}  "));
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if i < ch.len() {
+                if mask[rb + i] {
+                    out.push_str("XX ");
+                } else {
+                    out.push_str(&format!("{:02X} ", ch[i]));
+                }
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for (i, &b) in ch.iter().enumerate() {
+            if mask[rb + i] {
+                out.push('*');
+            } else if (0x20..=0x7E).contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push('.');
+            }
+        }
+        out.push_str("|\n");
+    };
+
+    let mut out = String::with_capacity(bytes.len() * 5);
+    let total_rows = bytes.chunks(16).len();
+    let mut row_idx = 0usize;
+    while row_idx < total_rows {
+        let is_unmasked_full_zero = |r: usize| -> bool {
+            let b = r * 16;
+            b + 16 <= bytes.len()
+                && bytes[b..b + 16].iter().all(|&v| v == 0)
+                && !mask[b..b + 16].iter().any(|&m| m)
+        };
+
+        if is_unmasked_full_zero(row_idx) {
+            let mut run_end = row_idx + 1;
+            while run_end < total_rows && is_unmasked_full_zero(run_end) {
+                run_end += 1;
+            }
+            if run_end - row_idx >= 4 {
+                append_hex_row(&mut out, row_idx);
+                let omitted_rows = (run_end - row_idx) - 2;
+                let first_omitted_off = base_offset.saturating_add(((row_idx + 1) * 16) as u64);
+                let last_omitted_end = base_offset.saturating_add(((run_end - 1) * 16) as u64);
+                out.push_str(&format!(
+                    "*  [omitted {omitted_rows} all-zero rows: 0x{first_omitted_off:08X}..0x{last_omitted_end:08X}]\n"
+                ));
+                append_hex_row(&mut out, run_end - 1);
+                row_idx = run_end;
+                continue;
+            }
+        }
+
+        append_hex_row(&mut out, row_idx);
+        row_idx += 1;
+    }
+    (out.trim_end_matches('\n').to_string(), any_masked)
+}
+
+/// Formats an arbitrary byte slice (up to 32 KB) as standard 16-byte Hex + ASCII dump,
+/// masking sensitive PII/RFC1918 spans in the ASCII column whenever `policy != Raw`.
+pub fn format_hex_window_redacted(
+    bytes: &[u8],
+    base_offset: u64,
+    policy: RedactionPolicy,
+) -> String {
+    format_hex_window_redacted_with_flag(bytes, base_offset, policy).0
 }
 
 /// Extracts printable ASCII runs (>= 4 chars) from arbitrary bytes and applies `redact_text_for_policy`.
-pub fn extract_ascii_preview_redacted(bytes: &[u8], policy: RedactionPolicy) -> String {
+pub fn extract_ascii_preview_redacted_with_tags(
+    bytes: &[u8],
+    policy: RedactionPolicy,
+) -> (String, Vec<String>) {
     let mut runs = Vec::new();
     let mut cur = String::new();
     for &b in bytes {
@@ -406,11 +730,15 @@ pub fn extract_ascii_preview_redacted(bytes: &[u8], policy: RedactionPolicy) -> 
         runs.push(cur);
     }
     if runs.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let joined = runs.join("\n");
-    let (sanitized, _) = sanitize_and_redact_text(&joined, true, policy);
-    sanitized
+    sanitize_and_redact_text(&joined, true, policy)
+}
+
+/// Extracts printable ASCII runs (>= 4 chars) from arbitrary bytes and applies `redact_text_for_policy`.
+pub fn extract_ascii_preview_redacted(bytes: &[u8], policy: RedactionPolicy) -> String {
+    extract_ascii_preview_redacted_with_tags(bytes, policy).0
 }
 
 /// Builds a byte mask array marking ASCII column positions belonging to PII/RFC1918/secret spans.
@@ -476,45 +804,80 @@ fn compute_pii_byte_mask(bytes: &[u8], policy: RedactionPolicy) -> Vec<bool> {
     masked
 }
 
-/// Formats an arbitrary byte slice (up to 32 KB) as standard 16-byte Hex + ASCII dump,
-/// masking sensitive PII/RFC1918 spans in the ASCII column whenever `policy != Raw`.
-pub fn format_hex_window_redacted(
-    bytes: &[u8],
-    base_offset: u64,
+/// Redacts a `[rel_start..rel_end]` hit context slice using `compute_pii_byte_mask` computed
+/// over a wider `window` (e.g. `±64` context + PII guard bytes) so PII/RFC1918/secret spans that
+/// straddle the display window boundary are still masked in both `context_hex` ("XX") and
+/// `context_preview` ('*' + decoded in `matched_encoding`).
+pub fn redact_hit_context_bytes_encoded(
+    window: &[u8],
+    rel_start: usize,
+    rel_end: usize,
+    matched_encoding: &str,
     policy: RedactionPolicy,
-) -> String {
-    if bytes.is_empty() {
-        return "(空数据流：0 字节)".to_string();
+) -> (String, String, Vec<String>) {
+    let end = rel_end.min(window.len());
+    let start = rel_start.min(end);
+    let mask = compute_pii_byte_mask(window, policy);
+    let sub_bytes = &window[start..end];
+    let sub_mask = &mask[start..end];
+    let runs = count_mask_runs(sub_mask);
+    if runs > 0 {
+        let masked_bytes = sub_mask.iter().filter(|&&m| m).count();
+        with_active_audit(|s| {
+            s.hex_masked_spans += runs;
+            *s.dlp_hits
+                .entry("十六进制敏感字节掩码 (XX)".to_string())
+                .or_default() += runs;
+            s.dlp_samples
+                .entry("十六进制敏感字节掩码 (XX)".to_string())
+                .or_insert_with(|| {
+                    (
+                        format!("{masked_bytes}B raw PII span"),
+                        "[XX XX .. XX]".to_string(),
+                    )
+                });
+        });
     }
-    let mask = compute_pii_byte_mask(bytes, policy);
-    let mut out = String::with_capacity(bytes.len() * 5);
-    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
-        let row_base = row_idx * 16;
-        let offset = base_offset.saturating_add(row_base as u64);
-        out.push_str(&format!("{offset:08X}  "));
-        for i in 0..16 {
-            if i == 8 {
-                out.push(' ');
-            }
-            if i < chunk.len() {
-                out.push_str(&format!("{:02X} ", chunk[i]));
+
+    let mut any_masked = false;
+    let hex_parts: Vec<String> = sub_bytes
+        .iter()
+        .zip(sub_mask.iter())
+        .map(|(&b, &m)| {
+            if m {
+                any_masked = true;
+                "XX".to_string()
             } else {
-                out.push_str("   ");
+                format!("{b:02X}")
+            }
+        })
+        .collect();
+    let hex_ctx = hex_parts.join(" ");
+
+    let masked_bytes_buf: Vec<u8> = sub_bytes
+        .iter()
+        .zip(sub_mask.iter())
+        .map(|(&b, &m)| if m { b'*' } else { b })
+        .collect();
+    let decoded_preview = decode_context_preview_with_encoding(&masked_bytes_buf, matched_encoding);
+    let (safe_preview, mut tags) = sanitize_and_redact_text(&decoded_preview, false, policy);
+    if any_masked {
+        if let Some(ptag) = policy.sanitization_tag() {
+            if !tags.iter().any(|t| t == ptag) {
+                tags.push(ptag.to_string());
             }
         }
-        out.push_str(" |");
-        for (i, &b) in chunk.iter().enumerate() {
-            if mask[row_base + i] {
-                out.push('*');
-            } else if (0x20..=0x7E).contains(&b) {
-                out.push(b as char);
-            } else {
-                out.push('.');
-            }
-        }
-        out.push_str("|\n");
     }
-    out.trim_end_matches('\n').to_string()
+    (hex_ctx, safe_preview, tags)
+}
+
+pub fn redact_hit_context_bytes(
+    window: &[u8],
+    rel_start: usize,
+    rel_end: usize,
+    policy: RedactionPolicy,
+) -> (String, String, Vec<String>) {
+    redact_hit_context_bytes_encoded(window, rel_start, rel_end, "ascii", policy)
 }
 
 /// Extracts strings across an arbitrary window (up to 32 KB in 4 KB slices),
@@ -559,8 +922,10 @@ pub fn sanitize_and_redact_text(
 ) -> (String, Vec<String>) {
     let (sanitized, mut tags) = sanitize_untrusted_text(input, preserve_newlines);
     let redacted = redact_text_for_policy(&sanitized, policy);
-    if let Some(tag) = policy.sanitization_tag() {
-        tags.push(tag.to_string());
+    if redacted != sanitized {
+        if let Some(tag) = policy.sanitization_tag() {
+            tags.push(tag.to_string());
+        }
     }
     (redacted, tags)
 }
@@ -610,6 +975,9 @@ pub fn wrap_untrusted_json_payload(
 
 /// Generates a 64-bit random hexadecimal nonce fence wrapping untrusted disk-derived text blocks.
 pub fn wrap_with_nonce_fence(label: &str, sanitized_text: &str) -> String {
+    with_active_audit(|s| {
+        s.nonce_fences_applied += 1;
+    });
     let mut raw = [0u8; 8];
     let _ = getrandom::getrandom(&mut raw);
     let nonce = hex::encode(raw);
@@ -770,6 +1138,9 @@ where
     let mut kept: Vec<T> = Vec::with_capacity(total_candidates);
     let mut truncated_by_budget = false;
 
+    const NONCE_FENCE_RESERVE_BYTES: usize = 220;
+    let effective_budget = max_bytes.saturating_sub(NONCE_FENCE_RESERVE_BYTES).max(256);
+
     for item in items {
         kept.push(item);
         let probe_cursor = kept.last().map(&make_cursor).transpose()?;
@@ -790,9 +1161,9 @@ where
         let env_bytes = serde_json::to_vec(&probe_env)
             .map_err(|e| McpError::invalid_argument(format!("serialize envelope failed: {e}")))?
             .len();
-        // Account for actual items array replacing `[]` (`-2` bytes for empty `[]`) + small margin
+        // Account for actual items array replacing `[]` (`-2` bytes for empty `[]`) + nonce fence margin
         let projected_len = env_bytes.saturating_sub(2).saturating_add(items_bytes);
-        if projected_len > max_bytes {
+        if projected_len > effective_budget {
             kept.pop();
             truncated_by_budget = true;
             break;
@@ -840,25 +1211,28 @@ where
     Ok((final_env, page_info))
 }
 
-/// Validates a `case_id` parameter against `^[A-Za-z0-9._-]+$` (`1..=64`) and blocks `.` / `..`.
+/// Validates a `case_id` parameter (`1..=128` Unicode characters, blocking path traversal, control chars, and Windows-forbidden characters).
 pub fn validate_case_id(case_id: &str) -> Result<(), McpError> {
     let trimmed = case_id.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
+    if trimmed.contains("..")
         || trimmed == "."
         || trimmed == ".."
-        || trimmed.contains("..")
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
     {
-        if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':') {
-            return Err(McpError::path_traversal_blocked(format!(
-                "Path traversal blocked in case_id: '{case_id}'."
-            )));
-        }
+        return Err(McpError::path_traversal_blocked(format!(
+            "Path traversal blocked in case_id: '{case_id}'."
+        )));
+    }
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 128
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*' | '\0'))
+    {
         return Err(McpError::invalid_argument(format!(
-            "Invalid case_id '{case_id}': must match ^[A-Za-z0-9._-]+$ (1..=64)."
+            "Invalid case_id '{case_id}': must be 1..=128 non-control characters without / \\ : < > \" | ? * or '..'."
         )));
     }
     Ok(())
@@ -1009,9 +1383,10 @@ pub fn validate_report_filename(filename: &str, expected_format: &str) -> Result
     let ext_ok = match expected_format {
         "md" => lower.ends_with(".md"),
         "csv" => lower.ends_with(".csv"),
+        "bodyfile" | "body" => lower.ends_with(".body") || lower.ends_with(".bodyfile"),
         _ => {
             return Err(McpError::invalid_argument(format!(
-                "Unsupported report export format '{expected_format}': expected 'md' or 'csv'."
+                "Unsupported report export format '{expected_format}': expected 'md', 'csv', or 'bodyfile'."
             )));
         }
     };
@@ -1275,6 +1650,15 @@ mod tests {
         let hex_masked = format_hex_window_redacted(payload, 0, RedactionPolicy::Masked);
         assert!(!hex_masked.contains("192.168.10.5"));
         assert!(!hex_masked.contains("13800138000"));
+        assert!(
+            !hex_masked.contains("31 39 32 2E 31 36 38"),
+            "hex column must mask RFC1918 bytes: {hex_masked}"
+        );
+        assert!(
+            !hex_masked.contains("31 33 38 30 30"),
+            "hex column must mask phone bytes: {hex_masked}"
+        );
+        assert!(hex_masked.contains("XX "));
         assert!(hex_masked.contains("198.51.100.42"));
 
         let ascii_masked = extract_ascii_preview_redacted(payload, RedactionPolicy::Masked);

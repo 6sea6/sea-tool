@@ -7,7 +7,9 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::case_store::{EvidencePart, SourceEvidenceMeta, normalize_existing_path};
 
 /// 固定 4 MB 流式分块缓冲区大小（4,194,304 字节）
 pub const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -44,7 +46,18 @@ pub fn hash_bytes(data: &[u8]) -> HashResult {
 
 /// 以严格只读模式打开镜像并按 4 MB 分块流式计算 SHA-256、MD5 与 BLAKE3，
 /// 每读取完一个分块通过回调汇报累计字节数与文件总字节数。
-pub fn stream_hash_file<F>(path: &Path, mut on_progress: F) -> Result<HashResult, String>
+pub fn stream_hash_file<F>(path: &Path, on_progress: F) -> Result<HashResult, String>
+where
+    F: FnMut(u64, u64),
+{
+    stream_hash_file_cancellable(path, None, on_progress)
+}
+
+pub fn stream_hash_file_cancellable<F>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<HashResult, String>
 where
     F: FnMut(u64, u64),
 {
@@ -71,6 +84,9 @@ where
 
     on_progress(0, total_bytes);
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("任务已由取证人员取消".to_string());
+        }
         let n = file
             .read(&mut buffer)
             .map_err(|e| format!("流式读取镜像数据块失败: {e}"))?;
@@ -84,12 +100,199 @@ where
         on_progress(processed, total_bytes);
     }
 
+    if processed != total_bytes { return Err("读取期间镜像长度发生变化".into()); }
     Ok(HashResult {
         sha256: hex::encode(sha256.finalize()),
         md5: hex::encode(md5.finalize()),
         blake3: b3.finalize().to_hex().to_string(),
         total_bytes,
     })
+}
+
+pub(crate) fn image_paths(dev: &dyn VirtualBlockDevice, input: &Path) -> Vec<PathBuf> {
+    if dev.backing_paths().is_empty() {
+        return vec![normalize_existing_path(input)];
+    }
+    dev.backing_paths()
+        .iter()
+        .map(|p| normalize_existing_path(p))
+        .collect()
+}
+
+// The aggregate is the digest of the ordered physical byte streams. For a single
+// component this is exactly the historical container digest.
+#[cfg(test)]
+pub(crate) fn hash_parts(
+    paths: &[PathBuf],
+    progress: impl FnMut(u64, u64),
+) -> Result<(HashResult, Vec<EvidencePart>), String> {
+    hash_parts_cancellable(paths, None, progress)
+}
+
+pub(crate) fn hash_parts_cancellable(
+    paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<(HashResult, Vec<EvidencePart>), String> {
+    let sizes = paths
+        .iter()
+        .map(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.len())
+                .map_err(|e| format!("证据不完整：{} ({e})", p.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let total = sizes
+        .iter()
+        .try_fold(0u64, |a, b| a.checked_add(*b))
+        .ok_or("证据过大")?;
+    let (mut sha, mut md5, mut b3) = (Sha256::new(), Md5::new(), blake3::Hasher::new());
+    let mut parts = Vec::new();
+    let mut buf = vec![0; STREAM_CHUNK_BYTES];
+    let mut done = 0;
+    progress(0, total);
+    for (path, size) in paths.iter().zip(sizes) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("任务已由取证人员取消".to_string());
+        }
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("证据不完整：{} ({e})", path.display()))?;
+        let mut part = Sha256::new();
+        let start = done;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("任务已由取证人员取消".to_string());
+            }
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let bytes = &buf[..n];
+            if paths.len() > 1 {
+                part.update(bytes);
+            }
+            sha.update(bytes);
+            md5.update(bytes);
+            b3.update(bytes);
+            done += n as u64;
+            progress(done, total);
+        }
+        if done - start != size || size == 0 {
+            return Err(format!("证据大小异常：{}", path.display()));
+        }
+        let digest = if paths.len() == 1 {
+            sha.clone().finalize()
+        } else {
+            part.finalize()
+        };
+        parts.push(EvidencePart {
+            path: path.clone(),
+            size,
+            sha256: hex::encode(digest),
+        });
+    }
+    Ok((
+        HashResult {
+            sha256: hex::encode(sha.finalize()),
+            md5: hex::encode(md5.finalize()),
+            blake3: b3.finalize().to_hex().to_string(),
+            total_bytes: done,
+        },
+        parts,
+    ))
+}
+
+pub fn reverify_source(
+    src: &SourceEvidenceMeta,
+    progress: impl FnMut(u64, u64),
+) -> Result<ReverifyResult, String> {
+    reverify_source_cancellable(src, None, progress)
+}
+
+pub fn reverify_source_cancellable(
+    src: &SourceEvidenceMeta,
+    cancel: Option<&AtomicBool>,
+    progress: impl FnMut(u64, u64),
+) -> Result<ReverifyResult, String> {
+    let path = Path::new(&src.path);
+    let composite =
+        src.container_format.starts_with("EWF") || src.container_format == "Differencing VHD";
+    if src.parts.is_empty() {
+        if composite {
+            return Err("旧案件未固定分段或父盘清单，请重新固定完整证据后复核。".into());
+        }
+        return reverify_file_hash_cancellable(path, &src.initial_sha256, cancel, progress);
+    }
+    for part in &src.parts {
+        if !part.path.is_file() {
+            return Err(format!("证据不完整：缺少 {}", part.path.display()));
+        }
+    }
+    let paths = if src.container_format.starts_with("EWF") {
+        crate::block_dev::ewf_paged::discover_ewf_segments(path)?
+            .iter()
+            .map(|p| normalize_existing_path(p))
+            .collect()
+    } else if composite {
+        let dev =
+            crate::block_dev::open_image_device(path).map_err(|e| format!("证据不完整：{e}"))?;
+        image_paths(dev.as_ref(), path)
+    } else {
+        vec![normalize_existing_path(path)]
+    };
+    if !paths.iter().eq(src.parts.iter().map(|p| &p.path)) {
+        return Err("证据不完整或依赖清单已改变".into());
+    }
+    let (hash, parts) = hash_parts_cancellable(&paths, cancel, progress)?;
+    Ok(ReverifyResult {
+        is_match: parts == src.parts && hash.sha256 == src.initial_sha256,
+        computed_sha256: hash.sha256,
+        computed_md5: hash.md5,
+        computed_blake3: hash.blake3,
+        total_bytes: hash.total_bytes,
+    })
+}
+
+pub fn verify_case_source(
+    case_dir: &Path,
+    src: &SourceEvidenceMeta,
+    progress: impl FnMut(u64, u64),
+) -> Result<ReverifyResult, String> {
+    verify_case_source_cancellable(case_dir, src, None, progress)
+}
+
+/// Cancellable variant of `verify_case_source`. Cancelled runs abort cleanly without overwriting prior verification state.
+pub fn verify_case_source_cancellable(
+    case_dir: &Path,
+    src: &SourceEvidenceMeta,
+    cancel: Option<&AtomicBool>,
+    progress: impl FnMut(u64, u64),
+) -> Result<ReverifyResult, String> {
+    let result = reverify_source_cancellable(src, cancel, progress);
+    if result.is_err() && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return result;
+    }
+    record_verification(case_dir, src, &result)?;
+    result
+}
+
+pub(crate) fn record_verification(
+    case_dir: &Path,
+    src: &SourceEvidenceMeta,
+    result: &Result<ReverifyResult, String>,
+) -> Result<(), String> {
+    crate::case_store::update_source_meta(case_dir, src, |meta| {
+        let current = meta.source_image.as_mut().expect("source binding checked");
+        current.verified_at_utc = Some(
+            chrono::Utc::now()
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string(),
+        );
+        current.verified_sha256 = result.as_ref().ok().map(|r| r.computed_sha256.clone());
+        current.verify_passed = result.as_ref().ok().map(|r| r.is_match);
+        current.verification_error = result.as_ref().err().cloned();
+    })?;
+    Ok(())
 }
 
 /// 流式分块（4 MB）计算逻辑虚拟块设备 `[0, logical_size)` 的 SHA-256、MD5 与 BLAKE3；
@@ -154,7 +357,19 @@ pub fn reverify_file_hash<F>(
 where
     F: FnMut(u64, u64),
 {
-    let result = stream_hash_file(path, on_progress)?;
+    reverify_file_hash_cancellable(path, expected_sha256, None, on_progress)
+}
+
+pub fn reverify_file_hash_cancellable<F>(
+    path: &Path,
+    expected_sha256: &str,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<ReverifyResult, String>
+where
+    F: FnMut(u64, u64),
+{
+    let result = stream_hash_file_cancellable(path, cancel, on_progress)?;
     let is_match = result
         .sha256
         .eq_ignore_ascii_case(expected_sha256.trim());
@@ -165,6 +380,38 @@ where
         total_bytes: result.total_bytes,
         is_match,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn assert_compound_verification(
+    dev: &dyn VirtualBlockDevice,
+    entry: &Path,
+    dependency: &Path,
+) {
+    let paths = image_paths(dev, entry);
+    assert_eq!(paths.len(), 2);
+    let (hash, parts) = hash_parts(&paths, |_, _| {}).unwrap();
+    let mut src = SourceEvidenceMeta {
+        path: entry.display().to_string(),
+        container_format: dev.container_info().format_name.clone(),
+        total_bytes: hash.total_bytes,
+        initial_sha256: hash.sha256,
+        initial_md5: hash.md5,
+        parts,
+        verified_sha256: None,
+        verified_at_utc: None,
+        verify_passed: None,
+        verification_error: None,
+        expected_hash: None,
+        expected_hash_match: None,
+    };
+    assert!(reverify_source(&src, |_, _| {}).unwrap().is_match);
+    std::fs::rename(dependency, dependency.with_extension("offline")).unwrap();
+    assert!(reverify_source(&src, |_, _| {})
+        .unwrap_err()
+        .contains("不完整"));
+    src.parts.clear();
+    assert!(reverify_source(&src, |_, _| {}).is_err());
 }
 
 #[cfg(test)]

@@ -101,24 +101,49 @@ pub fn build_super_timeline(
     tz: &TimezoneConfig,
 ) -> Vec<TimelineEvent> {
     let mut all = Vec::with_capacity(files.len() * 2 + extra_events.len());
+    let mut seen_recycle: HashSet<(i64, String)> = extra_events
+        .iter()
+        .filter(|ev| ev.source == TimelineSource::RecycleBin)
+        .filter_map(|ev| {
+            let ms = if ev.epoch_millis > 0 {
+                Some(ev.epoch_millis)
+            } else {
+                parse_timestamp_utc_millis(&ev.timestamp_utc)
+            }?;
+            Some((ms / 1000, ev.path_or_subject.to_ascii_lowercase()))
+        })
+        .collect();
 
     for f in files {
-        let mut by_ts: BTreeMap<i64, (String, String)> = BTreeMap::new();
+        let is_fat_fs = f.fs_kind.to_ascii_uppercase().starts_with("FAT");
+        let mut by_ts: BTreeMap<i64, (String, String, bool)> = BTreeMap::new();
         for (flag, ts_str) in [
             ('M', f.mtime_utc.as_str()),
             ('A', f.atime_utc.as_str()),
             ('C', f.ctime_utc.as_str()),
+            ('E', f.etime_utc.as_str()),
         ] {
             if let Some(ms) = parse_timestamp_utc_millis(ts_str) {
+                let is_date_only_fat_atime = is_fat_fs
+                    && flag == 'A'
+                    && ts_str.trim().ends_with("00:00:00")
+                    && f.mtime_utc.trim() != f.atime_utc.trim()
+                    && f.ctime_utc.trim() != f.atime_utc.trim();
                 let entry = by_ts
                     .entry(ms)
-                    .or_insert_with(|| (ts_str.trim().to_string(), String::new()));
+                    .or_insert_with(|| (ts_str.trim().to_string(), String::new(), false));
                 entry.1.push(flag);
+                if is_date_only_fat_atime {
+                    entry.2 = true;
+                }
             }
         }
         let is_timestomp = f.timestomp_anomaly.is_some();
-        for (ms, (ts_str, flags)) in by_ts {
+        for (ms, (ts_str, flags, has_date_only_atime)) in by_ts {
             let mut detail = format!("{} | size={} B", f.status_label, f.size);
+            if has_date_only_atime && flags == "A" {
+                detail.push_str(" | date_only_atime");
+            }
             if let Some(ref ts_anom) = f.timestomp_anomaly {
                 detail.push_str(&format!(" | Timestomp: {ts_anom}"));
             }
@@ -145,20 +170,22 @@ pub fn build_super_timeline(
         if let Some(ref del_ts) = f.deleted_at_utc {
             if let Some(ms) = parse_timestamp_utc_millis(del_ts) {
                 let orig = f.recycle_orig_path.as_deref().unwrap_or(&f.path);
-                all.push(TimelineEvent {
-                    id: 0,
-                    timestamp_utc: del_ts.clone(),
-                    epoch_millis: ms,
-                    source: TimelineSource::RecycleBin,
-                    macb_flags: "DEL".to_string(),
-                    file_id: Some(f.id),
-                    partition_index: Some(f.partition_index),
-                    path_or_subject: orig.to_string(),
-                    event_type: "RECYCLE_BIN_DELETE".to_string(),
-                    detail: format!("RecycleBin metadata {} -> {}", f.name, orig),
-                    physical_location: f.physical_location.clone(),
-                    is_timestomp_suspect: false,
-                });
+                if seen_recycle.insert((ms / 1000, orig.to_ascii_lowercase())) {
+                    all.push(TimelineEvent {
+                        id: 0,
+                        timestamp_utc: del_ts.clone(),
+                        epoch_millis: ms,
+                        source: TimelineSource::RecycleBin,
+                        macb_flags: "DEL".to_string(),
+                        file_id: Some(f.id),
+                        partition_index: Some(f.partition_index),
+                        path_or_subject: orig.to_string(),
+                        event_type: "RECYCLE_BIN_DELETE".to_string(),
+                        detail: format!("RecycleBin metadata {} -> {}", f.name, orig),
+                        physical_location: f.physical_location.clone(),
+                        is_timestomp_suspect: false,
+                    });
+                }
             }
         }
     }
@@ -183,8 +210,8 @@ pub fn export_tsk_bodyfile(events: &[TimelineEvent]) -> String {
         let flags = ev.macb_flags.to_ascii_uppercase();
         let has_a = flags.contains('A');
         let has_m = flags.contains('M');
-        let has_c = flags.contains('C');
-        let has_b = flags.contains('B');
+        let has_c = flags.contains('C') || flags.contains('E');
+        let has_b = flags.contains('B') || flags.contains('C');
         let any_macb = has_a || has_m || has_c || has_b;
 
         let atime = if has_a { secs } else { 0 };
@@ -211,10 +238,12 @@ pub fn export_files_tsk_bodyfile(files: &[ForensicFileEntry]) -> String {
         let mtime = parse_timestamp_utc_millis(&f.mtime_utc)
             .map(|ms| (ms / 1000).max(0))
             .unwrap_or(0);
-        let ctime = parse_timestamp_utc_millis(&f.ctime_utc)
+        let crtime = parse_timestamp_utc_millis(&f.ctime_utc)
             .map(|ms| (ms / 1000).max(0))
             .unwrap_or(0);
-        let crtime = ctime;
+        let ctime = parse_timestamp_utc_millis(&f.etime_utc)
+            .map(|ms| (ms / 1000).max(0))
+            .unwrap_or(crtime);
         let inode = f.mft_record_num.unwrap_or(f.id as u64);
         let name = sanitize_bodyfile_path(&f.path);
         lines.push(format!(
@@ -245,9 +274,16 @@ pub fn detect_timeline_bursts(events: &[TimelineEvent], bucket_secs: i64) -> Vec
         if ev.epoch_millis <= 0 {
             continue;
         }
+        if ev.macb_flags == "A" && ev.detail.contains("date_only_atime") {
+            continue;
+        }
         let bucket_epoch = ev.epoch_millis.div_euclid(bucket_ms) * bucket_ms;
         *counts.entry(bucket_epoch).or_insert(0) += 1;
     }
+    bursts_from_counts(counts)
+}
+
+pub(crate) fn bursts_from_counts(counts: BTreeMap<i64, usize>) -> Vec<TimelineBucket> {
     if counts.is_empty() {
         return Vec::new();
     }
@@ -365,5 +401,93 @@ mod tests {
         assert_eq!(anomalies[0].event_count, 40);
         assert!(anomalies[0].modified_z_score >= 3.5);
         assert_eq!(anomalies[0].bucket_start_utc, "2024-04-29 03:05:00");
+    }
+
+    #[test]
+    fn fat_date_only_atime_suppressed_ntfs_etime_emitted_and_recycle_deduped() {
+        let tz = TimezoneConfig::default();
+        let mut files = Vec::new();
+        for idx in 0..30 {
+            files.push(ForensicFileEntry {
+                id: idx + 1,
+                path: format!("/doc_{idx}.txt"),
+                name: format!("doc_{idx}.txt"),
+                fs_kind: "FAT32".to_string(),
+                mtime_utc: format!("2024-04-28 0{}:10:00", idx % 9),
+                atime_utc: "2024-04-29 00:00:00".to_string(),
+                ctime_utc: format!("2024-04-28 0{}:10:00", idx % 9),
+                size: 128,
+                status_label: "正常".to_string(),
+                ..Default::default()
+            });
+        }
+        files.push(ForensicFileEntry {
+            id: 100,
+            path: "/ntfs_e.txt".to_string(),
+            name: "ntfs_e.txt".to_string(),
+            fs_kind: "NTFS".to_string(),
+            mtime_utc: "2024-04-28 10:00:00".to_string(),
+            atime_utc: "2024-04-28 10:00:00".to_string(),
+            ctime_utc: "2024-04-28 09:00:00".to_string(),
+            etime_utc: "2024-04-28 11:00:00".to_string(),
+            size: 64,
+            status_label: "正常".to_string(),
+            ..Default::default()
+        });
+        let del_ts = "2024-04-29 12:00:00";
+        let del_ms = parse_timestamp_utc_millis(del_ts).unwrap();
+        let recycle_i = ForensicFileEntry {
+            id: 101,
+            path: "/$RECYCLE.BIN/S-1-5-21-1/$IAAA.jpg".to_string(),
+            name: "$IAAA.jpg".to_string(),
+            fs_kind: "NTFS".to_string(),
+            deleted_at_utc: Some(del_ts.to_string()),
+            recycle_orig_path: Some("G:\\photo.jpg".to_string()),
+            ..Default::default()
+        };
+        let recycle_r = ForensicFileEntry {
+            id: 102,
+            path: "/$RECYCLE.BIN/S-1-5-21-1/$RAAA.jpg".to_string(),
+            name: "$RAAA.jpg".to_string(),
+            fs_kind: "NTFS".to_string(),
+            deleted_at_utc: Some(del_ts.to_string()),
+            recycle_orig_path: Some("G:\\photo.jpg".to_string()),
+            ..Default::default()
+        };
+        files.push(recycle_i);
+        files.push(recycle_r);
+
+        let extra = vec![TimelineEvent {
+            id: 0,
+            timestamp_utc: del_ts.to_string(),
+            epoch_millis: del_ms + 345, // sub-second offset from ntfs_deep
+            source: TimelineSource::RecycleBin,
+            macb_flags: "DEL".to_string(),
+            file_id: Some(101),
+            partition_index: Some(1),
+            path_or_subject: "G:\\photo.jpg".to_string(),
+            event_type: "RECYCLE_BIN_DELETE".to_string(),
+            detail: "$IAAA.jpg -> G:\\photo.jpg".to_string(),
+            physical_location: "MFT #1".to_string(),
+            is_timestomp_suspect: false,
+        }];
+
+        let timeline = build_super_timeline(&files, &extra, &tz);
+        let bursts = detect_timeline_bursts(&timeline, 60);
+        assert!(
+            !bursts.iter().any(|b| b.is_burst_anomaly),
+            "FAT32 midnight date-only atime must not produce burst anomalies: {bursts:?}"
+        );
+        assert!(
+            timeline
+                .iter()
+                .any(|e| e.file_id == Some(100) && e.macb_flags == "E" && e.timestamp_utc == "2024-04-28 11:00:00"),
+            "NTFS etime_utc must emit an 'E' timeline event"
+        );
+        let recycle_count = timeline
+            .iter()
+            .filter(|e| e.source == TimelineSource::RecycleBin && e.event_type == "RECYCLE_BIN_DELETE")
+            .count();
+        assert_eq!(recycle_count, 1, "expected deduplicated RecycleBin delete event, got {timeline:?}");
     }
 }

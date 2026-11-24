@@ -5,6 +5,7 @@ import {
     SecondaryButton,
     FilterPill,
     LightProgressBar,
+    CopyMicroButton,
 } from "theme_widgets.slint";
 
 export struct CaseListItem {
@@ -38,6 +39,7 @@ export component StageCase inherits Rectangle {
     in property <string> isolation-error: "";
 
     in property <bool> is-busy: false;
+    in property <bool> can-cancel-busy: false;
     in property <float> progress-value: 0.0;
     in property <string> progress-text: "";
 
@@ -46,16 +48,25 @@ export component StageCase inherits Rectangle {
     in property <string> source-format-size: "";
     in property <string> source-sha256: "";
     in property <string> source-md5: "";
+    in-out property <string> expected-hash-input: "";
     in property <string> verify-status-text: "";
     in property <int> verify-state: 0; // 0: 未复核, 1: 通过, 2: 不一致
+    in-out property <string> pending-replace-evidence-path: "";
 
     callback pick-workspace-dir();
     callback create-case-clicked();
     callback case-filter-changed();
+    callback refresh-cases-clicked();
     callback open-case-at(int);
     callback switch-case-clicked();
     callback pick-evidence-clicked();
+    callback pick-replace-evidence-clicked();
+    callback confirm-replace-evidence();
+    callback cancel-replace-evidence();
+    callback cancel-busy-clicked();
     callback reverify-hash-clicked();
+    callback verify-expected-hash-clicked();
+    callback export-raw-image-clicked();
     callback unload-evidence-clicked();
     callback close-case-clicked();
 
@@ -104,17 +115,17 @@ export component StageCase inherits Rectangle {
                                 VerticalLayout {
                                     spacing: 6px;
                                     Text {
-                                        text: "案件编号（选填）";
+                                        text: "取证对象";
                                         font-size: 13px;
                                         font-weight: 600;
                                         color: #334155;
                                     }
                                     LightInput {
                                         height: 36px;
-                                        font-family: "Consolas";
                                         font-size: 14px;
-                                        text <=> root.new-case-code;
-                                        placeholder-text: "留空默认按 001 自动递增";
+                                        text <=> root.new-target-object;
+                                        placeholder-text: "例如：现场扣押U盘 / 涉案存储介质";
+                                        accepted => { root.create-case-clicked(); }
                                     }
                                 }
 
@@ -131,6 +142,25 @@ export component StageCase inherits Rectangle {
                                         font-size: 14px;
                                         text <=> root.new-actor;
                                         placeholder-text: "填写主检人员姓名";
+                                        accepted => { root.create-case-clicked(); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: "案件编号（选填）";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: #334155;
+                                    }
+                                    LightInput {
+                                        height: 36px;
+                                        font-family: "Consolas";
+                                        font-size: 14px;
+                                        text <=> root.new-case-code;
+                                        placeholder-text: "留空默认按 001 自动递增";
+                                        accepted => { root.create-case-clicked(); }
                                     }
                                 }
 
@@ -151,28 +181,13 @@ export component StageCase inherits Rectangle {
                                             font-size: 14px;
                                             text <=> root.workspace-root;
                                             placeholder-text: "选择案件隔离存储根目录";
+                                            edited => { root.refresh-cases-clicked(); }
                                         }
                                         SecondaryButton {
                                             height: 36px;
                                             text: "选择...";
                                             clicked => { root.pick-workspace-dir(); }
                                         }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    spacing: 6px;
-                                    Text {
-                                        text: "取证对象";
-                                        font-size: 13px;
-                                        font-weight: 600;
-                                        color: #334155;
-                                    }
-                                    LightInput {
-                                        height: 36px;
-                                        font-size: 14px;
-                                        text <=> root.new-target-object;
-                                        placeholder-text: "例如：现场扣押U盘 / 涉案存储介质";
                                     }
                                 }
                             }
@@ -374,6 +389,13 @@ export component StageCase inherits Rectangle {
 
                                 HorizontalLayout {
                                     alignment: end;
+                                    spacing: 8px;
+                                    SecondaryButton {
+                                        width: 96px;
+                                        height: 36px;
+                                        text: "刷新列表";
+                                        clicked => { root.refresh-cases-clicked(); }
+                                    }
                                     SecondaryButton {
                                         width: 96px;
                                         height: 36px;
@@ -495,7 +517,7 @@ export component StageCase inherits Rectangle {
                                     }
 
                                     Text {
-                                        text: "支持 .dd / .raw / .img / .vhd / .E01 磁盘镜像";
+                                        text: "支持 .dd / .raw / .img / .vhd / .vhdx / .E01 磁盘镜像";
                                         font-size: 13.5px;
                                         color: #475569;
                                         horizontal-alignment: center;
@@ -503,7 +525,21 @@ export component StageCase inherits Rectangle {
 
                                     HorizontalLayout {
                                         alignment: center;
-                                        padding-top: 8px;
+                                        padding-top: 2px;
+                                        LightInput {
+                                            width: min(parent.width - 80px, 520px);
+                                            height: 34px;
+                                            font-family: "Consolas";
+                                            font-size: 12.5px;
+                                            enabled: !root.is-busy;
+                                            text <=> root.expected-hash-input;
+                                            placeholder-text: "预期 MD5 / SHA-256（选填）";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        padding-top: 4px;
                                         PrimaryButton {
                                             width: 168px;
                                             height: 38px;
@@ -522,13 +558,24 @@ export component StageCase inherits Rectangle {
                                         LightProgressBar {
                                             progress: root.progress-value;
                                         }
-                                        Text {
-                                            text: root.progress-text;
-                                            font-size: 12px;
-                                            font-family: "Consolas";
-                                            color: #0A4F4A;
-                                            horizontal-alignment: center;
-                                            wrap: word-wrap;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            spacing: 10px;
+                                            Text {
+                                                text: root.progress-text;
+                                                font-size: 12px;
+                                                font-family: "Consolas";
+                                                color: #0A4F4A;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            if root.can-cancel-busy : SecondaryButton {
+                                                height: 22px;
+                                                font-size: 11px;
+                                                text: "取消任务";
+                                                clicked => { root.cancel-busy-clicked(); }
+                                            }
                                         }
                                     }
 
@@ -651,6 +698,16 @@ export component StageCase inherits Rectangle {
                         vertical-alignment: center;
                     }
                     SecondaryButton {
+                        text: "替换镜像...";
+                        enabled: !root.is-busy;
+                        clicked => { root.pick-replace-evidence-clicked(); }
+                    }
+                    SecondaryButton {
+                        text: "转存 RAW (.dd)";
+                        enabled: !root.is-busy;
+                        clicked => { root.export-raw-image-clicked(); }
+                    }
+                    SecondaryButton {
                         text: "复核哈希";
                         enabled: !root.is-busy;
                         clicked => { root.reverify-hash-clicked(); }
@@ -664,12 +721,44 @@ export component StageCase inherits Rectangle {
 
                 Rectangle { height: 1px; background: #E2E8F0; }
 
+                if root.pending-replace-evidence-path != "" : Rectangle {
+                    background: #FFFBEB;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #FDE68A;
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "检测到新镜像路径，替换将覆盖当前案件索引与卷分析：" + root.pending-replace-evidence-path;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: #B45309;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        PrimaryButton {
+                            height: 28px;
+                            text: "确认替换";
+                            enabled: !root.is-busy;
+                            clicked => { root.confirm-replace-evidence(); }
+                        }
+                        SecondaryButton {
+                            height: 28px;
+                            text: "取消";
+                            clicked => { root.cancel-replace-evidence(); }
+                        }
+                    }
+                }
+
                 VerticalLayout {
-                    spacing: 12px;
+                    spacing: 10px;
                     HorizontalLayout {
                         spacing: 12px;
-                        Text { width: 112px; text: "源文件路径"; font-size: 13px; color: #64748B; }
-                        Text { horizontal-stretch: 1; text: root.source-path; font-size: 12.5px; font-family: "Consolas"; color: #0F172A; overflow: elide; }
+                        Text { width: 112px; text: "源文件路径"; font-size: 13px; color: #64748B; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: root.source-path; font-size: 12.5px; font-family: "Consolas"; color: #0F172A; overflow: elide; vertical-alignment: center; }
+                        CopyMicroButton { payload: root.source-path; label: "复制"; }
                     }
                     HorizontalLayout {
                         spacing: 12px;
@@ -678,13 +767,42 @@ export component StageCase inherits Rectangle {
                     }
                     HorizontalLayout {
                         spacing: 12px;
-                        Text { width: 112px; text: "初算 SHA-256"; font-size: 13px; color: #64748B; }
-                        Text { horizontal-stretch: 1; text: root.source-sha256; font-size: 12.5px; font-family: "Consolas"; color: #0F172A; overflow: elide; }
+                        Text { width: 112px; text: "初算 SHA-256"; font-size: 13px; color: #64748B; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: root.source-sha256; font-size: 12.5px; font-family: "Consolas"; color: #0F172A; overflow: elide; vertical-alignment: center; }
+                        CopyMicroButton { payload: root.source-sha256; label: "复制"; }
                     }
                     HorizontalLayout {
                         spacing: 12px;
-                        Text { width: 112px; text: "初算 MD5"; font-size: 13px; color: #64748B; }
-                        Text { horizontal-stretch: 1; text: root.source-md5; font-size: 12.5px; font-family: "Consolas"; color: #334155; overflow: elide; }
+                        Text { width: 112px; text: "初算 MD5"; font-size: 13px; color: #64748B; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: root.source-md5; font-size: 12.5px; font-family: "Consolas"; color: #334155; overflow: elide; vertical-alignment: center; }
+                        CopyMicroButton { payload: root.source-md5; label: "复制"; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            width: 112px;
+                            text: "预期哈希核验";
+                            font-size: 13px;
+                            color: #64748B;
+                            vertical-alignment: center;
+                        }
+                        LightInput {
+                            horizontal-stretch: 1;
+                            height: 30px;
+                            font-family: "Consolas";
+                            font-size: 12px;
+                            enabled: !root.is-busy;
+                            text <=> root.expected-hash-input;
+                            placeholder-text: "输入 MD5 或 SHA-256 比对";
+                            accepted => { root.verify-expected-hash-clicked(); }
+                        }
+                        SecondaryButton {
+                            height: 30px;
+                            font-size: 12px;
+                            text: "比对核验";
+                            enabled: !root.is-busy;
+                            clicked => { root.verify-expected-hash-clicked(); }
+                        }
                     }
                 }
 
@@ -694,11 +812,23 @@ export component StageCase inherits Rectangle {
                     LightProgressBar {
                         progress: root.progress-value;
                     }
-                    Text {
-                        text: root.progress-text;
-                        font-size: 12px;
-                        font-family: "Consolas";
-                        color: #0A4F4A;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.progress-text;
+                            font-size: 12px;
+                            font-family: "Consolas";
+                            color: #0A4F4A;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.can-cancel-busy : SecondaryButton {
+                            height: 22px;
+                            font-size: 11px;
+                            text: "取消任务";
+                            clicked => { root.cancel-busy-clicked(); }
+                        }
                     }
                 }
 

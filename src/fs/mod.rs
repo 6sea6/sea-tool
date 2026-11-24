@@ -11,10 +11,12 @@ use crate::strings_ioc::{
     SEARCH_TEXT_BYTES_LIMIT,
 };
 use crate::types::{
-    IocClue, SPARSE_EXTENT_DISK_OFFSET, VirtualBlockDevice, decode_extents,
+    decode_extents, ForensicFileEntry, IocClue, VirtualBlockDevice, SPARSE_EXTENT_DISK_OFFSET,
 };
 use chrono::{DateTime, Utc};
 use exif::{In, Reader as ExifReader, Tag, Value as ExifValue};
+use md5::Md5;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 
@@ -130,6 +132,129 @@ impl MagicKind {
     }
 }
 
+/// 真实文件头魔数大类（对应 Autopsy "Sort Files by Type"）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MagicCategory {
+    Document = 1,
+    Image = 2,
+    Archive = 3,
+    Executable = 4,
+    Database = 5,
+    Text = 6,
+    Other = 7,
+}
+
+impl MagicCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Image => "image",
+            Self::Archive => "archive",
+            Self::Executable => "executable",
+            Self::Database => "database",
+            Self::Text => "text",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Document => "文档",
+            Self::Image => "图片",
+            Self::Archive => "压缩包",
+            Self::Executable => "可执行程序",
+            Self::Database => "数据库",
+            Self::Text => "纯文本",
+            Self::Other => "其他二进制",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Result<Option<Self>, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "all" => Ok(None),
+            "document" | "doc" | "docs" | "office" => Ok(Some(Self::Document)),
+            "image" | "img" | "images" | "picture" => Ok(Some(Self::Image)),
+            "archive" | "zip" | "compressed" => Ok(Some(Self::Archive)),
+            "executable" | "exe" | "binary" | "bin" => Ok(Some(Self::Executable)),
+            "database" | "db" | "sqlite" => Ok(Some(Self::Database)),
+            "text" | "txt" | "plain" => Ok(Some(Self::Text)),
+            "other" | "unknown" => Ok(Some(Self::Other)),
+            other => Err(format!(
+                "无效的 magic_type '{other}'：期望 all | document | image | archive | executable | database | text | other。"
+            )),
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Document),
+            2 => Some(Self::Image),
+            3 => Some(Self::Archive),
+            4 => Some(Self::Executable),
+            5 => Some(Self::Database),
+            6 => Some(Self::Text),
+            7 => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// 依据检测到的真实文件头描述（配合 OOXML 扩展名区分文档/压缩包与可见文本标记）归类真实文件大类。
+/// 与 SQLite `magic_category_sql_cond` 保持 100% 语义一致。
+pub fn classify_magic_category(
+    header_magic_desc: &str,
+    extension: &str,
+    has_visible_strings: bool,
+) -> MagicCategory {
+    let ext = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+    if header_magic_desc.contains("图像") || header_magic_desc.contains("位图") {
+        MagicCategory::Image
+    } else if header_magic_desc.contains("OLE2")
+        || header_magic_desc.contains("PDF")
+        || (header_magic_desc.contains("OOXML")
+            && matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp"))
+    {
+        MagicCategory::Document
+    } else if header_magic_desc.contains("压缩") || header_magic_desc.contains("OOXML") {
+        MagicCategory::Archive
+    } else if header_magic_desc.contains("可执行") {
+        MagicCategory::Executable
+    } else if header_magic_desc.contains("SQLite") {
+        MagicCategory::Database
+    } else if has_visible_strings
+        && (header_magic_desc.is_empty() || header_magic_desc.starts_with("未命中"))
+    {
+        MagicCategory::Text
+    } else if header_magic_desc.starts_with("待按需解析") {
+        match ext.as_str() {
+            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff"
+            | "heic" | "svg" => MagicCategory::Image,
+            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "rtf" | "odt"
+            | "ods" | "odp" | "wps" => MagicCategory::Document,
+            "zip" | "rar" | "7z" | "gz" | "tar" | "bz2" | "xz" | "cab" | "iso" => {
+                MagicCategory::Archive
+            }
+            "exe" | "dll" | "sys" | "msi" | "scr" | "com" | "elf" | "so" | "bat" | "cmd" => {
+                MagicCategory::Executable
+            }
+            "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "edb" | "evtx" => {
+                MagicCategory::Database
+            }
+            "txt" | "log" | "csv" | "json" | "xml" | "ini" | "cfg" | "conf" | "md"
+            | "html" | "htm" | "js" | "ts" | "py" | "ps1" | "reg" | "sh" | "yml"
+            | "yaml" => MagicCategory::Text,
+            _ => MagicCategory::Other,
+        }
+    } else {
+        MagicCategory::Other
+    }
+}
+
 pub(crate) fn detect_magic_kind(bytes: &[u8]) -> MagicKind {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         MagicKind::Jpeg
@@ -215,6 +340,24 @@ pub(crate) fn analyze_magic_header_impl(bytes: &[u8], ext: &str) -> (String, Str
                 "文件头为 Windows PE 可执行程序 (4D 5A)，与扩展名 .{e} 不符！"
             ))
         }
+        MagicKind::Gif if !matches!(e.as_str(), "gif" | "bin" | "") => {
+            Some(format!("文件头为 GIF 图像 (GIF87a/89a)，与扩展名 .{e} 不符！"))
+        }
+        MagicKind::Bmp if !matches!(e.as_str(), "bmp" | "dib" | "bin" | "") => {
+            Some(format!("文件头为 BMP 位图 (42 4D)，与扩展名 .{e} 不符！"))
+        }
+        MagicKind::Rar if !matches!(e.as_str(), "rar" | "cbr" | "bin" | "") => {
+            Some(format!("文件头为 RAR 压缩包 (Rar!)，与扩展名 .{e} 不符！"))
+        }
+        MagicKind::SevenZip if !matches!(e.as_str(), "7z" | "cb7" | "bin" | "") => {
+            Some(format!("文件头为 7z 压缩包 (37 7A BC AF)，与扩展名 .{e} 不符！"))
+        }
+        MagicKind::Gzip if !matches!(e.as_str(), "gz" | "gzip" | "tgz" | "svgz" | "bin" | "") => {
+            Some(format!("文件头为 GZIP 压缩流 (1F 8B 08)，与扩展名 .{e} 不符！"))
+        }
+        MagicKind::Elf if !matches!(e.as_str(), "elf" | "so" | "bin" | "") => {
+            Some(format!("文件头为 Linux ELF 可执行程序 (7F 45 4C 46)，与扩展名 .{e} 不符！"))
+        }
         MagicKind::Sqlite
             if !matches!(e.as_str(), "sqlite" | "sqlite3" | "db" | "db3" | "bin" | "") =>
         {
@@ -225,7 +368,12 @@ pub(crate) fn analyze_magic_header_impl(bytes: &[u8], ext: &str) -> (String, Str
                 "jpg" | "jpeg" if kind != MagicKind::Jpeg => Some("JPEG 扩展名与实际文件头不符"),
                 "png" if kind != MagicKind::Png => Some("PNG 扩展名与实际文件头不符"),
                 "gif" if kind != MagicKind::Gif => Some("GIF 扩展名与实际文件头不符"),
+                "bmp" if kind != MagicKind::Bmp => Some("BMP 扩展名与实际文件头不符"),
                 "pdf" if kind != MagicKind::Pdf => Some("PDF 扩展名与实际文件头不符"),
+                "rar" if kind != MagicKind::Rar => Some("RAR 扩展名与实际文件头不符"),
+                "7z" if kind != MagicKind::SevenZip => Some("7z 扩展名与实际文件头不符"),
+                "gz" | "tgz" if kind != MagicKind::Gzip => Some("GZIP 扩展名与实际文件头不符"),
+                "elf" if kind != MagicKind::Elf => Some("ELF 扩展名与实际文件头不符"),
                 "zip" | "docx" | "xlsx" | "pptx" if kind != MagicKind::ZipOrOoxml => {
                     Some("ZIP/OOXML 扩展名与实际文件头不符")
                 }
@@ -353,6 +501,7 @@ pub(crate) fn format_status_label(
 
 pub(crate) struct ContentInspect {
     pub(crate) sha256: String,
+    pub(crate) md5: Option<String>,
     pub(crate) blake3: Option<String>,
     pub(crate) header_hex_16: String,
     pub(crate) header_magic_desc: String,
@@ -406,9 +555,6 @@ pub(crate) fn read_from_runs(
     }
     let want = (len as u64).min(total_size - offset) as usize;
     let mut out = vec![0u8; want];
-    if runs.is_empty() {
-        return Ok(out);
-    }
 
     let mut filled = 0usize;
     let mut idx = runs.partition_point(|r| r.0 <= offset).saturating_sub(1);
@@ -421,22 +567,20 @@ pub(crate) fn read_from_runs(
             continue;
         }
         if r_log > cur_logical {
-            let gap = ((r_log - cur_logical) as usize).min(want - filled);
-            filled += gap;
-            continue;
+            return Err(format!("文件在偏移 {cur_logical} 处缺少区段映射"));
         }
         let in_run = cur_logical - r_log;
         let avail = (r_len - in_run) as usize;
         let take = avail.min(want - filled);
         if r_disk != SPARSE_EXTENT_DISK_OFFSET {
             let disk_pos = r_disk.saturating_add(in_run);
-            let n = dev.read_at(disk_pos, &mut out[filled..filled + take])?;
-            if n < take {
-                out[filled + n..filled + take].fill(0);
-            }
+            dev.read_exact_at(disk_pos, &mut out[filled..filled + take])?;
         }
         filled += take;
         idx += 1;
+    }
+    if filled < want {
+        return Err(format!("文件在偏移 {} 处缺少区段映射", offset + filled as u64));
     }
     Ok(out)
 }
@@ -462,11 +606,16 @@ pub(crate) fn inspect_runs_streaming(
     ext: &str,
     skip_hash_above_bytes: Option<u64>,
 ) -> Result<ContentInspect, String> {
-    if total_size == 0 || runs.is_empty() {
+    if total_size == 0 {
         let sha256 = if skip_hash_above_bytes.map(|l| total_size > l).unwrap_or(false) {
             "Pending".to_string()
         } else {
             hex::encode(Sha256::digest([]))
+        };
+        let md5 = if sha256 == "Pending" {
+            None
+        } else {
+            Some(hex::encode(Md5::digest([])))
         };
         let blake3 = if sha256 == "Pending" {
             None
@@ -479,6 +628,7 @@ pub(crate) fn inspect_runs_streaming(
         let hex_preview = format_hex_4kb(&[]);
         return Ok(ContentInspect {
             sha256,
+            md5,
             blake3,
             header_hex_16,
             header_magic_desc,
@@ -504,6 +654,7 @@ pub(crate) fn inspect_runs_streaming(
 
     const IO_CHUNK: usize = 1024 * 1024;
     let mut sha = Sha256::new();
+    let mut md5_h = Md5::new();
     let mut b3 = blake3::Hasher::new();
     let mut preview_sample =
         Vec::with_capacity(SEARCH_TEXT_BYTES_LIMIT.min(total_size as usize + 64));
@@ -515,22 +666,7 @@ pub(crate) fn inspect_runs_streaming(
             break;
         }
         if r_log > cur_logical {
-            let mut gap_rem = (r_log - cur_logical).min(stream_limit - cur_logical);
-            while gap_rem > 0 {
-                let step = gap_rem.min(IO_CHUNK as u64) as usize;
-                buf.resize(step, 0);
-                buf[..step].fill(0);
-                if !skip_full_hash {
-                    sha.update(&buf[..step]);
-                    b3.update(&buf[..step]);
-                }
-                if preview_sample.len() < SEARCH_TEXT_BYTES_LIMIT {
-                    let take = (SEARCH_TEXT_BYTES_LIMIT - preview_sample.len()).min(step);
-                    preview_sample.extend_from_slice(&buf[..take]);
-                }
-                cur_logical += step as u64;
-                gap_rem -= step as u64;
-            }
+            return Err(format!("文件在偏移 {cur_logical} 处缺少区段映射"));
         }
         let r_end = r_log.saturating_add(r_len).min(stream_limit);
         while cur_logical < r_end {
@@ -540,13 +676,11 @@ pub(crate) fn inspect_runs_streaming(
                 buf[..step].fill(0);
             } else {
                 let disk_off = r_disk.saturating_add(cur_logical - r_log);
-                let n = dev.read_at(disk_off, &mut buf[..step])?;
-                if n < step {
-                    buf[n..step].fill(0);
-                }
+                dev.read_exact_at(disk_off, &mut buf[..step])?;
             }
             if !skip_full_hash {
                 sha.update(&buf[..step]);
+                md5_h.update(&buf[..step]);
                 b3.update(&buf[..step]);
             }
             if preview_sample.len() < SEARCH_TEXT_BYTES_LIMIT {
@@ -557,41 +691,76 @@ pub(crate) fn inspect_runs_streaming(
         }
     }
 
-    // Pad trailing zero bytes up to `stream_limit` if runs ended early
     if cur_logical < stream_limit {
-        let mut rem = stream_limit - cur_logical;
-        while rem > 0 {
-            let step = rem.min(IO_CHUNK as u64) as usize;
-            buf.resize(step, 0);
-            buf[..step].fill(0);
-            if !skip_full_hash {
-                sha.update(&buf[..step]);
-                b3.update(&buf[..step]);
-            }
-            if preview_sample.len() < SEARCH_TEXT_BYTES_LIMIT {
-                let take = (SEARCH_TEXT_BYTES_LIMIT - preview_sample.len()).min(step);
-                preview_sample.extend_from_slice(&buf[..take]);
-            }
-            rem -= step as u64;
-        }
+        return Err(format!("文件在偏移 {cur_logical} 处缺少区段映射"));
     }
 
-    let (sha256, blake3) = if skip_full_hash {
-        ("Pending".to_string(), None)
+    let (sha256, md5, blake3) = if skip_full_hash {
+        ("Pending".to_string(), None, None)
     } else {
         (
             hex::encode(sha.finalize()),
+            Some(hex::encode(md5_h.finalize())),
             Some(b3.finalize().to_hex().to_string()),
         )
     };
 
-    Ok(inspect_preview_slice(&preview_sample, ext, sha256, blake3))
+    Ok(inspect_preview_slice(&preview_sample, ext, sha256, md5, blake3))
+}
+
+/// Computes single-file MD5 on-demand from `extent_blob` (bounded to <= 64 MiB) as a fallback
+/// for legacy `case_index.db` rows indexed before the `md5` column was added.
+pub fn compute_entry_md5_streaming(
+    dev: &dyn VirtualBlockDevice,
+    entry: &ForensicFileEntry,
+) -> Option<String> {
+    if let Some(ref existing) = entry.md5 {
+        if !existing.is_empty() {
+            return Some(existing.clone());
+        }
+    }
+    if entry.recoverability_state == "IndexSlack" || entry.sha256 == "IndexSlackOnly" {
+        return None;
+    }
+    if entry.size == 0 {
+        return Some(hex::encode(Md5::digest([])));
+    }
+    if entry.size > 64 * 1024 * 1024 || entry.extent_blob.is_empty() {
+        return None;
+    }
+    let runs = decode_extents(&entry.extent_blob).ok()?;
+    let mut md5_h = Md5::new();
+    let mut buf = Vec::new();
+    let mut cur = 0u64;
+    for &(r_log, r_disk, r_len) in &runs {
+        if cur >= entry.size || r_log > cur {
+            break;
+        }
+        let r_end = r_log.saturating_add(r_len).min(entry.size);
+        while cur < r_end {
+            let step = (r_end - cur).min(256 * 1024) as usize;
+            buf.resize(step, 0);
+            if r_disk == SPARSE_EXTENT_DISK_OFFSET {
+                buf[..step].fill(0);
+            } else {
+                dev.read_exact_at(r_disk.saturating_add(cur - r_log), &mut buf[..step]).ok()?;
+            }
+            md5_h.update(&buf[..step]);
+            cur += step as u64;
+        }
+    }
+    if cur == entry.size {
+        Some(hex::encode(md5_h.finalize()))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn inspect_preview_slice(
     preview_sample: &[u8],
     ext: &str,
     sha256: String,
+    md5: Option<String>,
     blake3: Option<String>,
 ) -> ContentInspect {
     let (header_hex_16, header_magic_desc, sig_mismatch, sig_mismatch_detail) =
@@ -604,6 +773,7 @@ pub(crate) fn inspect_preview_slice(
 
     ContentInspect {
         sha256,
+        md5,
         blake3,
         header_hex_16,
         header_magic_desc,
@@ -615,5 +785,169 @@ pub(crate) fn inspect_preview_slice(
         searchable_text: searchable,
         iocs,
         exif_gps,
+    }
+}
+
+/// Populates missing magic header, signature mismatch, EXIF GPS, and cryptographic hashes
+/// on demand for a file entry that was fast-mounted in metadata-only mode.
+pub fn inspect_entry_on_demand(dev: &dyn VirtualBlockDevice, entry: &mut ForensicFileEntry) {
+    if entry.recoverability_state == "IndexSlack" {
+        return;
+    }
+    if entry.size == 0 {
+        if entry.sha256.is_empty() || entry.sha256 == "Pending" {
+            entry.sha256 = hex::encode(Sha256::digest([]));
+        }
+        if entry.md5.is_none() {
+            entry.md5 = Some(hex::encode(Md5::digest([])));
+        }
+        if entry.blake3.is_none() {
+            entry.blake3 = Some(blake3::hash(&[]).to_hex().to_string());
+        }
+        if entry.header_hex_16.is_empty() {
+            let (hex16, magic_desc, mismatch, mismatch_detail) =
+                analyze_magic_header_impl(&[], &entry.extension);
+            entry.header_hex_16 = hex16;
+            entry.header_magic_desc = magic_desc;
+            entry.sig_mismatch = mismatch;
+            entry.sig_mismatch_detail = mismatch_detail;
+            entry.status_label = format_status_label(
+                entry.is_deleted,
+                entry.is_hidden,
+                entry.is_ads,
+                entry.sig_mismatch,
+            );
+        }
+        return;
+    }
+    if entry.extent_blob.is_empty() {
+        return;
+    }
+    let Ok(runs) = decode_extents(&entry.extent_blob) else {
+        return;
+    };
+
+    if entry.header_hex_16.is_empty() {
+        let runs_cov = runs
+            .last()
+            .map(|r| r.0.saturating_add(r.2))
+            .unwrap_or(0)
+            .min(entry.size);
+        let head_len = runs_cov.min(64 * 1024) as usize;
+        if head_len > 0 {
+            if let Ok(head) = read_from_runs(dev, &runs, runs_cov, 0, head_len) {
+                let (hex16, magic_desc, mismatch, mismatch_detail) =
+                    analyze_magic_header_impl(&head, &entry.extension);
+                entry.header_hex_16 = hex16;
+                entry.header_magic_desc = magic_desc;
+                entry.sig_mismatch = mismatch;
+                entry.sig_mismatch_detail = mismatch_detail;
+                if entry.exif_gps.is_none() {
+                    entry.exif_gps = extract_exif_gps_impl(&head);
+                }
+                entry.status_label = format_status_label(
+                    entry.is_deleted,
+                    entry.is_hidden,
+                    entry.is_ads,
+                    entry.sig_mismatch,
+                );
+            }
+        }
+    }
+
+    if (entry.sha256 == "Pending" || entry.md5.is_none() || entry.blake3.is_none())
+        && entry.size <= 64 * 1024 * 1024
+    {
+        const ON_DEMAND_CHUNK: usize = 256 * 1024;
+        let mut sha = Sha256::new();
+        let mut md5_h = Md5::new();
+        let mut b3 = blake3::Hasher::new();
+        let mut buf = Vec::new();
+        let mut cur = 0u64;
+        let mut ok = true;
+        for &(r_log, r_disk, r_len) in &runs {
+            if cur >= entry.size || r_log > cur {
+                break;
+            }
+            let r_end = r_log.saturating_add(r_len).min(entry.size);
+            while cur < r_end {
+                let step = (r_end - cur).min(ON_DEMAND_CHUNK as u64) as usize;
+                buf.resize(step, 0);
+                if r_disk == SPARSE_EXTENT_DISK_OFFSET {
+                    buf[..step].fill(0);
+                } else if dev
+                    .read_exact_at(r_disk.saturating_add(cur - r_log), &mut buf[..step])
+                    .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+                sha.update(&buf[..step]);
+                md5_h.update(&buf[..step]);
+                b3.update(&buf[..step]);
+                cur += step as u64;
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && cur == entry.size {
+            entry.sha256 = hex::encode(sha.finalize());
+            entry.md5 = Some(hex::encode(md5_h.finalize()));
+            entry.blake3 = Some(b3.finalize().to_hex().to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{analyze_magic_header_impl, classify_magic_category, MagicCategory};
+
+    #[test]
+    fn magic_mismatch_checks_all_extended_binary_signatures() {
+        assert!(analyze_magic_header_impl(b"Rar!\x1A\x07\x01\x00", "txt").2);
+        assert!(!analyze_magic_header_impl(b"Rar!\x1A\x07\x01\x00", "rar").2);
+        assert!(analyze_magic_header_impl(b"7z\xBC\xAF\x27\x1C\x00\x04", "jpg").2);
+        assert!(analyze_magic_header_impl(b"\x1F\x8B\x08\x00\x00\x00\x00\x00", "pdf").2);
+        assert!(analyze_magic_header_impl(b"\x7FELF\x02\x01\x01\x00", "jpg").2);
+        assert!(!analyze_magic_header_impl(b"\x7FELF\x02\x01\x01\x00", "").2);
+        assert!(analyze_magic_header_impl(b"GIF89a\x01\x00\x01\x00", "png").2);
+        assert!(analyze_magic_header_impl(b"BM\x36\x00\x00\x00\x00\x00", "jpg").2);
+        assert!(analyze_magic_header_impl(b"plain text data", "rar").2);
+        assert!(analyze_magic_header_impl(b"plain text data", "7z").2);
+        assert!(analyze_magic_header_impl(b"plain text data", "gz").2);
+        assert!(analyze_magic_header_impl(b"plain text data", "bmp").2);
+    }
+
+    #[test]
+    fn fast_mount_placeholder_classifies_magic_category_by_extension() {
+        assert_eq!(
+            classify_magic_category("待按需解析 (.jpg)", "jpg", false),
+            MagicCategory::Image
+        );
+        assert_eq!(
+            classify_magic_category("待按需解析 (.pdf)", "pdf", false),
+            MagicCategory::Document
+        );
+        assert_eq!(
+            classify_magic_category("待按需解析 (.zip)", "zip", false),
+            MagicCategory::Archive
+        );
+        assert_eq!(
+            classify_magic_category("待按需解析 (.exe)", "exe", false),
+            MagicCategory::Executable
+        );
+        assert_eq!(
+            classify_magic_category("待按需解析 (.evtx)", "evtx", false),
+            MagicCategory::Database
+        );
+        assert_eq!(
+            classify_magic_category("待按需解析 (.ps1)", "ps1", false),
+            MagicCategory::Text
+        );
+        assert_eq!(
+            classify_magic_category("待按需解析 (.lnk)", "lnk", false),
+            MagicCategory::Other
+        );
     }
 }

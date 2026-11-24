@@ -1,6 +1,22 @@
+# Build & distribution outputs
 /.build/
 /target/
 /dist/
+
+# Local forensic cases & runtime config
+/CASES/
 config.json
+
+# Archives, logs, debug symbols & temp files
 *.zip
 *.log
+*.pdb
+*.tmp
+*.bak
+*.swp
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

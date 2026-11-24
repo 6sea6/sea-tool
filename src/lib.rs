@@ -8,34 +8,50 @@ pub mod evidence_graph;
 pub mod fs;
 pub mod fs_scanner;
 pub mod hasher;
+pub mod hot_index;
 pub mod mcp;
 pub mod md_reporter;
 pub mod parsers;
 pub mod pipeline;
 pub mod rules_engine;
 pub mod sector_probe;
+pub mod sector_workbench;
 pub mod strings_ioc;
 pub mod timeline;
 pub mod types;
+
+pub use crate::fs::{
+    classify_magic_category, compute_entry_md5_streaming, inspect_entry_on_demand, MagicCategory,
+};
+pub use crate::strings_ioc::TextEncoding;
+pub use crate::types::{
+    FindingCategory, FindingCounts, FindingRecord, FindingStatus,
+    ERR_EVIDENCE_HALLUCINATION_BLOCKED,
+};
 
 use crate::audit_logger::{append_log, AuditStatus};
 use crate::block_dev::{open_image_device, DeviceAsImageStream, ShardedLruCache};
 use crate::case_sqlite::{
     query_anchor_id_on_conn, query_files_count_on_conn, query_files_page_on_conn, CaseSqliteStore,
-    FileQueryFilter,
+    FileQueryFilter, FileSortBy,
 };
+pub use crate::case_sqlite::DirTreeEntry;
 use crate::case_store::{
-    check_physical_isolation, load_case_meta, save_case_meta, SourceEvidenceMeta,
+    check_physical_isolation, load_case_meta, lock_case, write_meta_mirror, SourceEvidenceMeta,
 };
 use crate::container_scan::{scan_container_bytes, ZipBombLimits};
 use crate::fs_scanner::{
-    probe_tsk_status, read_entry_bytes_via_device, scan_all_partitions_with_tz,
+    probe_tsk_status, read_entry_bytes_via_device, scan_all_partitions_with_options,
     scan_partition_with_tz, FsScanOutput,
 };
-use crate::hasher::stream_hash_file;
+use crate::hasher::{hash_parts_cancellable, image_paths};
+use crate::parsers::browser_parser::{parse_browser_history_sqlite, parse_chromium_bookmarks};
 use crate::parsers::evtx_parser::parse_evtx_bytes;
+use crate::parsers::linux_artifacts::inspect_linux_artifacts;
+use crate::parsers::lnk_parser::parse_lnk_to_forensic_records;
+use crate::parsers::prefetch_parser::parse_prefetch_to_forensic_records;
 use crate::parsers::reg_hive::parse_registry_hive;
-use crate::pipeline::{run_single_pass_pipeline, ChunkFrame, PipelineConfig};
+use crate::pipeline::{run_single_pass_pipeline_cancellable, ChunkFrame, PipelineConfig};
 use crate::rules_engine::RulesEngine;
 use crate::sector_probe::probe_volume_with_candidates;
 use crate::strings_ioc::{
@@ -45,8 +61,8 @@ use crate::timeline::{
     build_super_timeline, detect_timeline_bursts, parse_timestamp_utc_millis,
 };
 use crate::types::{
-    ContainerInfo, ExtentMap, ForensicFileEntry, IocClue, IocHitRecord, IocScope,
-    KeyValuePair, TimelineEvent, TimelineSource, TimezoneConfig, VirtualBlockDevice,
+    ContainerInfo, ExtentMap, ForensicFileEntry, HostArtifactRecord, IocClue, IocHitRecord,
+    IocScope, KeyValuePair, TimelineEvent, TimelineSource, TimezoneConfig, VirtualBlockDevice,
     VolumeAnalysis,
 };
 use roaring::RoaringTreemap;
@@ -392,15 +408,86 @@ fn merge_ioc_clue(clues: &mut Vec<IocClue>, category: String, value: String) {
     }
 }
 
-fn inspect_registry_and_evtx(
+fn has_fat_or_exfat_files(files: &[ForensicFileEntry]) -> bool {
+    files.iter().any(|f| {
+        let upper = f.fs_kind.to_ascii_uppercase();
+        upper.starts_with("FAT") || upper == "EXFAT"
+    })
+}
+
+fn is_priority_evtx_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "security.evtx"
+            | "system.evtx"
+            | "application.evtx"
+            | "microsoft-windows-powershell%4operational.evtx"
+            | "microsoft-windows-taskscheduler%4operational.evtx"
+            | "microsoft-windows-terminalservices-localsessionmanager%4operational.evtx"
+    )
+}
+
+fn build_prioritized_super_timeline(
+    files: &[ForensicFileEntry],
+    extra_timeline: &[TimelineEvent],
+    tz: &TimezoneConfig,
+) -> Vec<TimelineEvent> {
+    const TIMELINE_FILE_CAP: usize = 50_000;
+    if files.len() <= TIMELINE_FILE_CAP {
+        return build_super_timeline(files, extra_timeline, tz);
+    }
+    let mut selected_flags = vec![false; files.len()];
+    let mut other_indices = Vec::with_capacity(files.len());
+    for (idx, f) in files.iter().enumerate() {
+        let lower_path = f.path.to_ascii_lowercase();
+        if f.is_deleted
+            || f.is_hidden
+            || f.is_ads
+            || lower_path.starts_with("/users/")
+            || lower_path.contains("/$recycle.bin/")
+        {
+            selected_flags[idx] = true;
+        } else {
+            other_indices.push(idx);
+        }
+    }
+    if other_indices.len() > TIMELINE_FILE_CAP {
+        other_indices.select_nth_unstable_by(TIMELINE_FILE_CAP, |&a, &b| {
+            files[b].mtime_utc.cmp(&files[a].mtime_utc)
+        });
+        other_indices.truncate(TIMELINE_FILE_CAP);
+    }
+    for idx in other_indices {
+        selected_flags[idx] = true;
+    }
+    let subset: Vec<ForensicFileEntry> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| selected_flags[idx].then(|| f.clone()))
+        .collect();
+    build_super_timeline(&subset, extra_timeline, tz)
+}
+
+fn inspect_os_artifacts(
     dev: &dyn VirtualBlockDevice,
     files: &[ForensicFileEntry],
-) -> (Option<TimezoneConfig>, Vec<TimelineEvent>) {
+) -> (
+    Option<TimezoneConfig>,
+    Vec<TimelineEvent>,
+    Vec<HostArtifactRecord>,
+) {
     let mut detected_tz: Option<TimezoneConfig> = None;
     let mut extra_events: Vec<TimelineEvent> = Vec::new();
+    let mut artifacts: Vec<HostArtifactRecord> = Vec::new();
+    let large_disk = dev.logical_size() >= LARGE_DISK_HASH_DEFER_THRESHOLD;
+    let mut evtx_candidates: Vec<usize> = Vec::new();
+    let mut browser_sqlite_candidates: Vec<usize> = Vec::new();
+    let mut browser_bookmark_candidates: Vec<usize> = Vec::new();
+    let mut lnk_candidates: Vec<usize> = Vec::new();
+    let mut pf_candidates: Vec<usize> = Vec::new();
 
-    for entry in files {
-        if entry.size < 512
+    for (idx, entry) in files.iter().enumerate() {
+        if entry.size < 64
             || entry.size > MAX_DEEP_INSPECT_FILE_BYTES
             || entry.extent_blob.is_empty()
             || entry.recoverability_state == "IndexSlack"
@@ -409,12 +496,45 @@ fn inspect_registry_and_evtx(
             continue;
         }
         let upper_name = entry.name.to_ascii_uppercase();
+        let lower_name = entry.name.to_ascii_lowercase();
+        let lower_path = entry.path.to_ascii_lowercase();
         let is_hive_name = matches!(
             upper_name.as_str(),
             "SYSTEM" | "SAM" | "NTUSER.DAT" | "SOFTWARE" | "SECURITY"
         );
         let is_evtx_name = entry.extension == "evtx";
-        if !is_hive_name && !is_evtx_name {
+
+        if (lower_path.starts_with("/users/") || lower_path.starts_with("/home/"))
+            && (lower_name == "history" || lower_name == "places.sqlite")
+            && entry.size >= 1024
+        {
+            browser_sqlite_candidates.push(idx);
+            continue;
+        }
+        if (lower_path.starts_with("/users/") || lower_path.starts_with("/home/"))
+            && lower_name == "bookmarks"
+        {
+            browser_bookmark_candidates.push(idx);
+            continue;
+        }
+        if entry.extension == "lnk" && entry.size >= 76 && entry.size <= 512 * 1024 {
+            lnk_candidates.push(idx);
+            continue;
+        }
+        if entry.extension == "pf"
+            && entry.size >= 128
+            && entry.size <= 4 * 1024 * 1024
+            && lower_path.contains("/prefetch/")
+        {
+            pf_candidates.push(idx);
+            continue;
+        }
+
+        if entry.size < 512 || (!is_hive_name && !is_evtx_name) {
+            continue;
+        }
+        if is_evtx_name {
+            evtx_candidates.push(idx);
             continue;
         }
 
@@ -424,9 +544,67 @@ fn inspect_registry_and_evtx(
         if bytes.starts_with(b"regf") {
             if let Ok(summary) = parse_registry_hive(&bytes, &entry.name) {
                 if let Some(tz) = summary.detected_timezone {
+                    artifacts.push(HostArtifactRecord {
+                        id: 0,
+                        os_family: "windows".to_string(),
+                        category: "WindowsHost".to_string(),
+                        subject: format!("{}:TimeZone", entry.name),
+                        detail: format!("{} ({})", tz.label, tz.source),
+                        timestamp_utc: None,
+                        source_path: entry.path.clone(),
+                        file_id: Some(entry.id),
+                    });
                     if upper_name == "SYSTEM" || detected_tz.is_none() {
                         detected_tz = Some(tz);
                     }
+                }
+                for usb in summary.usbstor_devices {
+                    artifacts.push(HostArtifactRecord {
+                        id: 0,
+                        os_family: "windows".to_string(),
+                        category: "WindowsUsb".to_string(),
+                        subject: format!("{} / {}", usb.device_class, usb.friendly_name),
+                        detail: format!("serial={} ({})", usb.serial_number, usb.friendly_name),
+                        timestamp_utc: if usb.last_write_utc == "-" {
+                            None
+                        } else {
+                            Some(usb.last_write_utc)
+                        },
+                        source_path: entry.path.clone(),
+                        file_id: Some(entry.id),
+                    });
+                }
+                for acct in summary.sam_accounts {
+                    artifacts.push(HostArtifactRecord {
+                        id: 0,
+                        os_family: "windows".to_string(),
+                        category: "WindowsUser".to_string(),
+                        subject: acct.username,
+                        detail: format!("RID={} logon_count={}", acct.rid, acct.logon_count),
+                        timestamp_utc: if acct.last_logon_utc == "-" {
+                            None
+                        } else {
+                            Some(acct.last_logon_utc)
+                        },
+                        source_path: entry.path.clone(),
+                        file_id: Some(entry.id),
+                    });
+                }
+                for ua in summary.userassist_entries {
+                    artifacts.push(HostArtifactRecord {
+                        id: 0,
+                        os_family: "windows".to_string(),
+                        category: "UserAssist".to_string(),
+                        subject: ua.decoded_name,
+                        detail: format!("run_count={} guid={}", ua.run_count, ua.guid),
+                        timestamp_utc: if ua.last_exec_utc == "-" {
+                            None
+                        } else {
+                            Some(ua.last_exec_utc)
+                        },
+                        source_path: entry.path.clone(),
+                        file_id: Some(entry.id),
+                    });
                 }
                 for mut ev in summary.timeline_events {
                     ev.file_id = Some(entry.id);
@@ -434,7 +612,23 @@ fn inspect_registry_and_evtx(
                     extra_events.push(ev);
                 }
             }
-        } else if bytes.starts_with(b"ElfFile\0") {
+        }
+    }
+
+    if large_disk && evtx_candidates.len() > 16 {
+        evtx_candidates.sort_by_key(|&idx| {
+            let lower = files[idx].name.to_ascii_lowercase();
+            (!is_priority_evtx_name(&lower), idx)
+        });
+        evtx_candidates.truncate(16);
+    }
+
+    for idx in evtx_candidates {
+        let entry = &files[idx];
+        let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) else {
+            continue;
+        };
+        if bytes.starts_with(b"ElfFile\0") {
             if let Ok(evs) = parse_evtx_bytes(&bytes) {
                 for mut ev in evs {
                     ev.file_id = Some(entry.id);
@@ -445,7 +639,264 @@ fn inspect_registry_and_evtx(
         }
     }
 
-    (detected_tz, extra_events)
+    for idx in browser_sqlite_candidates {
+        let entry = &files[idx];
+        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+            let parsed = parse_browser_history_sqlite(
+                &bytes,
+                &entry.path,
+                Some(entry.id),
+                Some(entry.partition_index),
+            );
+            artifacts.extend(parsed.artifacts);
+            extra_events.extend(parsed.timeline_events);
+        }
+    }
+
+    for idx in browser_bookmark_candidates {
+        let entry = &files[idx];
+        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+            let parsed = parse_chromium_bookmarks(
+                &bytes,
+                &entry.path,
+                Some(entry.id),
+                Some(entry.partition_index),
+            );
+            artifacts.extend(parsed.artifacts);
+            extra_events.extend(parsed.timeline_events);
+        }
+    }
+
+    if lnk_candidates.len() > 200 {
+        lnk_candidates.sort_by_key(|&idx| {
+            let lower = files[idx].path.to_ascii_lowercase();
+            let priority = if lower.contains("/recent/") {
+                0usize
+            } else if lower.contains("/desktop/") {
+                1
+            } else {
+                2
+            };
+            (priority, idx)
+        });
+        lnk_candidates.truncate(200);
+    }
+    for idx in lnk_candidates {
+        let entry = &files[idx];
+        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+            let (arts, evs) = parse_lnk_to_forensic_records(
+                &bytes,
+                &entry.path,
+                Some(entry.id),
+                Some(entry.partition_index),
+            );
+            artifacts.extend(arts);
+            extra_events.extend(evs);
+        }
+    }
+
+    pf_candidates.truncate(250);
+    for idx in pf_candidates {
+        let entry = &files[idx];
+        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+            let (arts, evs) = parse_prefetch_to_forensic_records(
+                &bytes,
+                &entry.path,
+                Some(entry.id),
+                Some(entry.partition_index),
+            );
+            artifacts.extend(arts);
+            extra_events.extend(evs);
+        }
+    }
+
+    let (linux_tz, linux_evs, linux_arts) = inspect_linux_artifacts(dev, files);
+    if detected_tz.is_none() {
+        detected_tz = linux_tz;
+    }
+    extra_events.extend(linux_evs);
+    artifacts.extend(linux_arts);
+
+    (detected_tz, extra_events, artifacts)
+}
+
+pub fn is_compressed_media_or_binary(entry: &ForensicFileEntry) -> bool {
+    let hdr = entry.header_hex_16.as_str();
+    let magic_media = hdr.starts_with("89 50 4E 47") // PNG
+        || hdr.starts_with("FF D8 FF") // JPEG
+        || hdr.starts_with("47 49 46 38") // GIF
+        || hdr.starts_with("42 4D") // BMP
+        || hdr.starts_with("52 49 46 46") // RIFF (WebP / AVI / WAV)
+        || hdr.starts_with("1F 8B") // GZIP
+        || hdr.starts_with("52 61 72 21") // RAR
+        || hdr.starts_with("37 7A BC AF"); // 7z
+    if magic_media {
+        return true;
+    }
+    let ext = entry.extension.trim_start_matches('.').to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "mp3"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "flv"
+            | "wav"
+            | "flac"
+            | "aac"
+            | "ogg"
+            | "m4a"
+            | "7z"
+            | "rar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+    )
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut pos = 0usize;
+    let limit = haystack.len() - needle.len();
+    while pos <= limit {
+        if let Some(rel) = haystack[pos..=limit].iter().position(|&b| b == first) {
+            let idx = pos + rel;
+            if haystack[idx..idx + needle.len()] == *needle {
+                return Some(idx);
+            }
+            pos = idx + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+pub(crate) fn locate_clue_offset_in_bytes(raw: &[u8], value: &str) -> u64 {
+    if raw.is_empty() || value.is_empty() {
+        return 0;
+    }
+    if let Some(idx) = find_subslice(raw, value.as_bytes()) {
+        return idx as u64;
+    }
+    let utf16le: Vec<u8> = value.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    if let Some(idx) = find_subslice(raw, &utf16le) {
+        return idx as u64;
+    }
+    0
+}
+
+fn resolve_entry_disk_offset(entry: &ForensicFileEntry, file_offset: u64) -> Option<u64> {
+    if let Ok(runs) = crate::types::decode_extents(&entry.extent_blob) {
+        for (logical, disk, len) in runs {
+            if disk != crate::types::SPARSE_EXTENT_DISK_OFFSET
+                && file_offset >= logical
+                && file_offset < logical.saturating_add(len)
+            {
+                return Some(disk.saturating_add(file_offset - logical));
+            }
+        }
+    }
+    entry
+        .first_sector
+        .map(|s| s.saturating_mul(512).saturating_add(file_offset))
+}
+
+fn is_container_candidate(entry: &ForensicFileEntry) -> bool {
+    entry.header_hex_16.starts_with("D0 CF 11 E0")
+        || entry.header_hex_16.starts_with("50 4B 03 04")
+        || matches!(
+            entry.extension.as_str(),
+            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "tmp"
+        )
+}
+
+pub fn is_placeholder_preview(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty()
+        || t.starts_with("(空文件，无字节内容)")
+        || t.starts_with("(未提取到")
+        || t.starts_with("[$I30 Slack]")
+}
+
+/// Resolves human-readable extracted text for `entry` (`searchable_text` -> live container/text
+/// extraction from block device -> clean `strings_preview`), suppressing placeholder strings.
+pub fn resolve_entry_extracted_text(
+    dev: Option<&dyn VirtualBlockDevice>,
+    entry: &ForensicFileEntry,
+) -> (String, bool) {
+    if !entry.searchable_text.trim().is_empty() && !is_placeholder_preview(&entry.searchable_text) {
+        return (entry.searchable_text.clone(), true);
+    }
+
+    let can_read = entry.size > 0
+        && entry.size <= MAX_DEEP_INSPECT_FILE_BYTES
+        && !entry.extent_blob.is_empty()
+        && entry.recoverability_state != "IndexSlack"
+        && entry.recoverability_state != "Overwritten";
+    let is_container_ext = is_container_candidate(entry);
+    if can_read && (is_container_ext || !is_compressed_media_or_binary(entry)) {
+        if let Some(d) = dev {
+            if let Ok(bytes) = read_entry_bytes_via_device(d, entry, 0, entry.size as usize) {
+                if is_container_ext {
+                    if let Ok(res) = scan_container_bytes(
+                        &bytes,
+                        &entry.name,
+                        &ZipBombLimits::default(),
+                        None,
+                    ) {
+                        let mut text = res.extracted_text;
+                        if !res.metadata.is_empty() {
+                            let meta_summary = res
+                                .metadata
+                                .iter()
+                                .map(|(k, v)| format!("{k}: {v}"))
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            if !meta_summary.is_empty() {
+                                if !text.is_empty() {
+                                    text.push('\n');
+                                }
+                                text.push_str(&meta_summary);
+                            }
+                        }
+                        if !text.trim().is_empty() {
+                            return (text, true);
+                        }
+                    }
+                }
+                let text = extract_searchable_text(&bytes);
+                if !text.trim().is_empty() && !is_placeholder_preview(&text) {
+                    return (text, true);
+                }
+            }
+        }
+    }
+
+    if !entry.strings_preview.trim().is_empty() && !is_placeholder_preview(&entry.strings_preview) {
+        return (entry.strings_preview.clone(), true);
+    }
+    (String::new(), false)
 }
 
 fn enrich_documents_and_collect_iocs(
@@ -462,17 +913,40 @@ fn enrich_documents_and_collect_iocs(
             .iocs
             .retain(|c| !(c.category == "URL" && is_noise_namespace_url(&c.value)));
 
-        let is_container_ext = matches!(
-            entry.extension.as_str(),
-            "doc" | "docx" | "xlsx" | "pptx" | "zip" | "tmp"
-        );
-        let is_large_text_candidate =
-            entry.size > 256 * 1024 && entry.size <= MAX_DEEP_INSPECT_FILE_BYTES;
+        let is_container_ext = is_container_candidate(entry);
+        let is_compressed_media = !is_container_ext && is_compressed_media_or_binary(entry);
+        let is_large_text_candidate = !is_compressed_media
+            && entry.size > 256 * 1024
+            && entry.size <= MAX_DEEP_INSPECT_FILE_BYTES;
         let can_read = entry.size > 0
             && entry.size <= MAX_DEEP_INSPECT_FILE_BYTES
             && !entry.extent_blob.is_empty()
             && entry.recoverability_state != "IndexSlack"
             && entry.recoverability_state != "Overwritten";
+        let mut cached_bytes: Option<Vec<u8>> = None;
+
+        if is_compressed_media && !entry.searchable_text.is_empty() {
+            let first_disk_off = entry.first_sector.map(|s| s.saturating_mul(512));
+            for mut hit in rules_engine.scan_bytes(
+                entry.searchable_text.as_bytes(),
+                Some(entry.id),
+                first_disk_off,
+            ) {
+                if hit.category == "URL" && is_noise_namespace_url(&hit.value) {
+                    continue;
+                }
+                merge_ioc_clue(&mut entry.iocs, hit.category.clone(), hit.value.clone());
+                hit.file_id = Some(entry.id);
+                if seen_file_ioc.insert((
+                    entry.id,
+                    hit.category.clone(),
+                    hit.value.clone(),
+                    hit.file_offset,
+                )) {
+                    all_iocs.push(hit);
+                }
+            }
+        }
 
         if can_read && (is_container_ext || is_large_text_candidate) {
             if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
@@ -485,19 +959,42 @@ fn enrich_documents_and_collect_iocs(
                         Some(rules_engine),
                     ) {
                         Ok(res) => {
+                            if !res.metadata.is_empty() {
+                                for (k, v) in res.metadata {
+                                    if !entry
+                                        .doc_metadata
+                                        .iter()
+                                        .any(|kv| kv.key == k && kv.value == v)
+                                    {
+                                        entry.doc_metadata.push(crate::types::KeyValuePair {
+                                            key: k,
+                                            value: v,
+                                        });
+                                    }
+                                }
+                            }
                             if !res.extracted_text.trim().is_empty() {
-                                if !entry.has_visible_strings
-                                    || matches!(
-                                        entry.extension.as_str(),
-                                        "docx" | "xlsx" | "pptx" | "zip"
-                                    )
-                                    || res.extracted_text.len() > entry.searchable_text.len()
-                                {
+                                entry.strings_preview =
+                                    truncate_utf8_prefix(&res.extracted_text, 4096);
+                                entry.has_visible_strings = true;
+                                entry.searchable_text = res.extracted_text;
+                            }
+                            if !entry.doc_metadata.is_empty() {
+                                let meta_summary = entry
+                                    .doc_metadata
+                                    .iter()
+                                    .map(|kv| format!("{}: {}", kv.key, kv.value))
+                                    .collect::<Vec<_>>()
+                                    .join(" | ");
+                                if !entry.searchable_text.is_empty() {
+                                    entry.searchable_text.push('\n');
+                                }
+                                entry.searchable_text.push_str(&meta_summary);
+                                if is_placeholder_preview(&entry.strings_preview) {
                                     entry.strings_preview =
-                                        truncate_utf8_prefix(&res.extracted_text, 4096);
+                                        truncate_utf8_prefix(&meta_summary, 4096);
                                     entry.has_visible_strings = true;
                                 }
-                                entry.searchable_text = res.extracted_text;
                             }
                             for clue in res.ioc_clues {
                                 merge_ioc_clue(&mut entry.iocs, clue.category, clue.value);
@@ -507,8 +1004,8 @@ fn enrich_documents_and_collect_iocs(
                                     continue;
                                 }
                                 hit.file_id = Some(entry.id);
-                                hit.disk_offset =
-                                    first_disk_off.map(|b| b.saturating_add(hit.file_offset));
+                                hit.disk_offset = resolve_entry_disk_offset(entry, hit.file_offset)
+                                    .or_else(|| first_disk_off.map(|b| b.saturating_add(hit.file_offset)));
                                 if seen_file_ioc.insert((
                                     entry.id,
                                     hit.category.clone(),
@@ -521,8 +1018,16 @@ fn enrich_documents_and_collect_iocs(
                         }
                         Err(_) => {
                             let full_text = extract_searchable_text(&bytes);
-                            if full_text.len() > entry.searchable_text.len() {
-                                entry.searchable_text = full_text;
+                            if !full_text.trim().is_empty() {
+                                if is_placeholder_preview(&entry.strings_preview)
+                                    || full_text.len() > entry.searchable_text.len()
+                                {
+                                    entry.strings_preview = truncate_utf8_prefix(&full_text, 4096);
+                                    entry.has_visible_strings = true;
+                                }
+                                if full_text.len() > entry.searchable_text.len() {
+                                    entry.searchable_text = full_text;
+                                }
                             }
                             for clue in extract_ioc_clues(&entry.searchable_text) {
                                 merge_ioc_clue(&mut entry.iocs, clue.category, clue.value);
@@ -567,6 +1072,7 @@ fn enrich_documents_and_collect_iocs(
                         }
                     }
                 }
+                cached_bytes = Some(bytes);
             }
         }
 
@@ -578,6 +1084,14 @@ fn enrich_documents_and_collect_iocs(
                     && h.value == clue.value
             });
             if !already {
+                if cached_bytes.is_none() && can_read {
+                    cached_bytes =
+                        read_entry_bytes_via_device(dev, entry, 0, entry.size as usize).ok();
+                }
+                let file_offset = cached_bytes
+                    .as_deref()
+                    .map(|raw| locate_clue_offset_in_bytes(raw, &clue.value))
+                    .unwrap_or(0);
                 all_iocs.push(IocHitRecord {
                     id: 0,
                     file_id: Some(entry.id),
@@ -586,8 +1100,8 @@ fn enrich_documents_and_collect_iocs(
                     value_sha256: sha256_hex_bytes(clue.value.as_bytes()),
                     scope: classify_clue_scope(&clue.category, &clue.value),
                     rule_id: None,
-                    file_offset: 0,
-                    disk_offset: entry.first_sector.map(|s| s.saturating_mul(512)),
+                    file_offset,
+                    disk_offset: resolve_entry_disk_offset(entry, file_offset),
                     validator_note: "extracted".to_string(),
                 });
             }
@@ -671,12 +1185,103 @@ fn append_volume_analysis_notes(
             value: format!("{timeline_count} 条事件 ({burst_count} 处 MAD 突发异常)"),
         });
     }
-    for (idx, note) in extra_notes.iter().take(4).enumerate() {
-        volume.struct_params.push(KeyValuePair {
-            key: format!("深度解析注记 #{}", idx + 1),
-            value: note.clone(),
-        });
+    let mut seen_notes = HashSet::new();
+    let mut note_idx = 0usize;
+    for note in extra_notes {
+        if seen_notes.insert(note.as_str()) {
+            note_idx += 1;
+            volume.struct_params.push(KeyValuePair {
+                key: format!("深度解析注记 #{note_idx}"),
+                value: note.clone(),
+            });
+            if note_idx >= 4 {
+                break;
+            }
+        }
     }
+}
+
+fn collect_fast_mode_user_iocs(
+    dev: &dyn VirtualBlockDevice,
+    files: &mut [ForensicFileEntry],
+    rules_engine: &RulesEngine,
+) -> Vec<IocHitRecord> {
+    const MAX_FAST_IOC_FILES: usize = 500;
+    const MAX_FAST_IOC_FILE_BYTES: u64 = 512 * 1024;
+
+    let mut candidates: Vec<(u8, usize)> = Vec::new();
+    for (idx, entry) in files.iter().enumerate() {
+        if entry.size == 0
+            || entry.size > MAX_FAST_IOC_FILE_BYTES
+            || entry.extent_blob.is_empty()
+            || entry.recoverability_state == "IndexSlack"
+            || entry.recoverability_state == "Overwritten"
+        {
+            continue;
+        }
+        let lower_name = entry.name.to_ascii_lowercase();
+        let lower_path = entry.path.to_ascii_lowercase();
+        let is_zone_ads = entry.is_ads && lower_name.ends_with(":zone.identifier");
+        let is_user_or_recycle =
+            lower_path.starts_with("/users/") || lower_path.contains("/$recycle.bin/");
+        let is_text_ext = matches!(
+            entry.extension.as_str(),
+            "txt" | "log" | "ps1" | "bat" | "cmd" | "url" | "ini" | "json" | "html" | "htm"
+                | "csv" | "reg"
+        );
+        if !is_zone_ads && !(is_user_or_recycle && is_text_ext) {
+            continue;
+        }
+        let tier = if is_zone_ads
+            || lower_path.contains("/$recycle.bin/")
+            || lower_path.contains("/powershell/")
+            || lower_path.contains("/desktop/")
+            || lower_path.contains("/documents/")
+            || lower_path.contains("/downloads/")
+        {
+            0u8
+        } else {
+            1u8
+        };
+        candidates.push((tier, idx));
+    }
+
+    candidates.sort_by_key(|&(tier, idx)| (tier, idx));
+    candidates.truncate(MAX_FAST_IOC_FILES);
+
+    let mut all_iocs: Vec<IocHitRecord> = Vec::new();
+    let mut seen_file_ioc: HashSet<(usize, String, String, u64)> = HashSet::new();
+
+    for (_, idx) in candidates {
+        let entry = &mut files[idx];
+        let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) else {
+            continue;
+        };
+        let first_disk_off = entry.first_sector.map(|s| s.saturating_mul(512));
+        for mut hit in rules_engine.scan_bytes(&bytes, Some(entry.id), first_disk_off) {
+            if hit.category == "URL" && is_noise_namespace_url(&hit.value) {
+                continue;
+            }
+            merge_ioc_clue(&mut entry.iocs, hit.category.clone(), hit.value.clone());
+            hit.file_id = Some(entry.id);
+            if hit.disk_offset.is_none() {
+                hit.disk_offset = resolve_entry_disk_offset(entry, hit.file_offset);
+            }
+            if seen_file_ioc.insert((
+                entry.id,
+                hit.category.clone(),
+                hit.value.clone(),
+                hit.file_offset,
+            )) {
+                all_iocs.push(hit);
+            }
+        }
+    }
+
+    for (idx, hit) in all_iocs.iter_mut().enumerate() {
+        hit.id = (idx + 1) as u64;
+    }
+    all_iocs
 }
 
 /// 端到端单趟装载并固定原始证据镜像的核心协调入口：
@@ -689,17 +1294,45 @@ pub fn load_and_analyze_evidence<F>(
     case_dir: &Path,
     evidence_path: &Path,
     override_dbr_sector: Option<u64>,
+    on_hash_progress: F,
+) -> Result<(VolumeAnalysis, Vec<ForensicFileEntry>), String>
+where
+    F: FnMut(u64, u64),
+{
+    load_and_analyze_evidence_cancellable(
+        case_dir,
+        evidence_path,
+        override_dbr_sector,
+        None,
+        on_hash_progress,
+    )
+}
+
+/// Cancellable variant of `load_and_analyze_evidence`. When `cancel` flips to `true`, aborts before case DB writes.
+pub fn load_and_analyze_evidence_cancellable<F>(
+    case_dir: &Path,
+    evidence_path: &Path,
+    override_dbr_sector: Option<u64>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_hash_progress: F,
 ) -> Result<(VolumeAnalysis, Vec<ForensicFileEntry>), String>
 where
     F: FnMut(u64, u64),
 {
-    let mut meta = load_case_meta(case_dir)?;
+    let check_cancel = || -> Result<(), String> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            Err("任务已由取证人员取消".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    let initial_meta = load_case_meta(case_dir)?;
 
     if let Err(err_msg) = check_physical_isolation(case_dir, evidence_path) {
         let _ = append_log(
             case_dir,
-            &meta.actor,
+            &initial_meta.actor,
             "ISOLATION_BLOCK",
             &evidence_path.to_string_lossy().replace('\\', "/"),
             AuditStatus::Blocked,
@@ -708,184 +1341,391 @@ where
     }
 
     let dev: Arc<dyn VirtualBlockDevice> = open_image_device(evidence_path)?;
-    let page_cache = Arc::new(SinglePassPageCache::new());
-    let rules_engine = Arc::new(RulesEngine::new_default());
-    let mut raw_stream_iocs: Vec<IocHitRecord> = Vec::new();
+    let paths = image_paths(dev.as_ref(), evidence_path);
+    for path in &paths {
+        check_physical_isolation(case_dir, path)?;
+    }
 
-    let pipeline_out = run_single_pass_pipeline(
-        Arc::clone(&dev),
-        Some(evidence_path),
-        &PipelineConfig::default(),
-        |frame| {
-            page_cache.ingest_frame(frame);
-            if raw_stream_iocs.len() < MAX_RAW_STREAM_IOCS {
-                let dedup = frame.deduplicator();
-                let mut hits =
-                    rules_engine.scan_bytes(&frame.data, None, Some(frame.buf_start_offset));
-                for hit in hits.drain(..) {
-                    let local_start = hit.file_offset as usize;
-                    let local_end = local_start.saturating_add(hit.value.len().max(1));
-                    if dedup.accepts_local_end(local_end) {
-                        raw_stream_iocs.push(hit);
-                        if raw_stream_iocs.len() >= MAX_RAW_STREAM_IOCS {
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        },
-        |done, total| on_hash_progress(done, total),
-    )?;
-
-    let hash_res = if let Some(ch) = pipeline_out.container_hash {
-        on_hash_progress(ch.total_bytes, ch.total_bytes);
-        ch
-    } else {
-        stream_hash_file(evidence_path, &mut |_, _| {})?
-    };
-
-    let cached_dev: Arc<dyn VirtualBlockDevice> =
-        Arc::new(SinglePassCachedDevice::new(Arc::clone(&dev), Arc::clone(&page_cache)));
-    let cached_stream = DeviceAsImageStream(Arc::clone(&cached_dev));
-
+    let is_large_disk =
+        dev.logical_size() >= LARGE_DISK_HASH_DEFER_THRESHOLD && override_dbr_sector.is_none();
     let tsk_status = probe_tsk_status();
-    let mut volume = probe_volume_with_candidates(
-        &cached_stream,
-        override_dbr_sector,
-        Some(pipeline_out.candidate_dbrs),
-        tsk_status,
-    )?;
-
-    let mut tz = TimezoneConfig::default();
-    let skip_hash_above = if cached_dev.logical_size() > LARGE_DISK_HASH_DEFER_THRESHOLD {
-        Some(LARGE_FILE_HASH_DEFER_BYTES)
+    let fast_volume_opt = if is_large_disk {
+        let raw_stream = DeviceAsImageStream(Arc::clone(&dev));
+        probe_volume_with_candidates(&raw_stream, None, Some(Vec::new()), tsk_status.clone()).ok()
     } else {
         None
     };
 
-    let mut fs_out: FsScanOutput = if override_dbr_sector.is_none() && volume.partitions.len() > 1 {
-        scan_all_partitions_with_tz(&cached_stream, &volume, &tz)?
-    } else {
-        let bpb = volume
-            .bpb
-            .as_ref()
-            .ok_or_else(|| "未获得有效 BPB 参数。".to_string())?;
-        let vol_start = if bpb.volume_start_sector > 0 {
-            bpb.volume_start_sector
-        } else {
-            bpb.dbr_sector
+    let used_fast_mount = fast_volume_opt.is_some();
+    let (
+        volume,
+        mut fs_out,
+        mut all_iocs,
+        carved_hits,
+        mut super_timeline,
+        host_artifacts,
+        hash_res,
+        parts,
+    ) = if let Some(mut volume) = fast_volume_opt {
+        on_hash_progress(5, 100);
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut total_part_bytes: u64 = 0;
+        for p in &paths {
+            let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            total_part_bytes = total_part_bytes.saturating_add(sz);
+            parts.push(crate::case_store::EvidencePart {
+                path: p.clone(),
+                size: sz,
+                sha256: "Pending".to_string(),
+            });
+        }
+        let hash_res = crate::hasher::HashResult {
+            sha256: "Pending".to_string(),
+            md5: dev
+                .container_info()
+                .e01_embedded_md5
+                .clone()
+                .unwrap_or_else(|| "Pending".to_string()),
+            blake3: "Pending".to_string(),
+            total_bytes: total_part_bytes,
         };
-        let part_idx = volume
-            .partitions
-            .iter()
-            .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
-            .map(|p| p.index)
-            .unwrap_or(0);
-        scan_partition_with_tz(&cached_stream, bpb, part_idx, &tz, skip_hash_above)?
+
+        let raw_stream = DeviceAsImageStream(Arc::clone(&dev));
+        let mut tz = TimezoneConfig::default();
+        let skip_fast = Some(0u64);
+
+        let mut fs_out: FsScanOutput = if volume.partitions.len() > 1 {
+            scan_all_partitions_with_options(&raw_stream, &volume, &tz, skip_fast)?
+        } else {
+            let bpb = volume
+                .bpb
+                .as_ref()
+                .ok_or_else(|| "未获得有效 BPB 参数。".to_string())?;
+            let vol_start = if bpb.volume_start_sector > 0 {
+                bpb.volume_start_sector
+            } else {
+                bpb.dbr_sector
+            };
+            let part_idx = volume
+                .partitions
+                .iter()
+                .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
+                .map(|p| p.index)
+                .unwrap_or(0);
+            scan_partition_with_tz(&raw_stream, bpb, part_idx, &tz, skip_fast)?
+        };
+        on_hash_progress(65, 100);
+
+        let (detected_reg_tz, mut parser_events, mut host_artifacts) =
+            inspect_os_artifacts(dev.as_ref(), &fs_out.files);
+        if let Some(reg_tz) = detected_reg_tz {
+            if reg_tz.utc_offset_seconds != tz.utc_offset_seconds
+                && has_fat_or_exfat_files(&fs_out.files)
+            {
+                tz = reg_tz;
+                fs_out = if volume.partitions.len() > 1 {
+                    scan_all_partitions_with_options(&raw_stream, &volume, &tz, skip_fast)?
+                } else {
+                    let bpb = volume
+                        .bpb
+                        .as_ref()
+                        .ok_or_else(|| "未获得有效 BPB 参数。".to_string())?;
+                    let vol_start = if bpb.volume_start_sector > 0 {
+                        bpb.volume_start_sector
+                    } else {
+                        bpb.dbr_sector
+                    };
+                    let part_idx = volume
+                        .partitions
+                        .iter()
+                        .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
+                        .map(|p| p.index)
+                        .unwrap_or(0);
+                    scan_partition_with_tz(&raw_stream, bpb, part_idx, &tz, skip_fast)?
+                };
+                let (_, refreshed_parser_evs, refreshed_artifacts) =
+                    inspect_os_artifacts(dev.as_ref(), &fs_out.files);
+                parser_events = refreshed_parser_evs;
+                host_artifacts = refreshed_artifacts;
+            } else {
+                tz = reg_tz;
+            }
+        }
+        on_hash_progress(75, 100);
+        check_cancel()?;
+
+        let rules_engine = RulesEngine::new_default();
+        let all_iocs =
+            collect_fast_mode_user_iocs(dev.as_ref(), &mut fs_out.files, &rules_engine);
+        let carved_hits: Vec<crate::types::CarvedHit> = Vec::new();
+
+        let mut extra_timeline = std::mem::take(&mut fs_out.deep_timeline);
+        extra_timeline.extend(parser_events);
+        extra_timeline.extend(collect_exif_timeline_events(&fs_out.files));
+        let super_timeline =
+            build_prioritized_super_timeline(&fs_out.files, &extra_timeline, &tz);
+        let bursts = detect_timeline_bursts(&super_timeline, 60);
+        let anomaly_bursts = bursts.iter().filter(|b| b.is_burst_anomaly).count();
+
+        append_volume_analysis_notes(
+            &mut volume,
+            &tz,
+            carved_hits.len(),
+            super_timeline.len(),
+            anomaly_bursts,
+            &fs_out.extra_notes,
+        );
+        volume.struct_params.push(KeyValuePair {
+            key: "整盘快速挂载模式".to_string(),
+            value: "大镜像 (>= 2 GiB) 已启用元数据结构优先扫描，单文件哈希/预览按需实时读取"
+                .to_string(),
+        });
+        on_hash_progress(85, 100);
+
+        (
+            volume,
+            fs_out,
+            all_iocs,
+            carved_hits,
+            super_timeline,
+            host_artifacts,
+            hash_res,
+            parts,
+        )
+    } else {
+        let page_cache = Arc::new(SinglePassPageCache::new());
+        let rules_engine = Arc::new(RulesEngine::new_default());
+        let mut raw_stream_iocs: Vec<IocHitRecord> = Vec::new();
+
+        let pipeline_out = run_single_pass_pipeline_cancellable(
+            Arc::clone(&dev),
+            Some(evidence_path),
+            &PipelineConfig::default(),
+            cancel,
+            |frame| {
+                page_cache.ingest_frame(frame);
+                if raw_stream_iocs.len() < MAX_RAW_STREAM_IOCS {
+                    let dedup = frame.deduplicator();
+                    let mut hits =
+                        rules_engine.scan_bytes(&frame.data, None, Some(frame.buf_start_offset));
+                    for hit in hits.drain(..) {
+                        let local_start = hit.file_offset as usize;
+                        let local_end = local_start.saturating_add(hit.value.len().max(1));
+                        if dedup.accepts_local_end(local_end) {
+                            raw_stream_iocs.push(hit);
+                            if raw_stream_iocs.len() >= MAX_RAW_STREAM_IOCS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+            |done, total| on_hash_progress(done, total),
+        )?;
+        check_cancel()?;
+
+        let (hash_res, parts) = if let Some(hash) =
+            pipeline_out.container_hash.filter(|_| paths.len() == 1)
+        {
+            on_hash_progress(hash.total_bytes, hash.total_bytes);
+            let part = crate::case_store::EvidencePart {
+                path: paths[0].clone(),
+                size: hash.total_bytes,
+                sha256: hash.sha256.clone(),
+            };
+            (hash, vec![part])
+        } else {
+            hash_parts_cancellable(&paths, cancel, &mut on_hash_progress)?
+        };
+        check_cancel()?;
+
+        let cached_dev: Arc<dyn VirtualBlockDevice> =
+            Arc::new(SinglePassCachedDevice::new(Arc::clone(&dev), Arc::clone(&page_cache)));
+        let cached_stream = DeviceAsImageStream(Arc::clone(&cached_dev));
+
+        let mut volume = probe_volume_with_candidates(
+            &cached_stream,
+            override_dbr_sector,
+            Some(pipeline_out.candidate_dbrs),
+            tsk_status,
+        )?;
+
+        let mut tz = TimezoneConfig::default();
+        let skip_hash_above = if cached_dev.logical_size() > LARGE_DISK_HASH_DEFER_THRESHOLD {
+            Some(LARGE_FILE_HASH_DEFER_BYTES)
+        } else {
+            None
+        };
+
+        let mut fs_out: FsScanOutput = if override_dbr_sector.is_none() && volume.partitions.len() > 1
+        {
+            scan_all_partitions_with_options(&cached_stream, &volume, &tz, skip_hash_above)?
+        } else {
+            let bpb = volume
+                .bpb
+                .as_ref()
+                .ok_or_else(|| "未获得有效 BPB 参数。".to_string())?;
+            let vol_start = if bpb.volume_start_sector > 0 {
+                bpb.volume_start_sector
+            } else {
+                bpb.dbr_sector
+            };
+            let part_idx = volume
+                .partitions
+                .iter()
+                .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
+                .map(|p| p.index)
+                .unwrap_or(0);
+            scan_partition_with_tz(&cached_stream, bpb, part_idx, &tz, skip_hash_above)?
+        };
+
+        // Inspect Registry Hives, EVTX, & Linux artifacts; if OS timezone differs, re-normalize FAT/exFAT
+        let (detected_reg_tz, mut parser_events, mut host_artifacts) =
+            inspect_os_artifacts(cached_dev.as_ref(), &fs_out.files);
+        if let Some(reg_tz) = detected_reg_tz {
+            if reg_tz.utc_offset_seconds != tz.utc_offset_seconds
+                && has_fat_or_exfat_files(&fs_out.files)
+            {
+                tz = reg_tz;
+                fs_out = if override_dbr_sector.is_none() && volume.partitions.len() > 1 {
+                    scan_all_partitions_with_options(&cached_stream, &volume, &tz, skip_hash_above)?
+                } else {
+                    let bpb = volume
+                        .bpb
+                        .as_ref()
+                        .ok_or_else(|| "未获得有效 BPB 参数。".to_string())?;
+                    let vol_start = if bpb.volume_start_sector > 0 {
+                        bpb.volume_start_sector
+                    } else {
+                        bpb.dbr_sector
+                    };
+                    let part_idx = volume
+                        .partitions
+                        .iter()
+                        .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
+                        .map(|p| p.index)
+                        .unwrap_or(0);
+                    scan_partition_with_tz(&cached_stream, bpb, part_idx, &tz, skip_hash_above)?
+                };
+                let (_, refreshed_parser_evs, refreshed_artifacts) =
+                    inspect_os_artifacts(cached_dev.as_ref(), &fs_out.files);
+                parser_events = refreshed_parser_evs;
+                host_artifacts = refreshed_artifacts;
+            } else {
+                tz = reg_tz;
+            }
+        }
+
+        if fs_out.files.is_empty() {
+            let orphan_cands = crate::sector_probe::scan_orphan_fat_tables(
+                &cached_stream,
+                &volume.candidate_dbrs,
+            );
+            let orphan_count = orphan_cands.len();
+            for c in orphan_cands {
+                if !volume.candidate_dbrs.iter().any(|x| x.sector == c.sector) {
+                    volume.candidate_dbrs.push(c);
+                }
+            }
+            volume.empty_volume_detected = true;
+            volume.has_boot_anomaly = true;
+            let orphan_hint = if orphan_count > 0 {
+                format!("（含 {orphan_count} 组孤儿 FAT32 虚拟重组候选）")
+            } else {
+                String::new()
+            };
+            let msg = format!(
+                "检测到引导扇区 #{} 下文件目录表为空（可能已被格式化清空），已扫描到 {} 个候选引导扇区{orphan_hint}，请尝试切换重定位。",
+                volume.active_dbr_sector,
+                volume.candidate_dbrs.len()
+            );
+            if volume.anomaly_message.is_empty() {
+                volume.anomaly_message = msg;
+            } else {
+                volume.anomaly_message.push(' ');
+                volume.anomaly_message.push_str(&msg);
+            }
+        }
+
+        check_cancel()?;
+        let all_iocs = enrich_documents_and_collect_iocs(
+            cached_dev.as_ref(),
+            &mut fs_out.files,
+            &rules_engine,
+            &raw_stream_iocs,
+        );
+
+        check_cancel()?;
+        let carved_hits = carver::carve_unallocated(cached_dev.as_ref(), &fs_out.alloc_map)?;
+
+        let mut extra_timeline = std::mem::take(&mut fs_out.deep_timeline);
+        extra_timeline.extend(parser_events);
+        extra_timeline.extend(collect_exif_timeline_events(&fs_out.files));
+        let super_timeline =
+            build_prioritized_super_timeline(&fs_out.files, &extra_timeline, &tz);
+        let bursts = detect_timeline_bursts(&super_timeline, 60);
+        let anomaly_bursts = bursts.iter().filter(|b| b.is_burst_anomaly).count();
+
+        append_volume_analysis_notes(
+            &mut volume,
+            &tz,
+            carved_hits.len(),
+            super_timeline.len(),
+            anomaly_bursts,
+            &fs_out.extra_notes,
+        );
+
+        (
+            volume,
+            fs_out,
+            all_iocs,
+            carved_hits,
+            super_timeline,
+            host_artifacts,
+            hash_res,
+            parts,
+        )
     };
 
-    // Inspect Registry Hives & EVTX streams; if SYSTEM\TimeZoneInformation\Bias differs, re-normalize FAT/exFAT
-    let (detected_reg_tz, mut parser_events) =
-        inspect_registry_and_evtx(cached_dev.as_ref(), &fs_out.files);
-    if let Some(reg_tz) = detected_reg_tz {
-        if reg_tz.utc_offset_seconds != tz.utc_offset_seconds {
-            tz = reg_tz;
-            fs_out = if override_dbr_sector.is_none() && volume.partitions.len() > 1 {
-                scan_all_partitions_with_tz(&cached_stream, &volume, &tz)?
-            } else {
-                let bpb = volume
-                    .bpb
-                    .as_ref()
-                    .ok_or_else(|| "未获得有效 BPB 参数。".to_string())?;
-                let vol_start = if bpb.volume_start_sector > 0 {
-                    bpb.volume_start_sector
-                } else {
-                    bpb.dbr_sector
-                };
-                let part_idx = volume
-                    .partitions
-                    .iter()
-                    .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
-                    .map(|p| p.index)
-                    .unwrap_or(0);
-                scan_partition_with_tz(&cached_stream, bpb, part_idx, &tz, skip_hash_above)?
-            };
-            let (_, refreshed_parser_evs) =
-                inspect_registry_and_evtx(cached_dev.as_ref(), &fs_out.files);
-            parser_events = refreshed_parser_evs;
-        } else {
-            tz = reg_tz;
-        }
-    }
-
-    if fs_out.files.is_empty() {
-        volume.empty_volume_detected = true;
-        volume.has_boot_anomaly = true;
-        let msg = format!(
-            "检测到引导扇区 #{} 下文件目录表为空（可能已被格式化清空），已扫描到 {} 个候选引导扇区，请尝试切换重定位。",
-            volume.active_dbr_sector,
-            volume.candidate_dbrs.len()
-        );
-        if volume.anomaly_message.is_empty() {
-            volume.anomaly_message = msg;
-        } else {
-            volume.anomaly_message.push(' ');
-            volume.anomaly_message.push_str(&msg);
-        }
-    }
-
-    let all_iocs = enrich_documents_and_collect_iocs(
-        cached_dev.as_ref(),
-        &mut fs_out.files,
-        &rules_engine,
-        &raw_stream_iocs,
-    );
-
-    let carved_hits = carver::carve_unallocated(cached_dev.as_ref(), &fs_out.alloc_map)?;
-
-    let mut extra_timeline = fs_out.deep_timeline;
-    extra_timeline.extend(parser_events);
-    extra_timeline.extend(collect_exif_timeline_events(&fs_out.files));
-    let super_timeline = build_super_timeline(&fs_out.files, &extra_timeline, &tz);
-    let bursts = detect_timeline_bursts(&super_timeline, 60);
-    let anomaly_bursts = bursts.iter().filter(|b| b.is_burst_anomaly).count();
-
-    append_volume_analysis_notes(
-        &mut volume,
-        &tz,
-        carved_hits.len(),
-        super_timeline.len(),
-        anomaly_bursts,
-        &fs_out.extra_notes,
-    );
-
+    check_cancel()?;
     let norm_ev_path = crate::case_store::normalize_existing_path(evidence_path)
         .to_string_lossy()
         .replace('\\', "/");
 
+    let _guard = lock_case(case_dir)?;
+    let previous = load_case_meta(case_dir)?;
+    check_snapshot_binding(&initial_meta, &previous)?;
+    let mut meta = previous.clone();
     meta.source_image = Some(SourceEvidenceMeta {
         path: norm_ev_path.clone(),
         container_format: volume.container.format_name.clone(),
         total_bytes: hash_res.total_bytes,
         initial_sha256: hash_res.sha256.clone(),
         initial_md5: hash_res.md5,
+        parts,
+        verification_error: None,
         verified_sha256: None,
         verified_at_utc: None,
         verify_passed: None,
+        expected_hash: None,
+        expected_hash_match: None,
     });
     meta.active_dbr_sector = Some(volume.active_dbr_sector);
-    save_case_meta(case_dir, &meta)?;
 
     let store = CaseSqliteStore::open_or_create(case_dir)?;
-    store.replace_case_index(
+    store.publish_index(
         volume.active_dbr_sector,
         &volume,
-        &fs_out.files,
-        &all_iocs,
+        &mut fs_out.files,
+        &mut all_iocs,
         &carved_hits,
-        &super_timeline,
+        &mut super_timeline,
+        Some(&previous),
+        Some(&meta),
     )?;
+    store.save_host_artifacts(&host_artifacts)?;
+    write_meta_mirror(case_dir, &meta)?;
 
     append_log(
         case_dir,
@@ -910,8 +1750,26 @@ where
             AuditStatus::Warn,
         )?;
     }
+    if used_fast_mount {
+        on_hash_progress(100, 100);
+    }
 
     Ok((volume, fs_out.files))
+}
+
+fn check_snapshot_binding(
+    before: &case_store::CaseMeta,
+    after: &case_store::CaseMeta,
+) -> Result<(), String> {
+    let binding = |meta: &case_store::CaseMeta| {
+        meta.source_image
+            .as_ref()
+            .map(|s| (s.path.clone(), s.initial_sha256.clone()))
+    };
+    if binding(before) != binding(after) || before.active_dbr_sector != after.active_dbr_sector {
+        return Err("案件镜像或卷已切换，请重新执行操作".into());
+    }
+    Ok(())
 }
 
 /// 在内存中切换虚拟引导扇区起点（DBR 重定位），复用已缓存候选列表与 SQLite WAL 索引，不重扫整盘、不修改原始证据任意字节。
@@ -919,8 +1777,8 @@ pub fn relocate_virtual_dbr(
     case_dir: &Path,
     new_dbr_sector: u64,
 ) -> Result<(VolumeAnalysis, Vec<ForensicFileEntry>), String> {
-    let mut meta = load_case_meta(case_dir)?;
-    let src = meta
+    let initial_meta = load_case_meta(case_dir)?;
+    let src = initial_meta
         .source_image
         .as_ref()
         .ok_or_else(|| "当前案件尚未绑定只读原始证据镜像。".to_string())?;
@@ -929,7 +1787,7 @@ pub fn relocate_virtual_dbr(
     if let Err(err_msg) = check_physical_isolation(case_dir, ev_path) {
         let _ = append_log(
             case_dir,
-            &meta.actor,
+            &initial_meta.actor,
             "ISOLATION_BLOCK",
             &src.path,
             AuditStatus::Blocked,
@@ -941,7 +1799,7 @@ pub fn relocate_virtual_dbr(
     let cached_cands = store
         .load_volume_state()?
         .map(|(_, _, v)| v.candidate_dbrs);
-    let existing_carved = store.query_carved_hits(0, 5000).unwrap_or_default();
+    let existing_carved = store.query_carved_hits(0, usize::MAX)?;
 
     let dev = open_image_device(ev_path)?;
     let stream = DeviceAsImageStream(Arc::clone(&dev));
@@ -971,38 +1829,48 @@ pub fn relocate_virtual_dbr(
         .unwrap_or(0);
 
     let mut tz = TimezoneConfig::default();
-    let skip_hash_above = if dev.logical_size() > LARGE_DISK_HASH_DEFER_THRESHOLD {
-        Some(LARGE_FILE_HASH_DEFER_BYTES)
+    let is_large_disk = dev.logical_size() >= LARGE_DISK_HASH_DEFER_THRESHOLD;
+    let skip_hash_above = if is_large_disk {
+        Some(0u64)
     } else {
         None
     };
 
     let mut fs_out = scan_partition_with_tz(&stream, &bpb, part_idx, &tz, skip_hash_above)?;
-    let (detected_reg_tz, mut parser_events) =
-        inspect_registry_and_evtx(dev.as_ref(), &fs_out.files);
+    let (detected_reg_tz, mut parser_events, mut host_artifacts) =
+        inspect_os_artifacts(dev.as_ref(), &fs_out.files);
     if let Some(reg_tz) = detected_reg_tz {
-        if reg_tz.utc_offset_seconds != tz.utc_offset_seconds {
+        if reg_tz.utc_offset_seconds != tz.utc_offset_seconds
+            && has_fat_or_exfat_files(&fs_out.files)
+        {
             tz = reg_tz;
             fs_out = scan_partition_with_tz(&stream, &bpb, part_idx, &tz, skip_hash_above)?;
-            let (_, refreshed) = inspect_registry_and_evtx(dev.as_ref(), &fs_out.files);
+            let (_, refreshed, refreshed_arts) =
+                inspect_os_artifacts(dev.as_ref(), &fs_out.files);
             parser_events = refreshed;
+            host_artifacts = refreshed_arts;
         } else {
             tz = reg_tz;
         }
     }
 
-    let rules_engine = RulesEngine::new_default();
-    let all_iocs = enrich_documents_and_collect_iocs(
-        dev.as_ref(),
-        &mut fs_out.files,
-        &rules_engine,
-        &[],
-    );
+    let mut all_iocs = if is_large_disk {
+        Vec::new()
+    } else {
+        let rules_engine = RulesEngine::new_default();
+        enrich_documents_and_collect_iocs(
+            dev.as_ref(),
+            &mut fs_out.files,
+            &rules_engine,
+            &[],
+        )
+    };
 
     let mut extra_timeline = fs_out.deep_timeline;
     extra_timeline.extend(parser_events);
     extra_timeline.extend(collect_exif_timeline_events(&fs_out.files));
-    let super_timeline = build_super_timeline(&fs_out.files, &extra_timeline, &tz);
+    let mut super_timeline =
+        build_prioritized_super_timeline(&fs_out.files, &extra_timeline, &tz);
     let bursts = detect_timeline_bursts(&super_timeline, 60);
     let anomaly_bursts = bursts.iter().filter(|b| b.is_burst_anomaly).count();
 
@@ -1045,16 +1913,23 @@ pub fn relocate_virtual_dbr(
         }
     }
 
+    let _guard = lock_case(case_dir)?;
+    let previous = load_case_meta(case_dir)?;
+    check_snapshot_binding(&initial_meta, &previous)?;
+    let mut meta = previous.clone();
     meta.active_dbr_sector = Some(new_dbr_sector);
-    save_case_meta(case_dir, &meta)?;
-    store.replace_case_index(
+    store.publish_index(
         new_dbr_sector,
         &volume,
-        &fs_out.files,
-        &all_iocs,
+        &mut fs_out.files,
+        &mut all_iocs,
         &existing_carved,
-        &super_timeline,
+        &mut super_timeline,
+        Some(&previous),
+        Some(&meta),
     )?;
+    store.save_host_artifacts(&host_artifacts)?;
+    write_meta_mirror(case_dir, &meta)?;
 
     append_log(
         case_dir,
@@ -1068,6 +1943,253 @@ pub fn relocate_virtual_dbr(
     )?;
 
     Ok((volume, fs_out.files))
+}
+
+/// Compares a user-supplied known MD5 (32 hex) or SHA-256 (64 hex) against the bound evidence
+/// image of `case_dir`, persists the verdict on `SourceEvidenceMeta`, and writes an audit record.
+pub fn verify_case_expected_hash(
+    case_dir: &Path,
+    expected_hash: &str,
+) -> Result<(&'static str, bool, String), String> {
+    let meta = load_case_meta(case_dir)?;
+    let src = meta
+        .source_image
+        .as_ref()
+        .ok_or_else(|| "当前案件尚未装载原始证据镜像。".to_string())?;
+    let cleaned: String = expected_hash
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != ':')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.len() == 64 && src.initial_sha256 == "Pending" {
+        return Err("当前大镜像采用快速挂载模式（整盘 SHA-256 延迟计算），暂不可直接比对 SHA-256；可比对 E01 内嵌 MD5 或先执行整盘校验。".to_string());
+    }
+    if cleaned.len() == 32 && src.initial_md5 == "Pending" {
+        return Err("当前大镜像采用快速挂载模式（整盘 MD5 延迟计算），暂不可直接比对 MD5；请先执行整盘校验。".to_string());
+    }
+    let (algo, matched) =
+        crate::case_store::check_expected_hash(expected_hash, &src.initial_md5, &src.initial_sha256)?;
+    let observed = if algo == "MD5" {
+        src.initial_md5.clone()
+    } else {
+        src.initial_sha256.clone()
+    };
+    crate::case_store::update_source_meta(case_dir, src, |m| {
+        if let Some(s) = m.source_image.as_mut() {
+            s.expected_hash = Some(format!("{algo}:{cleaned}"));
+            s.expected_hash_match = Some(matched);
+        }
+    })?;
+    let detail = format!("expected {algo}={cleaned} vs actual={observed} => match={matched}");
+    let _ = append_log(
+        case_dir,
+        &meta.actor,
+        if matched {
+            "EXPECTED_HASH_MATCH"
+        } else {
+            "EXPECTED_HASH_MISMATCH"
+        },
+        &detail,
+        if matched {
+            AuditStatus::Success
+        } else {
+            AuditStatus::Warn
+        },
+    );
+    Ok((algo, matched, observed))
+}
+
+/// Streams indexed case files in bounded keyset-cursor batches and scans them in parallel across
+/// CPU cores using `engine`, checking both indexed `strings_preview` snippets and on-disk byte
+/// windows (`<= 256 KiB`), without the old 5,000-file truncation or empty `searchable_text` bug.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_case_files_with_rules<F>(
+    case_dir: &Path,
+    engine: &RulesEngine,
+    dev: Option<&dyn VirtualBlockDevice>,
+    custom_only: bool,
+    has_yara_rules: bool,
+    max_files: Option<usize>,
+    max_matches: usize,
+    on_progress: F,
+) -> Result<(usize, Vec<IocHitRecord>), String>
+where
+    F: FnMut(usize, usize),
+{
+    scan_case_files_with_rules_cancellable(
+        case_dir,
+        engine,
+        dev,
+        custom_only,
+        has_yara_rules,
+        max_files,
+        max_matches,
+        None,
+        on_progress,
+    )
+}
+
+/// Cancellable variant of `scan_case_files_with_rules`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_case_files_with_rules_cancellable<F>(
+    case_dir: &Path,
+    engine: &RulesEngine,
+    dev: Option<&dyn VirtualBlockDevice>,
+    custom_only: bool,
+    has_yara_rules: bool,
+    max_files: Option<usize>,
+    max_matches: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> Result<(usize, Vec<IocHitRecord>), String>
+where
+    F: FnMut(usize, usize),
+{
+    let conn = crate::case_sqlite::open_read_connection_at(case_dir)?;
+    let total_files = query_files_count_on_conn(&conn, &FileQueryFilter::default()).unwrap_or(0);
+    let target_total = max_files.map(|m| m.min(total_files)).unwrap_or(total_files);
+    let bundle = engine.snapshot();
+    let workers = std::thread::available_parallelism()
+        .map(|p| p.get().min(8))
+        .unwrap_or(1);
+
+    let mut after_id: Option<usize> = None;
+    let mut scanned = 0usize;
+    let mut matched: Vec<IocHitRecord> = Vec::new();
+    const SCAN_BATCH_ROWS: usize = 512;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("任务已由取证人员取消".to_string());
+        }
+        if matched.len() >= max_matches {
+            break;
+        }
+        let remaining = match max_files {
+            Some(cap) => {
+                if scanned >= cap {
+                    break;
+                }
+                (cap - scanned).min(SCAN_BATCH_ROWS)
+            }
+            None => SCAN_BATCH_ROWS,
+        };
+        let (batch, has_more) = crate::case_sqlite::query_files_cursor_on_conn(
+            &conn,
+            &FileQueryFilter::default(),
+            after_id,
+            None,
+            remaining,
+        )?;
+        if batch.is_empty() {
+            break;
+        }
+        after_id = batch.last().map(|f| f.id);
+        let batch_len = batch.len();
+
+        let scan_one = |entry: &ForensicFileEntry| -> Vec<IocHitRecord> {
+            let base_off = entry.first_sector.map(|s| s.saturating_mul(512));
+            let (text_src, _) = resolve_entry_extracted_text(dev, entry);
+            let mut file_hits = if !text_src.is_empty() {
+                bundle.scan_bytes_with_context(text_src.as_bytes(), Some(entry.id), base_off)
+            } else {
+                Vec::new()
+            };
+            let skip_raw_media = !has_yara_rules && is_compressed_media_or_binary(entry);
+            if file_hits.is_empty()
+                && !skip_raw_media
+                && entry.size > 0
+                && entry.size <= 256 * 1024
+                && !entry.extent_blob.is_empty()
+            {
+                if let Some(d) = dev {
+                    if let Ok(raw) = crate::case_sqlite::read_entry_window(
+                        d,
+                        entry,
+                        0,
+                        entry.size as usize,
+                    ) {
+                        file_hits = bundle.scan_bytes_with_context(&raw, Some(entry.id), base_off);
+                    }
+                }
+            }
+            if custom_only {
+                file_hits.retain(|h| {
+                    h.rule_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("toml.") || id.starts_with("yara."))
+                });
+            }
+            for hit in &mut file_hits {
+                hit.file_id = Some(entry.id);
+            }
+            file_hits
+        };
+
+        let batch_hits: Vec<Vec<IocHitRecord>> = if batch.len() >= 32 && workers > 1 {
+            let chunk_sz = batch.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for sub in batch.chunks(chunk_sz) {
+                    handles.push(s.spawn(move || {
+                        let mut out = Vec::new();
+                        for entry in sub {
+                            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                                break;
+                            }
+                            let hits = scan_one(entry);
+                            if !hits.is_empty() {
+                                out.push(hits);
+                            }
+                        }
+                        out
+                    }));
+                }
+                let mut flat = Vec::new();
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        flat.extend(part);
+                    }
+                }
+                flat
+            })
+        } else {
+            let mut out = Vec::new();
+            for entry in &batch {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    break;
+                }
+                let hits = scan_one(entry);
+                if !hits.is_empty() {
+                    out.push(hits);
+                }
+            }
+            out
+        };
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("任务已由取证人员取消".to_string());
+        }
+
+        for hits in batch_hits {
+            for hit in hits {
+                matched.push(hit);
+                if matched.len() >= max_matches {
+                    break;
+                }
+            }
+            if matched.len() >= max_matches {
+                break;
+            }
+        }
+
+        scanned += batch_len;
+        on_progress(scanned, target_total.max(scanned));
+        if !has_more {
+            break;
+        }
+    }
+
+    Ok((scanned, matched))
 }
 
 /// Out-of-core paged SQLite file-list index with 128-row pages, 24-page LRU cache (`<= 3,072` rows),
@@ -1149,6 +2271,10 @@ impl PagedSqliteIndex {
 
     pub fn row_count(&self) -> usize {
         self.total_rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn current_sort_by(&self) -> FileSortBy {
+        self.filter.lock().unwrap().sort_by
     }
 
     pub fn cached_page_count(&self) -> usize {
@@ -1252,5 +2378,81 @@ impl PagedSqliteIndex {
         let item = rows.get(in_page).cloned();
         self.pages.lock().unwrap().put(page_idx, rows);
         item
+    }
+}
+
+
+#[cfg(test)]
+pub(crate) fn assert_pure_volume_import(data: &[u8], fs_kind: &str, expected: usize) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("disk.img");
+    std::fs::write(&path, data).unwrap();
+    let meta = case_store::create_case(tmp.path(), "volume", "tester").unwrap();
+    let dir = Path::new(&meta.case_dir);
+    let (vol, files) = load_and_analyze_evidence(dir, &path, None, |_, _| {}).unwrap();
+    assert_eq!(vol.bpb.unwrap().fs_kind, fs_kind);
+    assert!(!vol.has_boot_anomaly);
+    assert_eq!(files.len(), expected);
+    assert_eq!(
+        CaseSqliteStore::open_or_create(dir)
+            .unwrap()
+            .query_files_count(&FileQueryFilter::default())
+            .unwrap(),
+        expected
+    );
+}
+
+#[cfg(test)]
+mod ioc_filter_tests {
+    use super::*;
+
+    #[test]
+    fn large_png_skips_raw_idat_ioc_noise_but_keeps_metadata_iocs() {
+        let mut raw_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        raw_png.resize(300 * 1024, 0x00);
+        // Embed fake IPv6 stubs and an IPv4 inside raw compressed IDAT region (> 256 KB)
+        let noise = b" 98:: ::ce ::99 198.51.100.77 ";
+        raw_png[1024..1024 + noise.len()].copy_from_slice(noise);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let img_path = tmp.path().join("png_disk.img");
+        std::fs::write(&img_path, &raw_png).unwrap();
+        let dev = crate::block_dev::open_image_device(&img_path).unwrap();
+
+        let mut png_noise_only = ForensicFileEntry::default();
+        png_noise_only.id = 1;
+        png_noise_only.name = "00000-916266754.png".to_string();
+        png_noise_only.path = "/00000-916266754.png".to_string();
+        png_noise_only.extension = "png".to_string();
+        png_noise_only.size = raw_png.len() as u64;
+        png_noise_only.header_hex_16 = "89 50 4E 47 0D 0A 1A 0A 00 00 00 0D 49 48 44 52".to_string();
+        png_noise_only.extent_blob =
+            crate::types::encode_extents(&[(0, 0, raw_png.len() as u64)]);
+        png_noise_only.first_sector = Some(0);
+        png_noise_only.searchable_text = String::new();
+
+        let mut png_with_meta_ioc = png_noise_only.clone();
+        png_with_meta_ioc.id = 2;
+        png_with_meta_ioc.name = "meta.png".to_string();
+        png_with_meta_ioc.path = "/meta.png".to_string();
+        png_with_meta_ioc.searchable_text = "Comment: c2=2001:db8::1".to_string();
+
+        let mut files = vec![png_noise_only, png_with_meta_ioc];
+        let engine = RulesEngine::new_default();
+        let all_iocs = enrich_documents_and_collect_iocs(dev.as_ref(), &mut files, &engine, &[]);
+
+        assert!(
+            files[0].iocs.is_empty(),
+            "large PNG without metadata IOCs must not pick up raw IDAT noise: {:?}",
+            files[0].iocs
+        );
+        assert!(
+            files[1]
+                .iocs
+                .iter()
+                .any(|c| c.category == "IP" && c.value == "2001:db8::1"),
+            "PNG with real metadata IOC must retain it: {:?}",
+            files[1].iocs
+        );
+        assert!(all_iocs.iter().all(|h| h.file_id != Some(1)));
     }
 }

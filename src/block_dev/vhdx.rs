@@ -670,7 +670,7 @@ impl VirtualBlockDevice for VhdxBlockDevice {
                         &mut buf[done..done + chunk_len],
                     )?;
                     if n < chunk_len {
-                        buf[done + n..done + chunk_len].fill(0);
+                        return Err("VHDX 已分配区提前结束".into());
                     }
                     done += chunk_len;
                 }

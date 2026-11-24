@@ -1,0 +1,3343 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import {
+    LightInput,
+    PrimaryButton,
+    SecondaryButton,
+    FilterPill,
+    ToggleButton,
+    LightProgressBar,
+    VerticalSplitter,
+    McpHexCompareUiRow,
+    StructuredHexView,
+} from "theme_widgets.slint";
+
+export struct McpTraceRowItem {
+    call-id: int,
+    time: string,
+    phase-idx: int,
+    phase-label: string,
+    direction-title: string,
+    tool-name: string,
+    context-text: string,
+    result-summary: string,
+    duration-text: string,
+    status-code: int, // 0: running, 1: ok, 2: blocked, 3: error
+    status-label: string,
+    actor: string,
+    args-summary: string,
+    client-intent: string,
+    payload-badge: string,
+    retry-badge: string,
+    target-case-id: string,
+    target-file-id: int,
+    target-sector: int,
+    is-mutating: bool,
+}
+
+export struct McpSearchHitUiItem {
+    hit-index: int,
+    offset-hex: string,
+    sector-text: string,
+    snippet: string,
+}
+
+export struct McpAnomalyUiBadge {
+    label: string,
+    severity: int, // 0: ok, 1: warn, 2: critical
+}
+
+export struct McpVolPartUiRow {
+    index-label: string,
+    start-sector: string,
+    end-sector: string,
+    sector-count: string,
+    fs-type: string,
+    status-label: string,
+    is-anomaly: bool,
+}
+
+export struct McpKvUiRow {
+    key: string,
+    value: string,
+    extra: string,
+    is-anomaly: bool,
+}
+
+export struct McpJsonLineUiRow {
+    line-no: int,
+    indent: string,
+    fold-path: string,
+    is-foldable: bool,
+    is-folded: bool,
+    text: string,
+}
+
+export struct McpDlpHitUiRow {
+    rule-name: string,
+    mask-count-text: string,
+    diff-sample: string,
+}
+
+export struct McpFindingCardUiItem {
+    card-id: int, // >0: findings_ledger.id, <0: 系统里程碑
+    is-milestone: bool,
+    milestone-kind: int, // 0: AI 线索, 1: 卷异常里程碑, 2: 沙箱导出副本里程碑
+    milestone-index: int,
+    title: string,
+    phase-label: string,
+    category-label: string,
+    anchor-text: string,
+    raw-excerpt: string,
+    reasoning: string,
+    status-code: int, // 0: 待核验, 1: 已验真, 2: 已排除, 3: 系统固化
+    status-label: string,
+    meta-text: string,
+}
+
+export struct McpCaseChipUiItem {
+    case-id: string,
+    label: string,
+    is-active: bool,
+    is-fixed: bool,
+}
+
+export struct McpAssetPartUiItem {
+    part-label: string,
+    range-text: string,
+    size-text: string,
+    fs-type: string,
+    is-anomaly: bool,
+}
+
+export struct McpToolCatalogUiItem {
+    tool-idx: int,
+    group-header: string,
+    phase-code: string,
+    phase-label: string,
+    tool-name: string,
+    tool-title: string,
+    short-desc: string,
+    is-mutating: bool,
+    perm-label: string,
+}
+
+export struct McpInspectorState {
+    client-intent: string,
+    payload-badge: string,
+    retry-badge: string,
+    preview-kind: int, // 0: General, 1: SearchHits, 2: VolumeProps, 3: SandboxExport
+    vol-anomaly-note: string,
+    export-abs-path: string,
+    export-rel-path: string,
+    export-size-text: string,
+    export-sha256: string,
+    export-source-desc: string,
+    export-verify-note: string,
+    req-json-raw: string,
+    resp-json-raw: string,
+    req-meta-label: string,
+    resp-meta-label: string,
+    readonly-badge: string,
+    readonly-detail: string,
+    readonly-is-alert: bool,
+    redaction-policy: string,
+    dlp-total-masks: int,
+    dlp-summary: string,
+    prompt-badge: string,
+    prompt-detail: string,
+    prompt-is-warn: bool,
+    has-custody: bool,
+    source-image-sha256: string,
+    artifact-label: string,
+    artifact-sha256: string,
+    audit-seq-label: string,
+    audit-entry-hash: string,
+    audit-prev-hash: string,
+}
+
+component MiniButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 22px;
+    border-radius: 4px;
+    background: root.active ? #DFF5F2 : (ta.pressed ? #E2E8F0 : (ta.has-hover ? #F1F5F9 : #FFFFFF));
+    border-width: 1px;
+    border-color: root.active ? #0F766E : #CBD5E1;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: root.active ? 700 : 500;
+            color: root.active ? #0A4F4A : #334155;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component MainViewTabButton inherits Rectangle {
+    in property <string> label;
+    in property <int> badge-count: 0;
+    in property <bool> show-badge: true;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    background: root.active ? #FFFFFF : (mvt-ta.has-hover ? #F1F5F9 : transparent);
+
+    mvt-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: root.active ? 700 : 600;
+            color: root.active ? #0A4F4A : #475569;
+            vertical-alignment: center;
+        }
+        if root.show-badge : Rectangle {
+            y: 9px;
+            height: 18px;
+            min-width: 22px;
+            border-radius: 9px;
+            background: root.active ? #DFF5F2 : #E2E8F0;
+            border-width: 1px;
+            border-color: root.active ? #99F6E4 : #CBD5E1;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: "" + root.badge-count;
+                    font-family: "Consolas";
+                    font-size: 10.5px;
+                    font-weight: 700;
+                    color: root.active ? #0A4F4A : #475569;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if root.active : Rectangle {
+        x: 0px;
+        y: parent.height - 2px;
+        width: 100%;
+        height: 2px;
+        background: #0F766E;
+    }
+}
+
+component ManualJsonEditor inherits Rectangle {
+    in-out property <string> text;
+    in property <bool> enabled: true;
+
+    background: root.enabled ? #FFFFFF : #F1F5F9;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: ti.has-focus ? #0F766E : #CBD5E1;
+    clip: true;
+
+    TouchArea {
+        clicked => { ti.focus(); }
+    }
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.visible-width;
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.visible-width;
+            alignment: start;
+            padding: 8px;
+            ti := TextInput {
+                width: 100%;
+                min-height: 76px;
+                text <=> root.text;
+                enabled: root.enabled;
+                single-line: false;
+                wrap: char-wrap;
+                font-family: "Consolas";
+                font-size: 12px;
+                color: #0F172A;
+                selection-background-color: #DFF5F2;
+                selection-foreground-color: #0A4F4A;
+            }
+        }
+    }
+}
+
+component PhaseNode inherits Rectangle {
+    in property <string> num-text;
+    in property <string> title-text;
+    in property <int> count: 0;
+    in property <string> caption-text: "";
+    in property <bool> is-current: false;
+    callback clicked();
+
+    height: 54px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    border-width: 1px;
+    background: root.is-current ? #0F766E : (root.count > 0 ? #DFF5F2 : (phase-ta.has-hover ? #F1F5F9 : #F8FAFC));
+    border-color: root.is-current ? #0F766E : (root.count > 0 ? #99F6E4 : #E2E8F0);
+
+    phase-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 3px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.num-text + " " + root.title-text;
+                horizontal-stretch: 1;
+                font-size: 12px;
+                font-weight: 700;
+                color: root.is-current ? #FFFFFF : (root.count > 0 ? #0A4F4A : #475569);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.count > 0 : Rectangle {
+                height: 18px;
+                min-width: 28px;
+                border-radius: 9px;
+                background: root.is-current ? #0A4F4A : #FFFFFF;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: "×" + root.count;
+                        font-family: "Consolas";
+                        font-size: 10.5px;
+                        font-weight: 700;
+                        color: root.is-current ? #FFFFFF : #0F766E;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: root.caption-text != "" ? root.caption-text : (root.is-current ? "当前方向" : (root.count > 0 ? "已途经" : "待进入"));
+            font-size: 11px;
+            color: root.is-current ? #CCFBF1 : (root.count > 0 ? #0F766E : #94A3B8);
+            overflow: elide;
+        }
+    }
+}
+
+export component StageMcp inherits Rectangle {
+    // 1. 服务控制与接入配置
+    in property <bool> mcp-running: false;
+    in property <string> mcp-endpoint: "http://127.0.0.1:8787/mcp";
+    in property <string> mcp-server-error: "";
+    in-out property <string> mcp-port-text: "8787";
+    in property <string> mcp-bearer-token: "";
+    in-out property <bool> show-token: false;
+    in property <string> mcp-workspace-root: "";
+    in property <int> active-sessions: 0;
+    in property <string> active-client: "";
+    in property <bool> mcp-auto-start: true;
+    in property <bool> mcp-allow-raw-pii: false;
+    in-out property <bool> setup-drawer-open: false;
+    in-out property <int> config-tab: 0; // 0: Streamable HTTP, 1: Stdio 桥接, 2: 工具目录
+    in property <string> http-config-json: "";
+    in property <string> bridge-config-json: "";
+    in property <string> tool-catalog-text: "";
+    in property <string> selfcheck-result: "";
+
+    // 2. AI 实时执行方向仪表盘
+    in property <bool> ai-executing: false;
+    in property <bool> last-was-block: false;
+    in property <int> current-phase-idx: -1;
+    in property <int> phase0-count: 0;
+    in property <int> phase1-count: 0;
+    in property <int> phase2-count: 0;
+    in property <int> phase3-count: 0;
+    in property <int> phase4-count: 0;
+    in property <string> phase0-caption: "";
+    in property <string> phase1-caption: "";
+    in property <string> phase2-caption: "";
+    in property <string> phase3-caption: "";
+    in property <string> phase4-caption: "";
+    in property <string> direction-headline: "等待 AI 客户端连接或工具调用...";
+    in property <string> trajectory-text: "尚未形成分析轨迹";
+    in property <string> active-case-hint: "";
+    in property <bool> has-live-progress: false;
+    in property <float> live-progress-ratio: 0.0;
+    in property <string> live-progress-text: "";
+    in property <int> total-calls: 0;
+    in property <int> blocked-calls: 0;
+
+    // 3. 实时调用流与单步详情检查器
+    in-out property <int> trace-filter: 0; // 0: 全部, 1: 进行中, 2: 已拦截, 3: 写入/标注
+    in property <[McpTraceRowItem]> trace-rows: [];
+    in-out property <int> selected-call-id: -1;
+    in property <bool> has-selected-trace: false;
+    in property <string> sel-title: "";
+    in property <string> sel-tool-name: "";
+    in property <string> sel-status-label: "";
+    in property <int> sel-status-code: 1;
+    in property <string> sel-actor: "";
+    in property <string> sel-duration: "";
+    in property <string> sel-phase-label: "";
+    in property <string> sel-time: "";
+    in property <string> sel-case-id: "";
+    in property <string> sel-args: "";
+    in property <string> sel-result: "";
+    in property <bool> sel-can-jump: false;
+    in property <string> sel-jump-label: "";
+
+    in-out property <int> inspector-tab: 0; // 0: 证据预览, 1: 原始报文 JSON, 2: 安全与合规审计
+    in property <McpInspectorState> inspector-state;
+    in-out property <int> selected-search-hit-idx: 0;
+    in-out property <int> hex-encoding-mode: 0; // 0: 自动, 1: UTF-8, 2: GBK, 3: ASCII
+    in-out property <bool> req-json-expanded: true;
+    in-out property <bool> resp-json-expanded: true;
+    in property <[McpSearchHitUiItem]> search-hits: [];
+    in property <[McpHexCompareUiRow]> hex-compare-rows: [];
+    in property <[McpAnomalyUiBadge]> vol-anomalies: [];
+    in property <[McpVolPartUiRow]> vol-partitions: [];
+    in property <[McpKvUiRow]> vol-params: [];
+    in property <[McpJsonLineUiRow]> req-json-lines: [];
+    in property <[McpJsonLineUiRow]> resp-json-lines: [];
+    in property <[McpDlpHitUiRow]> dlp-hits: [];
+
+    // 4. 左侧主视图切换（Tab A: 轨迹 / Tab B: 勘验发现 / Tab C: 工具与检材目录）与手动单测
+    in-out property <int> left-main-tab: 0;
+    in-out property <int> inspector-mode: 0; // 0: 三标签页检查器, 1: 工具 JSON Schema 与手动单测
+    in property <int> findings-total-count: 0;
+    in-out property <int> findings-filter: 0; // 0: 全部, 1: AI 线索, 2: 待核验, 3: 已验真, 4: 里程碑
+    in property <string> findings-case-label: "";
+    in-out property <int> selected-finding-card-id: 0;
+    in property <[McpFindingCardUiItem]> finding-cards: [];
+
+    in property <int> discovered-cases-count: 0;
+    in property <[McpCaseChipUiItem]> asset-cases: [];
+    in property <bool> has-mounted-volume: false;
+    in property <string> mounted-volume-headline: "";
+    in property <string> mounted-volume-subline: "";
+    in property <bool> mounted-volume-has-anomaly: false;
+    in property <[McpAssetPartUiItem]> asset-partitions: [];
+    in property <int> tool-total-count: 30;
+    in-out property <int> tool-phase-filter: -1; // -1: 全部, 0..4: 阶段 01..05
+    in-out property <int> selected-tool-idx: -1;
+    in property <[McpToolCatalogUiItem]> tool-items: [];
+    in property <string> sel-tool-catalog-name: "";
+    in property <string> sel-tool-catalog-title: "";
+    in property <string> sel-tool-catalog-phase: "";
+    in property <string> sel-tool-catalog-perm: "";
+    in property <bool> sel-tool-catalog-mutating: false;
+    in property <string> sel-tool-catalog-desc: "";
+    in property <string> sel-tool-schema-json: "";
+    in-out property <string> manual-tool-args-json: "{}";
+    in property <bool> manual-tool-running: false;
+    in property <string> manual-tool-status: "";
+    in property <bool> manual-tool-is-error: false;
+    in-out property <bool> force-expand-compass: false;
+    property <bool> compass-expanded: root.ai-executing || root.has-live-progress || root.last-was-block || root.force-expand-compass;
+
+    property <length> inspector-pane-width: 540px;
+    property <length> insp-max-w: max(320px, root.width - 400px);
+    property <length> insp-cur-w: max(320px, min(root.inspector-pane-width, root.insp-max-w));
+
+    callback toggle-server-clicked(string);
+    callback rotate-token-clicked();
+    callback toggle-auto-start-clicked();
+    callback toggle-raw-pii-clicked();
+    callback copy-text-clicked(string, string);
+    callback run-selfcheck-clicked();
+    callback clear-monitor-clicked();
+    callback trace-filter-changed(int);
+    callback trace-row-clicked(int);
+    callback jump-to-target-clicked();
+    callback phase-node-clicked(int);
+    callback select-search-hit(int);
+    callback hex-encoding-changed(int);
+    callback toggle-json-fold(int, string);
+    callback json-fold-preset(int);
+    callback left-main-tab-changed(int);
+    callback findings-filter-changed(int);
+    callback finding-anchor-clicked(int, int, int);
+    callback finding-direct-jump-clicked(int, int, int);
+    callback finding-status-clicked(int, string);
+    callback asset-case-clicked(string);
+    callback tool-phase-filter-changed(int);
+    callback tool-item-clicked(int);
+    callback reset-manual-tool-args();
+    callback run-manual-tool-clicked(string);
+
+    background: #F4F6F9;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        // Zone 1: 嵌入式 MCP 服务控制条
+        Rectangle {
+            height: 46px;
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                // 状态胶囊
+                Rectangle {
+                    y: 10px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: root.mcp-running ? #DFF5F2 : (root.mcp-server-error != "" ? #FEF2F2 : #F1F5F9);
+                    border-width: 1px;
+                    border-color: root.mcp-running ? #99F6E4 : (root.mcp-server-error != "" ? #FECACA : #CBD5E1);
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            y: 9px;
+                            border-radius: 4px;
+                            background: root.mcp-running ? #0F766E : (root.mcp-server-error != "" ? #B91C1C : #94A3B8);
+                        }
+                        Text {
+                            text: root.mcp-running ? ("运行中 · " + root.mcp-endpoint) : (root.mcp-server-error != "" ? "启动失败" : "MCP 已停止");
+                            font-family: "Consolas";
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: root.mcp-running ? #0A4F4A : (root.mcp-server-error != "" ? #B91C1C : #475569);
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // 活跃客户端 / 会话数徽章
+                if root.active-sessions > 0 || root.active-client != "" : Rectangle {
+                    y: 10px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: #F8FAFC;
+                    border-width: 1px;
+                    border-color: #CBD5E1;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: (root.active-client != "" ? root.active-client : "会话") + " (" + root.active-sessions + ")";
+                            font-family: "Consolas";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #334155;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // DLP 安全策略徽章
+                Rectangle {
+                    y: 10px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: root.mcp-allow-raw-pii ? #FEF3C7 : #DFF5F2;
+                    border-width: 1px;
+                    border-color: root.mcp-allow-raw-pii ? #FCD34D : #99F6E4;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: root.mcp-allow-raw-pii ? "允许原始 PII" : "DLP 脱敏保护";
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            color: root.mcp-allow-raw-pii ? #92400E : #0A4F4A;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Text {
+                    text: "端口";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: #475569;
+                    vertical-alignment: center;
+                }
+                LightInput {
+                    y: 8px;
+                    width: 68px;
+                    height: 30px;
+                    font-family: "Consolas";
+                    font-size: 12.5px;
+                    text <=> root.mcp-port-text;
+                    enabled: !root.mcp-running;
+                }
+                PrimaryButton {
+                    y: 8px;
+                    height: 30px;
+                    font-size: 12.5px;
+                    text: root.mcp-running ? "停止服务" : "启动服务";
+                    clicked => { root.toggle-server-clicked(root.mcp-port-text); }
+                }
+                SecondaryButton {
+                    y: 8px;
+                    height: 30px;
+                    font-size: 12.5px;
+                    text: "连通性自检";
+                    enabled: root.mcp-running;
+                    clicked => { root.run-selfcheck-clicked(); }
+                }
+                ToggleButton {
+                    y: 10px;
+                    label: root.setup-drawer-open ? "收起接入配置 ▲" : "接入配置 ▼";
+                    active: root.setup-drawer-open;
+                    clicked => { root.setup-drawer-open = !root.setup-drawer-open; }
+                }
+            }
+        }
+
+        // 错误/自检反馈条（按需显示）
+        if root.mcp-server-error != "" || root.selfcheck-result != "" : Rectangle {
+            height: 32px;
+            border-radius: 5px;
+            background: root.mcp-server-error != "" ? #FEF2F2 : #DFF5F2;
+            border-width: 1px;
+            border-color: root.mcp-server-error != "" ? #FECACA : #99F6E4;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.mcp-server-error != "" ? ("服务异常：" + root.mcp-server-error) : root.selfcheck-result;
+                    font-size: 12px;
+                    font-family: "Consolas";
+                    font-weight: 600;
+                    color: root.mcp-server-error != "" ? #B91C1C : #0A4F4A;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Zone 2: AI 实时执行方向仪表盘（Live Direction Compass — 空闲时折叠为 36px 状态条）
+        Rectangle {
+            background: #FFFFFF;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: #E2E8F0;
+
+            VerticalLayout {
+                padding: root.compass-expanded ? 12px : 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: root.compass-expanded ? 10px : 0px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "AI 实时执行方向";
+                        font-size: root.compass-expanded ? 14px : 12.5px;
+                        font-weight: 700;
+                        color: #0F172A;
+                        vertical-alignment: center;
+                    }
+
+                    // 实时执行状态标
+                    Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.ai-executing ? #FEF3C7 : (root.last-was-block ? #FEF2F2 : (root.total-calls > 0 ? #DFF5F2 : #F1F5F9));
+                        border-width: 1px;
+                        border-color: root.ai-executing ? #FCD34D : (root.last-was-block ? #FECACA : (root.total-calls > 0 ? #99F6E4 : #CBD5E1));
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.ai-executing ? "⚡ 执行中" : (root.last-was-block ? "⛔ 已拦截" : (root.total-calls > 0 ? "✓ 已完成" : "等待指令"));
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: root.ai-executing ? #92400E : (root.last-was-block ? #B91C1C : (root.total-calls > 0 ? #0A4F4A : #64748B));
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.active-case-hint != "" : Rectangle {
+                        height: 24px;
+                        border-radius: 12px;
+                        background: #F8FAFC;
+                        border-width: 1px;
+                        border-color: #E2E8F0;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: "目标案件: " + root.active-case-hint;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: #334155;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Text {
+                        text: "调用 " + root.total-calls + " · 拦截 " + root.blocked-calls;
+                        font-family: "Consolas";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: root.blocked-calls > 0 ? #B91C1C : #475569;
+                        vertical-alignment: center;
+                    }
+
+                    ToggleButton {
+                        y: 0px;
+                        label: root.compass-expanded ? "收起罗盘" : "展开罗盘";
+                        active: root.force-expand-compass;
+                        clicked => { root.force-expand-compass = !root.force-expand-compass; }
+                    }
+
+                    SecondaryButton {
+                        height: 24px;
+                        font-size: 11.5px;
+                        text: "清空监控视图";
+                        enabled: root.total-calls > 0;
+                        clicked => { root.clear-monitor-clicked(); }
+                    }
+                }
+
+                if root.compass-expanded : VerticalLayout {
+                    spacing: 10px;
+                    // 5 阶段水平取证方向罗盘
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PhaseNode {
+                            num-text: "01";
+                            title-text: "案件定位";
+                            count: root.phase0-count;
+                            caption-text: root.phase0-caption;
+                            is-current: root.current-phase-idx == 0;
+                            clicked => { root.phase-node-clicked(0); }
+                        }
+                        PhaseNode {
+                            num-text: "02";
+                            title-text: "卷结构探查";
+                            count: root.phase1-count;
+                            caption-text: root.phase1-caption;
+                            is-current: root.current-phase-idx == 1;
+                            clicked => { root.phase-node-clicked(1); }
+                        }
+                        PhaseNode {
+                            num-text: "03";
+                            title-text: "文件勘验";
+                            count: root.phase2-count;
+                            caption-text: root.phase2-caption;
+                            is-current: root.current-phase-idx == 2;
+                            clicked => { root.phase-node-clicked(2); }
+                        }
+                        PhaseNode {
+                            num-text: "04";
+                            title-text: "线索与验真";
+                            count: root.phase3-count;
+                            caption-text: root.phase3-caption;
+                            is-current: root.current-phase-idx == 3;
+                            clicked => { root.phase-node-clicked(3); }
+                        }
+                        PhaseNode {
+                            num-text: "05";
+                            title-text: "报告固定";
+                            count: root.phase4-count;
+                            caption-text: root.phase4-caption;
+                            is-current: root.current-phase-idx == 4;
+                            clicked => { root.phase-node-clicked(4); }
+                        }
+                    }
+
+                    // 当前主方向焦点条 + 压缩宏观轨迹 + 常驻固定进度槽
+                    Rectangle {
+                        height: 82px;
+                        background: root.last-was-block ? #FEF2F2 : (root.ai-executing ? #F0FDFA : #F8FAFC);
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: root.last-was-block ? #FECACA : (root.ai-executing ? #99F6E4 : #E2E8F0);
+                        clip: true;
+
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 5px;
+                            alignment: center;
+
+                            Text {
+                                height: 20px;
+                                text: "当前方向：" + root.direction-headline;
+                                font-size: 13.5px;
+                                font-weight: 700;
+                                color: root.last-was-block ? #B91C1C : #0F172A;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                height: 18px;
+                                text: "执行轨迹：" + root.trajectory-text;
+                                font-size: 12px;
+                                color: #475569;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            HorizontalLayout {
+                                height: 18px;
+                                spacing: 10px;
+                                LightProgressBar {
+                                    y: 5px;
+                                    horizontal-stretch: 1;
+                                    progress: root.has-live-progress ? root.live-progress-ratio : (root.ai-executing ? 1.0 : 0.0);
+                                    opacity: (root.has-live-progress || root.ai-executing) ? 1.0 : 0.45;
+                                }
+                                Text {
+                                    text: root.has-live-progress
+                                        ? root.live-progress-text
+                                        : (root.ai-executing ? "正在执行工具调用..." : (root.total-calls > 0 ? "就绪 · 等待下一步指令" : "空闲 · 进度槽已就绪"));
+                                    font-family: "Consolas";
+                                    font-size: 11.5px;
+                                    font-weight: root.has-live-progress ? 600 : 500;
+                                    color: (root.has-live-progress || root.ai-executing) ? #0A4F4A : #94A3B8;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Zone 3: 实时调用流 (左) + 可拖拽分隔 + 单步语义检查器 (右)
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // 左侧：主视图切换（Tab A: 实时执行轨迹 / Tab B: 本案勘验发现 / Tab C: 工具与检材目录）
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 360px;
+                background: #FFFFFF;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+                clip: true;
+
+                VerticalLayout {
+                    // 第一层：主视图 Tabs（实时执行轨迹 / 本案勘验发现 / 工具与检材目录）
+                    Rectangle {
+                        height: 36px;
+                        background: #F8FAFC;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 12px;
+                            spacing: 4px;
+
+                            MainViewTabButton {
+                                label: "实时执行轨迹";
+                                badge-count: root.total-calls;
+                                show-badge: root.total-calls > 0;
+                                active: root.left-main-tab == 0;
+                                clicked => {
+                                    root.left-main-tab = 0;
+                                    root.left-main-tab-changed(0);
+                                }
+                            }
+                            MainViewTabButton {
+                                label: "本案勘验发现";
+                                badge-count: root.findings-total-count;
+                                show-badge: true;
+                                active: root.left-main-tab == 1;
+                                clicked => {
+                                    root.left-main-tab = 1;
+                                    root.left-main-tab-changed(1);
+                                }
+                            }
+                            MainViewTabButton {
+                                label: "工具与检材目录";
+                                badge-count: root.tool-total-count;
+                                show-badge: true;
+                                active: root.left-main-tab == 2;
+                                clicked => {
+                                    root.left-main-tab = 2;
+                                    root.left-main-tab-changed(2);
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.findings-case-label != "" : Rectangle {
+                                y: 8px;
+                                height: 20px;
+                                border-radius: 10px;
+                                background: #DFF5F2;
+                                border-width: 1px;
+                                border-color: #99F6E4;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: "目标案件: " + root.findings-case-label;
+                                        font-family: "Consolas";
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: #0A4F4A;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                    }
+
+                    // 第二层：按当前主视图自适应的筛选/工具条
+                    Rectangle {
+                        height: 36px;
+                        background: #FFFFFF;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 6px;
+
+                            if root.left-main-tab == 0 : FilterPill {
+                                y: 5px;
+                                label: "全部";
+                                active: root.trace-filter == 0;
+                                clicked => { root.trace-filter = 0; root.trace-filter-changed(0); }
+                            }
+                            if root.left-main-tab == 0 : FilterPill {
+                                y: 5px;
+                                label: "进行中";
+                                active: root.trace-filter == 1;
+                                clicked => { root.trace-filter = 1; root.trace-filter-changed(1); }
+                            }
+                            if root.left-main-tab == 0 : FilterPill {
+                                y: 5px;
+                                label: "已拦截";
+                                active: root.trace-filter == 2;
+                                clicked => { root.trace-filter = 2; root.trace-filter-changed(2); }
+                            }
+                            if root.left-main-tab == 0 : FilterPill {
+                                y: 5px;
+                                label: "写入/标注";
+                                active: root.trace-filter == 3;
+                                clicked => { root.trace-filter = 3; root.trace-filter-changed(3); }
+                            }
+
+                            if root.left-main-tab == 1 : FilterPill {
+                                y: 5px;
+                                label: "全部";
+                                active: root.findings-filter == 0;
+                                clicked => { root.findings-filter = 0; root.findings-filter-changed(0); }
+                            }
+                            if root.left-main-tab == 1 : FilterPill {
+                                y: 5px;
+                                label: "AI 线索";
+                                active: root.findings-filter == 1;
+                                clicked => { root.findings-filter = 1; root.findings-filter-changed(1); }
+                            }
+                            if root.left-main-tab == 1 : FilterPill {
+                                y: 5px;
+                                label: "待核验";
+                                active: root.findings-filter == 2;
+                                clicked => { root.findings-filter = 2; root.findings-filter-changed(2); }
+                            }
+                            if root.left-main-tab == 1 : FilterPill {
+                                y: 5px;
+                                label: "已验真";
+                                active: root.findings-filter == 3;
+                                clicked => { root.findings-filter = 3; root.findings-filter-changed(3); }
+                            }
+                            if root.left-main-tab == 1 : FilterPill {
+                                y: 5px;
+                                label: "里程碑";
+                                active: root.findings-filter == 4;
+                                clicked => { root.findings-filter = 4; root.findings-filter-changed(4); }
+                            }
+
+                            if root.left-main-tab == 2 : FilterPill {
+                                y: 5px;
+                                label: "全部";
+                                active: root.tool-phase-filter == -1;
+                                clicked => { root.tool-phase-filter = -1; root.tool-phase-filter-changed(-1); }
+                            }
+                            if root.left-main-tab == 2 : FilterPill {
+                                y: 5px;
+                                label: "01 定位";
+                                active: root.tool-phase-filter == 0;
+                                clicked => { root.tool-phase-filter = 0; root.tool-phase-filter-changed(0); }
+                            }
+                            if root.left-main-tab == 2 : FilterPill {
+                                y: 5px;
+                                label: "02 结构";
+                                active: root.tool-phase-filter == 1;
+                                clicked => { root.tool-phase-filter = 1; root.tool-phase-filter-changed(1); }
+                            }
+                            if root.left-main-tab == 2 : FilterPill {
+                                y: 5px;
+                                label: "03 文件";
+                                active: root.tool-phase-filter == 2;
+                                clicked => { root.tool-phase-filter = 2; root.tool-phase-filter-changed(2); }
+                            }
+                            if root.left-main-tab == 2 : FilterPill {
+                                y: 5px;
+                                label: "04 验真";
+                                active: root.tool-phase-filter == 3;
+                                clicked => { root.tool-phase-filter = 3; root.tool-phase-filter-changed(3); }
+                            }
+                            if root.left-main-tab == 2 : FilterPill {
+                                y: 5px;
+                                label: "05 报告";
+                                active: root.tool-phase-filter == 4;
+                                clicked => { root.tool-phase-filter = 4; root.tool-phase-filter-changed(4); }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.left-main-tab == 0 ? "最新在顶"
+                                    : (root.left-main-tab == 1 ? "点击锚点右侧预览 Hex" : "只读锁 rb · 点击工具可单测");
+                                font-size: 11px;
+                                color: #64748B;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                    }
+
+                    // ================================================================
+                    // Tab A (0): 实时执行轨迹
+                    // ================================================================
+                    if root.left-main-tab == 0 && root.trace-rows.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            text: root.mcp-running ? "暂无调用记录" : "MCP 未启动";
+                            font-size: 12.5px;
+                            color: #64748B;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.left-main-tab == 0 && root.trace-rows.length > 0 : ListView {
+                        vertical-stretch: 1;
+                        for row in root.trace-rows : Rectangle {
+                            height: row.client-intent != "" ? 74px : 56px;
+                            background: row.call-id == root.selected-call-id && root.inspector-mode == 0 ? #DFF5F2 : (row-ta.has-hover ? #F8FAFC : #FFFFFF);
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.inspector-mode = 0;
+                                    root.selected-call-id = row.call-id;
+                                    root.trace-row-clicked(row.call-id);
+                                }
+                            }
+
+                            VerticalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 3px;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    height: 20px;
+                                    Text {
+                                        width: 56px;
+                                        text: row.time;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #64748B;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 64px;
+                                        height: 18px;
+                                        y: 1px;
+                                        border-radius: 4px;
+                                        background: #F1F5F9;
+                                        border-width: 1px;
+                                        border-color: #CBD5E1;
+                                        Text {
+                                            text: row.phase-label;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: #334155;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: row.direction-title;
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: row.status-code == 2 ? #B91C1C : #0F172A;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if row.retry-badge != "" : Rectangle {
+                                        height: 18px;
+                                        y: 1px;
+                                        border-radius: 4px;
+                                        background: #FEF3C7;
+                                        border-width: 1px;
+                                        border-color: #F59E0B;
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            Text {
+                                                text: row.retry-badge;
+                                                font-size: 10px;
+                                                font-weight: 700;
+                                                color: #B45309;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if row.payload-badge != "" : Rectangle {
+                                        height: 18px;
+                                        y: 1px;
+                                        border-radius: 4px;
+                                        background: #F1F5F9;
+                                        border-width: 1px;
+                                        border-color: #E2E8F0;
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            Text {
+                                                text: row.payload-badge;
+                                                font-family: "Consolas";
+                                                font-size: 10px;
+                                                color: #475569;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        min-width: 44px;
+                                        text: row.duration-text;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #64748B;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 54px;
+                                        height: 18px;
+                                        y: 1px;
+                                        border-radius: 9px;
+                                        background: row.status-code == 0 ? #FEF3C7 : (row.status-code == 2 || row.status-code == 3 ? #FEF2F2 : #DFF5F2);
+                                        border-width: 1px;
+                                        border-color: row.status-code == 0 ? #FCD34D : (row.status-code == 2 || row.status-code == 3 ? #FECACA : #99F6E4);
+                                        Text {
+                                            text: row.status-label;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: row.status-code == 0 ? #92400E : (row.status-code == 2 || row.status-code == 3 ? #B91C1C : #0A4F4A);
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if row.client-intent != "" : Text {
+                                    height: 16px;
+                                    text: "意图: " + row.client-intent;
+                                    font-size: 11px;
+                                    color: #64748B;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    height: 18px;
+                                    Text {
+                                        width: 196px;
+                                        text: row.tool-name;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #0F766E;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: row.result-summary != "" ? row.result-summary : row.context-text;
+                                        font-size: 11.5px;
+                                        color: row.status-code == 2 ? #B91C1C : #475569;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                        }
+                    }
+
+                    // ================================================================
+                    // Tab B (1): 本案勘验发现 (Findings & Milestones)
+                    // ================================================================
+                    if root.left-main-tab == 1 && root.finding-cards.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        Text {
+                            text: root.findings-case-label == ""
+                                ? "尚未选中目标案件（请在 01 阶段打开案件，或切换到「工具与检材目录」点击工作区案件）"
+                                : "当前筛选条件下本案暂无勘验发现与里程碑记录（AI 调用 seatool_pin_finding 登记的线索及卷异常/沙箱导出记录将汇总于此）";
+                            font-size: 12.5px;
+                            color: #64748B;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.left-main-tab == 1 && root.finding-cards.length > 0 : ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.visible-width;
+                            padding: 10px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            for card in root.finding-cards : Rectangle {
+                                border-radius: 6px;
+                                border-width: card.card-id == root.selected-finding-card-id ? 1.5px : 1px;
+                                border-color: card.card-id == root.selected-finding-card-id ? #0F766E : (card.is-milestone ? #99F6E4 : #CBD5E1);
+                                background: card.status-code == 2 ? #F8FAFC : (card.card-id == root.selected-finding-card-id ? #F0FDFA : #FFFFFF);
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+
+                                    // 标题行：徽章 + 阶段 + 分类 + 标题 + 状态
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            height: 20px;
+                                            border-radius: 4px;
+                                            background: card.is-milestone ? #DFF5F2 : #F1F5F9;
+                                            border-width: 1px;
+                                            border-color: card.is-milestone ? #99F6E4 : #CBD5E1;
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                Text {
+                                                    text: card.is-milestone ? "系统里程碑" : "#" + card.card-id;
+                                                    font-family: "Consolas";
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: card.is-milestone ? #0A4F4A : #334155;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 20px;
+                                            border-radius: 4px;
+                                            background: #F8FAFC;
+                                            border-width: 1px;
+                                            border-color: #CBD5E1;
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                Text {
+                                                    text: card.phase-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: 600;
+                                                    color: #0F766E;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        if card.category-label != "" : Rectangle {
+                                            height: 20px;
+                                            border-radius: 4px;
+                                            background: #F1F5F9;
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                Text {
+                                                    text: card.category-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: 600;
+                                                    color: #475569;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: card.title;
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: card.status-code == 2 ? #64748B : #0F172A;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Rectangle {
+                                            height: 20px;
+                                            border-radius: 10px;
+                                            background: card.status-code == 1 || card.status-code == 3 ? #DFF5F2 : (card.status-code == 2 ? #F1F5F9 : #FEF3C7);
+                                            border-width: 1px;
+                                            border-color: card.status-code == 1 || card.status-code == 3 ? #99F6E4 : (card.status-code == 2 ? #CBD5E1 : #FCD34D);
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: card.status-label;
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: card.status-code == 1 || card.status-code == 3 ? #0A4F4A : (card.status-code == 2 ? #64748B : #92400E);
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 物理偏移 / 路径锚点（可点击联动右侧面板预览 Hex / 详情，或直接定位至目标视图）
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 24px;
+                                            border-radius: 4px;
+                                            background: anchor-ta.has-hover ? #CCFBF1 : #F0FDFA;
+                                            border-width: 1px;
+                                            border-color: #99F6E4;
+                                            clip: true;
+
+                                            anchor-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.selected-finding-card-id = card.card-id;
+                                                    root.inspector-mode = 0;
+                                                    root.inspector-tab = 0;
+                                                    root.finding-anchor-clicked(card.card-id, card.milestone-kind, card.milestone-index);
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 6px;
+                                                Text {
+                                                    text: "锚点: " + card.anchor-text;
+                                                    horizontal-stretch: 1;
+                                                    font-family: "Consolas";
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    color: #0A4F4A;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: "右侧预览 →";
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: #0F766E;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        MiniButton {
+                                            height: 24px;
+                                            label: "直达定位 →";
+                                            active: true;
+                                            clicked => {
+                                                root.selected-finding-card-id = card.card-id;
+                                                root.finding-direct-jump-clicked(card.card-id, card.milestone-kind, card.milestone-index);
+                                            }
+                                        }
+                                    }
+
+                                    if card.raw-excerpt != "" : Text {
+                                        text: "摘录: " + card.raw-excerpt;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #334155;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if card.reasoning != "" : Text {
+                                        text: (card.is-milestone ? "详情: " : "AI 推理: ") + card.reasoning;
+                                        font-size: 11.5px;
+                                        color: #475569;
+                                        wrap: word-wrap;
+                                    }
+
+                                    // 底部信息与人工验真/排除操作栏
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: card.meta-text;
+                                            font-family: "Consolas";
+                                            font-size: 10.5px;
+                                            color: #64748B;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        if !card.is-milestone && card.status-code != 1 : MiniButton {
+                                            label: "✓ 人工验真";
+                                            active: true;
+                                            clicked => { root.finding-status-clicked(card.card-id, "verified"); }
+                                        }
+                                        if !card.is-milestone && card.status-code != 2 : MiniButton {
+                                            label: "× 排除";
+                                            clicked => { root.finding-status-clicked(card.card-id, "excluded"); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ================================================================
+                    // Tab C (2): 工具与检材目录 (Tools & Resources)
+                    // ================================================================
+                    if root.left-main-tab == 2 : ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.visible-width;
+                            padding: 10px;
+                            spacing: 10px;
+                            alignment: start;
+
+                            // 顶部资源概览卡片：已发现案件 + 已挂载卷详情
+                            Rectangle {
+                                background: #F8FAFC;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #CBD5E1;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "当前绑定案件与检材卷资产";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #0F172A;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle {
+                                            height: 18px;
+                                            border-radius: 9px;
+                                            background: #F1F5F9;
+                                            border-width: 1px;
+                                            border-color: #CBD5E1;
+                                            HorizontalLayout {
+                                                padding-left: 7px;
+                                                padding-right: 7px;
+                                                Text {
+                                                    text: "案件锁定";
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: #334155;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 当前绑定案件只读状态徽标（不可在此切换跨案数据）
+                                    if root.asset-cases.length == 0 : Text {
+                                        text: "尚未打开案件，请先在「01 案件」创建或打开案件";
+                                        font-size: 11px;
+                                        color: #64748B;
+                                    }
+                                    if root.asset-cases.length > 0 : HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for c in root.asset-cases : Rectangle {
+                                            height: 24px;
+                                            border-radius: 12px;
+                                            background: #DFF5F2;
+                                            border-width: 1px;
+                                            border-color: #5EEAD4;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: c.label;
+                                                    font-family: "Consolas";
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    color: #0A4F4A;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 当前目标案已挂载卷卡片
+                                    Rectangle {
+                                        background: #FFFFFF;
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        border-color: root.mounted-volume-has-anomaly ? #FECACA : #E2E8F0;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 5px;
+
+                                            if !root.has-mounted-volume : Text {
+                                                text: "当前目标案尚未绑定或未挂载只读磁盘镜像。";
+                                                font-size: 11.5px;
+                                                color: #64748B;
+                                            }
+                                            if root.has-mounted-volume : Text {
+                                                text: root.mounted-volume-headline;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: #0F172A;
+                                                overflow: elide;
+                                            }
+                                            if root.has-mounted-volume && root.mounted-volume-subline != "" : Text {
+                                                text: root.mounted-volume-subline;
+                                                font-family: "Consolas";
+                                                font-size: 11px;
+                                                color: root.mounted-volume-has-anomaly ? #B91C1C : #0F766E;
+                                                wrap: word-wrap;
+                                            }
+                                            if root.has-mounted-volume && root.asset-partitions.length > 0 : VerticalLayout {
+                                                spacing: 3px;
+                                                for part in root.asset-partitions : Rectangle {
+                                                    height: 22px;
+                                                    border-radius: 4px;
+                                                    background: part.is-anomaly ? #FEF2F2 : #F8FAFC;
+                                                    border-width: 1px;
+                                                    border-color: part.is-anomaly ? #FECACA : #E2E8F0;
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 8px;
+                                                        Text {
+                                                            width: 48px;
+                                                            text: part.part-label;
+                                                            font-family: "Consolas";
+                                                            font-size: 10.5px;
+                                                            font-weight: 700;
+                                                            color: #0A4F4A;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: part.range-text;
+                                                            font-family: "Consolas";
+                                                            font-size: 10.5px;
+                                                            color: #334155;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            width: 68px;
+                                                            text: part.size-text;
+                                                            font-family: "Consolas";
+                                                            font-size: 10.5px;
+                                                            color: #475569;
+                                                            horizontal-alignment: right;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        Text {
+                                                            width: 72px;
+                                                            text: part.fs-type;
+                                                            font-family: "Consolas";
+                                                            font-size: 10.5px;
+                                                            font-weight: 700;
+                                                            color: part.is-anomaly ? #B91C1C : #0F766E;
+                                                            horizontal-alignment: right;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 分组取证 MCP 工具目录（按 01~05 阶段与 只读 / 导出标注 染色标签）
+                            VerticalLayout {
+                                spacing: 4px;
+                                for tool in root.tool-items : VerticalLayout {
+                                    spacing: 4px;
+                                    if tool.group-header != "" : Rectangle {
+                                        height: 24px;
+                                        border-radius: 4px;
+                                        background: #F1F5F9;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: tool.group-header;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                color: #0A4F4A;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 46px;
+                                        border-radius: 5px;
+                                        background: tool.tool-idx == root.selected-tool-idx && root.inspector-mode == 1 ? #DFF5F2 : (t-ta.has-hover ? #F8FAFC : #FFFFFF);
+                                        border-width: 1px;
+                                        border-color: tool.tool-idx == root.selected-tool-idx && root.inspector-mode == 1 ? #0F766E : #E2E8F0;
+
+                                        t-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.selected-tool-idx = tool.tool-idx;
+                                                root.inspector-mode = 1;
+                                                root.tool-item-clicked(tool.tool-idx);
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+
+                                            Rectangle {
+                                                width: 24px;
+                                                height: 20px;
+                                                y: 13px;
+                                                border-radius: 4px;
+                                                background: #F1F5F9;
+                                                border-width: 1px;
+                                                border-color: #CBD5E1;
+                                                Text {
+                                                    text: tool.phase-code;
+                                                    font-family: "Consolas";
+                                                    font-size: 10.5px;
+                                                    font-weight: 700;
+                                                    color: #334155;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                padding-top: 5px;
+                                                padding-bottom: 5px;
+                                                spacing: 2px;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: tool.tool-name;
+                                                        font-family: "Consolas";
+                                                        font-size: 11.5px;
+                                                        font-weight: 700;
+                                                        color: #0F766E;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: tool.tool-title;
+                                                        font-size: 11.5px;
+                                                        font-weight: 600;
+                                                        color: #0F172A;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: tool.short-desc;
+                                                    font-size: 10.5px;
+                                                    color: #64748B;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                height: 20px;
+                                                y: 13px;
+                                                border-radius: 10px;
+                                                background: tool.is-mutating ? #FEF3C7 : #DFF5F2;
+                                                border-width: 1px;
+                                                border-color: tool.is-mutating ? #FCD34D : #99F6E4;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: tool.perm-label;
+                                                        font-size: 10.5px;
+                                                        font-weight: 700;
+                                                        color: tool.is-mutating ? #92400E : #0A4F4A;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalSplitter {
+                dragged(dx) => {
+                    root.inspector-pane-width = max(320px, min(root.insp-cur-w - dx, root.insp-max-w));
+                }
+                reset-clicked => {
+                    root.inspector-pane-width = 540px;
+                }
+            }
+
+            // 右侧：高密度三标签页检查器 OR 工具 Schema 与手动填参单测工作台
+            Rectangle {
+                width: root.insp-cur-w;
+                background: #FFFFFF;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+                clip: true;
+
+                // 模式 1：工具完整 JSON Schema 与手动填参单测
+                if root.inspector-mode == 1 && root.sel-tool-catalog-name != "" : VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle {
+                        background: #FFFFFF;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.sel-tool-catalog-title;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: #0F172A;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle {
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    background: root.sel-tool-catalog-mutating ? #FEF3C7 : #DFF5F2;
+                                    border-width: 1px;
+                                    border-color: root.sel-tool-catalog-mutating ? #FCD34D : #99F6E4;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: root.sel-tool-catalog-perm;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            color: root.sel-tool-catalog-mutating ? #92400E : #0A4F4A;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.sel-tool-catalog-name + " · " + root.sel-tool-catalog-phase;
+                                    font-family: "Consolas";
+                                    font-size: 11px;
+                                    color: #0F766E;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if root.has-selected-trace : MiniButton {
+                                    label: "返回证据检查器";
+                                    clicked => { root.inspector-mode = 0; }
+                                }
+                            }
+
+                            Text {
+                                text: root.sel-tool-catalog-desc;
+                                font-size: 11.5px;
+                                color: #475569;
+                                wrap: word-wrap;
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                    }
+
+                    // 手动填参单测工作台
+                    Rectangle {
+                        background: #F8FAFC;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "手动填参单测 (JSON arguments)";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #0F172A;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                MiniButton {
+                                    label: "填充示例参数";
+                                    clicked => { root.reset-manual-tool-args(); }
+                                }
+                                PrimaryButton {
+                                    height: 24px;
+                                    font-size: 11px;
+                                    text: root.manual-tool-running ? "执行中..." : "▶ 执行单测";
+                                    enabled: !root.manual-tool-running;
+                                    clicked => { root.run-manual-tool-clicked(root.manual-tool-args-json); }
+                                }
+                            }
+
+                            ManualJsonEditor {
+                                height: 112px;
+                                text <=> root.manual-tool-args-json;
+                                enabled: !root.manual-tool-running;
+                            }
+
+                            if root.manual-tool-status != "" : Text {
+                                text: root.manual-tool-status;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.manual-tool-is-error ? #B91C1C : #0A4F4A;
+                                wrap: word-wrap;
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                    }
+
+                    // 完整 JSON Schema 展示区
+                    Rectangle {
+                        height: 30px;
+                        background: #FFFFFF;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Text {
+                                text: "完整 MCP 工具 JSON Schema";
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: #0A4F4A;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            MiniButton {
+                                label: "复制 Schema";
+                                clicked => { root.copy-text-clicked("工具 JSON Schema", root.sel-tool-schema-json); }
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.visible-width;
+                            alignment: start;
+                            padding: 10px;
+                            Text {
+                                text: root.sel-tool-schema-json;
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #0F172A;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // 模式 0：未选中任何轨迹或勘验发现时的提示
+                if (root.inspector-mode != 1 || root.sel-tool-catalog-name == "") && !root.has-selected-trace : Text {
+                    text: "在左侧选择 AI 调用记录、勘验发现锚点或 MCP 工具\n可在右侧三标签页检查器中审阅 Hex/证据预览、原始报文与安全合规审计";
+                    font-size: 12.5px;
+                    color: #64748B;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                if (root.inspector-mode != 1 || root.sel-tool-catalog-name == "") && root.has-selected-trace : VerticalLayout {
+                    spacing: 0px;
+
+                    // 顶部紧凑上下文摘要条
+                    Rectangle {
+                        background: #FFFFFF;
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 10px;
+                            padding-bottom: 8px;
+                            spacing: 5px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.sel-title;
+                                    font-size: 13.5px;
+                                    font-weight: 700;
+                                    color: #0F172A;
+                                    wrap: char-wrap;
+                                }
+                                if root.inspector-state.retry-badge != "" : Rectangle {
+                                    height: 22px;
+                                    border-radius: 4px;
+                                    background: #FEF3C7;
+                                    border-width: 1px;
+                                    border-color: #F59E0B;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text {
+                                            text: root.inspector-state.retry-badge;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: #B45309;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    width: 60px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: root.sel-status-code == 0 ? #FEF3C7 : (root.sel-status-code == 2 || root.sel-status-code == 3 ? #FEF2F2 : #DFF5F2);
+                                    border-width: 1px;
+                                    border-color: root.sel-status-code == 0 ? #FCD34D : (root.sel-status-code == 2 || root.sel-status-code == 3 ? #FECACA : #99F6E4);
+                                    Text {
+                                        text: root.sel-status-label;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: root.sel-status-code == 0 ? #92400E : (root.sel-status-code == 2 || root.sel-status-code == 3 ? #B91C1C : #0A4F4A);
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.sel-tool-name + " · " + root.sel-phase-label + " · " + root.sel-time + " (" + root.sel-duration + ")"
+                                        + (root.inspector-state.payload-badge != "" ? " · " + root.inspector-state.payload-badge : "");
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    color: #0F766E;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "客户端: " + root.sel-actor + (root.sel-case-id != "" ? " · 案件: " + root.sel-case-id : "");
+                                    font-family: "Consolas";
+                                    font-size: 12px;
+                                    color: #475569;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if root.sel-tool-catalog-name != "" : MiniButton {
+                                    label: "返回工具单测";
+                                    clicked => { root.inspector-mode = 1; }
+                                }
+                                if root.sel-can-jump : MiniButton {
+                                    label: root.sel-jump-label + " →";
+                                    active: true;
+                                    clicked => { root.jump-to-target-clicked(); }
+                                }
+                            }
+
+                            if root.inspector-state.client-intent != "" : Text {
+                                text: "取证意图: " + root.inspector-state.client-intent;
+                                font-size: 12px;
+                                color: #64748B;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+
+                    // 三标签页切换栏
+                    Rectangle {
+                        height: 36px;
+                        background: #F8FAFC;
+                        Rectangle { y: 0px; height: 1px; width: 100%; background: #E2E8F0; }
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            FilterPill {
+                                y: 5px;
+                                label: "证据预览";
+                                active: root.inspector-tab == 0;
+                                clicked => { root.inspector-tab = 0; }
+                            }
+                            FilterPill {
+                                y: 5px;
+                                label: "原始报文 JSON";
+                                active: root.inspector-tab == 1;
+                                clicked => { root.inspector-tab = 1; }
+                            }
+                            FilterPill {
+                                y: 5px;
+                                label: "安全与合规审计";
+                                active: root.inspector-tab == 2;
+                                clicked => { root.inspector-tab = 2; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                    }
+
+                    // ================================================================
+                    // Tab 0: [证据预览]（按工具类型自适应渲染）
+                    // ================================================================
+                    if root.inspector-tab == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        background: #FFFFFF;
+
+                        // 1) 字节/文本搜索 & 扇区/文件窗口工具：命中偏移列表 + Hex / UTF-8 / GBK 双栏对照视图
+                        if root.inspector-state.preview-kind == 1 : VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "命中偏移地址 (" + root.search-hits.length + ")";
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    color: #0F172A;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: "文本解码:";
+                                    font-size: 11.5px;
+                                    color: #64748B;
+                                    vertical-alignment: center;
+                                }
+                                MiniButton {
+                                    label: "自动";
+                                    active: root.hex-encoding-mode == 0;
+                                    clicked => {
+                                        root.hex-encoding-mode = 0;
+                                        root.hex-encoding-changed(0);
+                                    }
+                                }
+                                MiniButton {
+                                    label: "UTF-8";
+                                    active: root.hex-encoding-mode == 1;
+                                    clicked => {
+                                        root.hex-encoding-mode = 1;
+                                        root.hex-encoding-changed(1);
+                                    }
+                                }
+                                MiniButton {
+                                    label: "GBK";
+                                    active: root.hex-encoding-mode == 2;
+                                    clicked => {
+                                        root.hex-encoding-mode = 2;
+                                        root.hex-encoding-changed(2);
+                                    }
+                                }
+                                MiniButton {
+                                    label: "ASCII";
+                                    active: root.hex-encoding-mode == 3;
+                                    clicked => {
+                                        root.hex-encoding-mode = 3;
+                                        root.hex-encoding-changed(3);
+                                    }
+                                }
+                            }
+
+                            if root.search-hits.length == 0 : Rectangle {
+                                height: 68px;
+                                background: #F8FAFC;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: #E2E8F0;
+                                Text {
+                                    text: "本次搜索未命中匹配偏移（" + root.sel-result + "）";
+                                    font-size: 12.5px;
+                                    color: #64748B;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: char-wrap;
+                                }
+                            }
+
+                            if root.search-hits.length > 0 : Rectangle {
+                                height: min(132px, max(36px, root.search-hits.length * 28px + 6px));
+                                background: #FFFFFF;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: #CBD5E1;
+                                clip: true;
+
+                                ListView {
+                                    width: 100%;
+                                    height: 100%;
+                                    for hit[hidx] in root.search-hits : Rectangle {
+                                        height: 28px;
+                                        background: hidx == root.selected-search-hit-idx ? #DFF5F2 : (hit-ta.has-hover ? #F8FAFC : #FFFFFF);
+                                        hit-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.selected-search-hit-idx = hidx;
+                                                root.select-search-hit(hidx);
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+                                            Text {
+                                                width: 32px;
+                                                text: "#" + hit.hit-index;
+                                                font-family: "Consolas";
+                                                font-size: 12px;
+                                                color: #64748B;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: 94px;
+                                                text: hit.offset-hex;
+                                                font-family: "Consolas";
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: #0A4F4A;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                width: 104px;
+                                                text: hit.sector-text;
+                                                font-family: "Consolas";
+                                                font-size: 12px;
+                                                color: #475569;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: hit.snippet;
+                                                font-family: "Consolas";
+                                                font-size: 12px;
+                                                color: #334155;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                                    }
+                                }
+                            }
+
+                            if root.search-hits.length > 0 : StructuredHexView {
+                                vertical-stretch: 1;
+                                rows: root.hex-compare-rows;
+                                ascii-header: "ASCII / 中文 (UTF-8 / GBK)";
+                            }
+                        }
+
+                        // 2) 卷结构 / 分区 / 扇区模板探查工具
+                        if root.inspector-state.preview-kind == 2 : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.visible-width;
+                            VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.visible-width;
+                                alignment: start;
+                                padding: 12px;
+                                spacing: 10px;
+
+                                // 异常与状态徽章区
+                                if root.vol-anomalies.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    for badge in root.vol-anomalies : Rectangle {
+                                        height: 26px;
+                                        border-radius: 5px;
+                                        background: badge.severity == 2 ? #FEF2F2 : (badge.severity == 1 ? #FEF3C7 : #DFF5F2);
+                                        border-width: 1px;
+                                        border-color: badge.severity == 2 ? #FECACA : (badge.severity == 1 ? #FCD34D : #99F6E4);
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: badge.label;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: badge.severity == 2 ? #B91C1C : (badge.severity == 1 ? #92400E : #0A4F4A);
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.inspector-state.vol-anomaly-note != "" : Rectangle {
+                                    background: #FEF2F2;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: #FECACA;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        Text {
+                                            text: root.inspector-state.vol-anomaly-note;
+                                            font-size: 12px;
+                                            color: #991B1B;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+
+                                // 分区布局表
+                                if root.vol-partitions.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "分区起止扇区与文件系统表 (" + root.vol-partitions.length + ")";
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: #0F172A;
+                                    }
+                                    Rectangle {
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        border-color: #CBD5E1;
+                                        clip: true;
+                                        VerticalLayout {
+                                            spacing: 0px;
+                                            Rectangle {
+                                                height: 26px;
+                                                background: #F1F5F9;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+                                                    Text { width: 28px; text: "#"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                                    Text { width: 70px; text: "起始扇区"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                                    Text { width: 70px; text: "结束扇区"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                                    Text { width: 72px; text: "扇区数"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                                    Text { horizontal-stretch: 1; text: "文件系统 / 状态"; font-size: 11.5px; font-weight: 700; color: #334155; vertical-alignment: center; }
+                                                }
+                                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #CBD5E1; }
+                                            }
+                                            for p in root.vol-partitions : Rectangle {
+                                                height: 28px;
+                                                background: p.is-anomaly ? #FEF2F2 : #FFFFFF;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 6px;
+                                                    Text { width: 28px; text: p.index-label; font-family: "Consolas"; font-size: 12px; font-weight: 700; color: p.is-anomaly ? #B91C1C : #0A4F4A; vertical-alignment: center; }
+                                                    Text { width: 70px; text: p.start-sector; font-family: "Consolas"; font-size: 12px; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                                                    Text { width: 70px; text: p.end-sector; font-family: "Consolas"; font-size: 12px; color: #475569; vertical-alignment: center; overflow: elide; }
+                                                    Text { width: 72px; text: p.sector-count; font-family: "Consolas"; font-size: 12px; color: #475569; vertical-alignment: center; overflow: elide; }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: p.fs-type + " · " + p.status-label;
+                                                        font-size: 12px;
+                                                        font-weight: p.is-anomaly ? 700 : 500;
+                                                        color: p.is-anomaly ? #B91C1C : #0F766E;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // BPB / 模板核心参数表
+                                if root.vol-params.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "BPB / 卷结构核心参数 (" + root.vol-params.length + ")";
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: #0F172A;
+                                    }
+                                    Rectangle {
+                                        border-radius: 5px;
+                                        border-width: 1px;
+                                        border-color: #CBD5E1;
+                                        clip: true;
+                                        VerticalLayout {
+                                            spacing: 0px;
+                                            for kv in root.vol-params : Rectangle {
+                                                min-height: 30px;
+                                                background: kv.is-anomaly ? #FEF2F2 : #FFFFFF;
+                                                HorizontalLayout {
+                                                    padding-left: 10px;
+                                                    padding-right: 10px;
+                                                    padding-top: 6px;
+                                                    padding-bottom: 6px;
+                                                    spacing: 10px;
+                                                    Text {
+                                                        width: 132px;
+                                                        text: kv.key;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        color: kv.is-anomaly ? #B91C1C : #475569;
+                                                        wrap: char-wrap;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        spacing: 2px;
+                                                        Text {
+                                                            text: kv.value;
+                                                            font-family: "Consolas";
+                                                            font-size: 12.5px;
+                                                            font-weight: kv.is-anomaly ? 700 : 500;
+                                                            color: kv.is-anomaly ? #B91C1C : #0F172A;
+                                                            wrap: char-wrap;
+                                                        }
+                                                        if kv.extra != "" : Text {
+                                                            text: kv.extra;
+                                                            font-family: "Consolas";
+                                                            font-size: 11.5px;
+                                                            color: #64748B;
+                                                            wrap: char-wrap;
+                                                        }
+                                                    }
+                                                }
+                                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3) 沙箱导出工具
+                        if root.inspector-state.preview-kind == 3 : ScrollView {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.visible-width;
+                            VerticalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.visible-width;
+                                alignment: start;
+                                padding: 12px;
+                                spacing: 10px;
+
+                                // 沙箱路径卡片
+                                Rectangle {
+                                    background: #F8FAFC;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: #CBD5E1;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            Text {
+                                                text: "隔离沙箱只读输出路径";
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                color: #0F172A;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            MiniButton {
+                                                label: "复制路径";
+                                                clicked => {
+                                                    root.copy-text-clicked("沙箱导出路径", root.inspector-state.export-abs-path);
+                                                }
+                                            }
+                                        }
+                                        if root.inspector-state.export-rel-path != "" : Rectangle {
+                                            height: 24px;
+                                            border-radius: 4px;
+                                            background: #DFF5F2;
+                                            border-width: 1px;
+                                            border-color: #99F6E4;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: root.inspector-state.export-rel-path;
+                                                    font-family: "Consolas";
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: #0A4F4A;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.inspector-state.export-abs-path;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            color: #334155;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+
+                                // 大小与来源规格卡片
+                                Rectangle {
+                                    background: #FFFFFF;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: #E2E8F0;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { width: 80px; text: "文件大小"; font-size: 12px; color: #64748B; }
+                                            Text { horizontal-stretch: 1; text: root.inspector-state.export-size-text; font-family: "Consolas"; font-size: 12px; font-weight: 700; color: #0F172A; wrap: char-wrap; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { width: 80px; text: "检材来源"; font-size: 12px; color: #64748B; }
+                                            Text { horizontal-stretch: 1; text: root.inspector-state.export-source-desc; font-family: "Consolas"; font-size: 12px; color: #334155; wrap: char-wrap; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { width: 80px; text: "合规校验"; font-size: 12px; color: #64748B; }
+                                            Text { horizontal-stretch: 1; text: root.inspector-state.export-verify-note; font-size: 12px; color: #0F766E; wrap: char-wrap; }
+                                        }
+                                    }
+                                }
+
+                                // SHA-256 指纹卡片
+                                Rectangle {
+                                    background: #F0FDFA;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: #99F6E4;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            Text {
+                                                text: "产物 SHA-256 完整性指纹";
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                color: #0A4F4A;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            MiniButton {
+                                                label: "复制 SHA-256";
+                                                active: true;
+                                                clicked => {
+                                                    root.copy-text-clicked("导出 SHA-256", root.inspector-state.export-sha256);
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.inspector-state.export-sha256 != "" ? root.inspector-state.export-sha256 : "(未返回 SHA-256)";
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: #0F172A;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4) 通用工具 / 结构化证据清单 / 错误恢复摘要视图
+                        if root.inspector-state.preview-kind == 0 : VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            if root.vol-anomalies.length > 0 : VerticalLayout {
+                                spacing: 4px;
+                                for badge in root.vol-anomalies : Rectangle {
+                                    height: 26px;
+                                    border-radius: 5px;
+                                    background: badge.severity == 2 ? #FEF2F2 : (badge.severity == 1 ? #FEF3C7 : #DFF5F2);
+                                    border-width: 1px;
+                                    border-color: badge.severity == 2 ? #FECACA : (badge.severity == 1 ? #FCD34D : #99F6E4);
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        Text {
+                                            text: badge.label;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: badge.severity == 2 ? #B91C1C : (badge.severity == 1 ? #92400E : #0A4F4A);
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.vol-params.length > 0 : Rectangle {
+                                vertical-stretch: 1;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: #CBD5E1;
+                                clip: true;
+                                ScrollView {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: self.visible-width;
+                                    VerticalLayout {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.visible-width;
+                                        alignment: start;
+                                        spacing: 0px;
+                                        for kv in root.vol-params : Rectangle {
+                                            min-height: 30px;
+                                            background: kv.is-anomaly ? #FEF2F2 : #FFFFFF;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                padding-top: 6px;
+                                                padding-bottom: 6px;
+                                                spacing: 10px;
+                                                Text {
+                                                    width: 132px;
+                                                    text: kv.key;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: kv.is-anomaly ? #B91C1C : #475569;
+                                                    wrap: char-wrap;
+                                                    vertical-alignment: top;
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: kv.value;
+                                                        font-family: "Consolas";
+                                                        font-size: 12.5px;
+                                                        font-weight: kv.is-anomaly ? 700 : 500;
+                                                        color: kv.is-anomaly ? #B91C1C : #0F172A;
+                                                        wrap: char-wrap;
+                                                    }
+                                                    if kv.extra != "" : Text {
+                                                        text: kv.extra;
+                                                        font-size: 11.5px;
+                                                        color: #64748B;
+                                                        wrap: char-wrap;
+                                                    }
+                                                }
+                                            }
+                                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #F1F5F9; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.vol-params.length == 0 || root.sel-status-code == 2 || root.sel-status-code == 3 : Rectangle {
+                                vertical-stretch: root.vol-params.length == 0 ? 1 : 0;
+                                height: root.vol-params.length == 0 ? 180px : 96px;
+                                background: root.sel-status-code == 2 || root.sel-status-code == 3 ? #FEF2F2 : #F8FAFC;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: root.sel-status-code == 2 || root.sel-status-code == 3 ? #FECACA : #E2E8F0;
+                                clip: true;
+                                ScrollView {
+                                    width: 100%;
+                                    height: 100%;
+                                    content-width: self.visible-width;
+                                    VerticalLayout {
+                                        x: 0px;
+                                        y: 0px;
+                                        padding: 10px;
+                                        width: parent.visible-width;
+                                        alignment: start;
+                                        Text {
+                                            text: root.sel-result;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            color: root.sel-status-code == 2 || root.sel-status-code == 3 ? #B91C1C : #0F172A;
+                                            wrap: char-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ================================================================
+                    // Tab 1: [原始报文 JSON]（可折叠 + 复制）
+                    // ================================================================
+                    if root.inspector-tab == 1 : VerticalLayout {
+                        vertical-stretch: 1;
+                        padding: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            MiniButton {
+                                label: "折叠内层";
+                                clicked => { root.json-fold-preset(1); }
+                            }
+                            MiniButton {
+                                label: "全部展开";
+                                clicked => { root.json-fold-preset(0); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            MiniButton {
+                                label: "复制请求 JSON";
+                                clicked => { root.copy-text-clicked("脱敏请求报文", root.inspector-state.req-json-raw); }
+                            }
+                            MiniButton {
+                                label: "复制返回 JSON";
+                                active: true;
+                                clicked => { root.copy-text-clicked("MCP 原始返回报文", root.inspector-state.resp-json-raw); }
+                            }
+                        }
+
+                        // 脱敏请求参数折叠块
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 4px;
+                            background: #F1F5F9;
+                            border-width: 1px;
+                            border-color: #CBD5E1;
+                            req-hdr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.req-json-expanded = !root.req-json-expanded; }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: (root.req-json-expanded ? "▼ " : "▶ ") + "脱敏请求参数 (" + root.inspector-state.req-meta-label + ")";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #0F172A;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        if root.req-json-expanded : Rectangle {
+                            height: min(176px, max(46px, root.req-json-lines.length * 21px + 8px));
+                            background: #F8FAFC;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            clip: true;
+
+                            ListView {
+                                width: 100%;
+                                height: 100%;
+                                for jline in root.req-json-lines : Rectangle {
+                                    height: 21px;
+                                    background: j-ta.has-hover ? #F1F5F9 : transparent;
+                                    j-ta := TouchArea {
+                                        enabled: jline.is-foldable;
+                                        mouse-cursor: jline.is-foldable ? pointer : default;
+                                        clicked => {
+                                            if jline.is-foldable {
+                                                root.toggle-json-fold(0, jline.fold-path);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 4px;
+                                        Text {
+                                            width: 28px;
+                                            text: "" + jline.line-no;
+                                            font-family: "Consolas";
+                                            font-size: 11px;
+                                            color: #94A3B8;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 20px;
+                                            text: jline.is-foldable ? (jline.is-folded ? "[+]" : "[-]") : " ";
+                                            font-family: "Consolas";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: jline.is-foldable ? #0F766E : #94A3B8;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: jline.indent + jline.text;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            color: jline.is-folded ? #0A4F4A : #0F172A;
+                                            font-weight: jline.is-folded ? 700 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // MCP 原始返回 JSON 折叠块
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 4px;
+                            background: #DFF5F2;
+                            border-width: 1px;
+                            border-color: #99F6E4;
+                            resp-hdr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.resp-json-expanded = !root.resp-json-expanded; }
+                            }
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: (root.resp-json-expanded ? "▼ " : "▶ ") + "MCP 原始返回 JSON (" + root.inspector-state.resp-meta-label + ")";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #0A4F4A;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        if root.resp-json-expanded : Rectangle {
+                            vertical-stretch: 1;
+                            background: #F8FAFC;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            clip: true;
+
+                            ListView {
+                                width: 100%;
+                                height: 100%;
+                                for rline in root.resp-json-lines : Rectangle {
+                                    height: 21px;
+                                    background: rj-ta.has-hover ? #F1F5F9 : transparent;
+                                    rj-ta := TouchArea {
+                                        enabled: rline.is-foldable;
+                                        mouse-cursor: rline.is-foldable ? pointer : default;
+                                        clicked => {
+                                            if rline.is-foldable {
+                                                root.toggle-json-fold(1, rline.fold-path);
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        spacing: 4px;
+                                        Text {
+                                            width: 28px;
+                                            text: "" + rline.line-no;
+                                            font-family: "Consolas";
+                                            font-size: 11px;
+                                            color: #94A3B8;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            width: 20px;
+                                            text: rline.is-foldable ? (rline.is-folded ? "[+]" : "[-]") : " ";
+                                            font-family: "Consolas";
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            color: rline.is-foldable ? #0F766E : #94A3B8;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: rline.indent + rline.text;
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            color: rline.is-folded ? #0A4F4A : #0F172A;
+                                            font-weight: rline.is-folded ? 700 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ================================================================
+                    // Tab 2: [安全与合规审计]
+                    // ================================================================
+                    if root.inspector-tab == 2 : ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.visible-width;
+                            alignment: start;
+                            padding: 12px;
+                            spacing: 10px;
+
+                            // 1. 只读锁状态 (rb)
+                            Rectangle {
+                                background: root.inspector-state.readonly-is-alert ? #FEF2F2 : #F0FDFA;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: root.inspector-state.readonly-is-alert ? #FECACA : #99F6E4;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 5px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "1. 物理检材只读锁状态";
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: #0F172A;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Rectangle {
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: root.inspector-state.readonly-is-alert ? #FEE2E2 : #DFF5F2;
+                                            border-width: 1px;
+                                            border-color: root.inspector-state.readonly-is-alert ? #FECACA : #0F766E;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: root.inspector-state.readonly-badge;
+                                                    font-family: "Consolas";
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: root.inspector-state.readonly-is-alert ? #B91C1C : #0A4F4A;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.inspector-state.readonly-detail;
+                                        font-size: 12px;
+                                        color: root.inspector-state.readonly-is-alert ? #991B1B : #334155;
+                                        wrap: char-wrap;
+                                    }
+                                }
+                            }
+
+                            // 2. 出向 DLP 脱敏命中详情
+                            Rectangle {
+                                background: #FFFFFF;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #CBD5E1;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "2. 出向 DLP 脱敏审计";
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: #0F172A;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Rectangle {
+                                            height: 22px;
+                                            border-radius: 4px;
+                                            background: #F1F5F9;
+                                            border-width: 1px;
+                                            border-color: #CBD5E1;
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                Text {
+                                                    text: "策略: " + root.inspector-state.redaction-policy + " · 掩码 ×" + root.inspector-state.dlp-total-masks;
+                                                    font-family: "Consolas";
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: #334155;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.inspector-state.dlp-summary;
+                                        font-size: 12px;
+                                        color: #475569;
+                                        wrap: char-wrap;
+                                    }
+                                    if root.dlp-hits.length > 0 : Rectangle {
+                                        background: #F8FAFC;
+                                        border-radius: 4px;
+                                        border-width: 1px;
+                                        border-color: #E2E8F0;
+                                        VerticalLayout {
+                                            spacing: 0px;
+                                            for dlp in root.dlp-hits : Rectangle {
+                                                height: dlp.diff-sample != "" ? 46px : 26px;
+                                                VerticalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    padding-top: 4px;
+                                                    padding-bottom: 4px;
+                                                    spacing: 2px;
+                                                    HorizontalLayout {
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: dlp.rule-name;
+                                                            font-size: 11.5px;
+                                                            color: #0F172A;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: dlp.mask-count-text;
+                                                            font-family: "Consolas";
+                                                            font-size: 11.5px;
+                                                            font-weight: 700;
+                                                            color: #0F766E;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    if dlp.diff-sample != "" : Text {
+                                                        text: dlp.diff-sample;
+                                                        font-family: "Consolas";
+                                                        font-size: 11px;
+                                                        color: #64748B;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. 入向防检材 Prompt 注入扫描结果
+                            Rectangle {
+                                background: root.inspector-state.prompt-is-warn ? #FEF3C7 : #FFFFFF;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: root.inspector-state.prompt-is-warn ? #FCD34D : #CBD5E1;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 5px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "3. 入向防检材 Prompt 注入扫描";
+                                            font-size: 12.5px;
+                                            font-weight: 700;
+                                            color: #0F172A;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Rectangle {
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: root.inspector-state.prompt-is-warn ? #FDE68A : #DFF5F2;
+                                            border-width: 1px;
+                                            border-color: root.inspector-state.prompt-is-warn ? #F59E0B : #99F6E4;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: root.inspector-state.prompt-badge;
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: root.inspector-state.prompt-is-warn ? #92400E : #0A4F4A;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: root.inspector-state.prompt-detail;
+                                        font-size: 12px;
+                                        color: root.inspector-state.prompt-is-warn ? #92400E : #475569;
+                                        wrap: char-wrap;
+                                    }
+                                }
+                            }
+
+                            // 4. 哈希保管链记录
+                            Rectangle {
+                                background: #FFFFFF;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #CBD5E1;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "4. 证据与审计日志哈希保管链";
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        color: #0F172A;
+                                    }
+                                    if !root.inspector-state.has-custody : Text {
+                                        text: "本次调用不涉及特定案件检材或落盘操作（全局目录查询 / 协议握手）。";
+                                        font-size: 12px;
+                                        color: #64748B;
+                                        wrap: char-wrap;
+                                    }
+                                    if root.inspector-state.has-custody : VerticalLayout {
+                                        spacing: 5px;
+                                        if root.inspector-state.source-image-sha256 != "" : VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: "绑定源镜像固定 SHA-256:"; font-size: 11.5px; color: #64748B; }
+                                            Text {
+                                                text: root.inspector-state.source-image-sha256;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: #0F172A;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                        if root.inspector-state.artifact-sha256 != "" : VerticalLayout {
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                Text {
+                                                    text: root.inspector-state.artifact-label + ":";
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    color: #0F766E;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                                MiniButton {
+                                                    label: "复制哈希";
+                                                    clicked => { root.copy-text-clicked("文件哈希", root.inspector-state.artifact-sha256); }
+                                                }
+                                            }
+                                            Text {
+                                                text: root.inspector-state.artifact-sha256;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: #0A4F4A;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                        if root.inspector-state.audit-seq-label != "" : VerticalLayout {
+                                            spacing: 2px;
+                                            Text {
+                                                text: "防篡改审计链节点: " + root.inspector-state.audit-seq-label;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                color: #334155;
+                                                wrap: char-wrap;
+                                            }
+                                            Text {
+                                                text: "entry_sha256: " + root.inspector-state.audit-entry-hash;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: #475569;
+                                                wrap: char-wrap;
+                                            }
+                                            Text {
+                                                text: "prev_hash:    " + root.inspector-state.audit-prev-hash;
+                                                font-family: "Consolas";
+                                                font-size: 11.5px;
+                                                color: #64748B;
+                                                wrap: char-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 浮层弹窗式客户端一键接入抽屉（不挤压工作区高度）
+    if root.setup-drawer-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        z: 60;
+        background: #0F172A24;
+
+        TouchArea {
+            clicked => { root.setup-drawer-open = false; }
+        }
+
+        Rectangle {
+            x: parent.width - self.width - 16px;
+            y: 68px;
+            width: min(880px, parent.width - 32px);
+            height: 262px;
+            background: #FFFFFF;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #94A3B8;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "MCP 客户端一键接入配置";
+                        font-size: 13.5px;
+                        font-weight: 700;
+                        color: #0F172A;
+                        vertical-alignment: center;
+                    }
+                    SecondaryButton {
+                        height: 24px;
+                        font-size: 11.5px;
+                        text: "关闭";
+                        clicked => { root.setup-drawer-open = false; }
+                    }
+                }
+
+                Rectangle { height: 1px; background: #E2E8F0; }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+
+                    // 左侧：端点、令牌、工作区及安全开关
+                    VerticalLayout {
+                        horizontal-stretch: 46;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { width: 72px; text: "本地端点"; font-size: 12px; color: #64748B; vertical-alignment: center; }
+                            Text { horizontal-stretch: 1; text: root.mcp-endpoint; font-family: "Consolas"; font-size: 12px; font-weight: 600; color: #0F172A; vertical-alignment: center; overflow: elide; }
+                            SecondaryButton {
+                                height: 24px;
+                                font-size: 11.5px;
+                                text: "复制";
+                                clicked => { root.copy-text-clicked("MCP 端点地址", root.mcp-endpoint); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { width: 72px; text: "Bearer 令牌"; font-size: 12px; color: #64748B; vertical-alignment: center; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.show-token ? root.mcp-bearer-token : "•••••••••••••••••••••••••••••••• (256-bit)";
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #334155;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            SecondaryButton {
+                                height: 24px;
+                                font-size: 11.5px;
+                                text: root.show-token ? "隐藏" : "显示";
+                                clicked => { root.show-token = !root.show-token; }
+                            }
+                            SecondaryButton {
+                                height: 24px;
+                                font-size: 11.5px;
+                                text: "复制";
+                                clicked => { root.copy-text-clicked("Bearer 令牌", root.mcp-bearer-token); }
+                            }
+                            SecondaryButton {
+                                height: 24px;
+                                font-size: 11.5px;
+                                text: "轮换";
+                                clicked => { root.rotate-token-clicked(); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { width: 72px; text: "绑定工作区"; font-size: 12px; color: #64748B; vertical-alignment: center; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.mcp-workspace-root != "" ? root.mcp-workspace-root : "(未指定)";
+                                font-family: "Consolas";
+                                font-size: 11.5px;
+                                color: #334155;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #E2E8F0; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ToggleButton {
+                                label: root.mcp-auto-start ? "✓ 启动自动开启 MCP" : "○ 启动自动开启 MCP";
+                                active: root.mcp-auto-start;
+                                clicked => { root.toggle-auto-start-clicked(); }
+                            }
+                            ToggleButton {
+                                label: root.mcp-allow-raw-pii ? "⚠ 允许 raw PII 输出" : "✓ 强制 PII 脱敏";
+                                active: root.mcp-allow-raw-pii;
+                                clicked => { root.toggle-raw-pii-clicked(); }
+                            }
+                        }
+                    }
+
+                    Rectangle { width: 1px; background: #E2E8F0; }
+
+                    // 右侧：客户端 JSON 模板 / 工具目录预览 + 一键复制
+                    VerticalLayout {
+                        horizontal-stretch: 54;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToggleButton {
+                                label: "Streamable HTTP";
+                                active: root.config-tab == 0;
+                                clicked => { root.config-tab = 0; }
+                            }
+                            ToggleButton {
+                                label: "Stdio 桥接";
+                                active: root.config-tab == 1;
+                                clicked => { root.config-tab = 1; }
+                            }
+                            ToggleButton {
+                                label: "工具目录 (30)";
+                                active: root.config-tab == 2;
+                                clicked => { root.config-tab = 2; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            PrimaryButton {
+                                height: 26px;
+                                font-size: 12px;
+                                text: "一键复制配置";
+                                clicked => {
+                                    if root.config-tab == 0 {
+                                        root.copy-text-clicked("Streamable HTTP 客户端配置", root.http-config-json);
+                                    } else if root.config-tab == 1 {
+                                        root.copy-text-clicked("Stdio 桥接客户端配置", root.bridge-config-json);
+                                    } else {
+                                        root.copy-text-clicked("MCP 工具与资源目录", root.tool-catalog-text);
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #F8FAFC;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: #E2E8F0;
+                            clip: true;
+
+                            ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                content-width: self.visible-width;
+                                VerticalLayout {
+                                    x: 0px;
+                                    y: 0px;
+                                    padding: 8px;
+                                    width: parent.visible-width;
+                                    alignment: start;
+                                    Text {
+                                        text: root.config-tab == 0 ? root.http-config-json : (root.config-tab == 1 ? root.bridge-config-json : root.tool-catalog-text);
+                                        font-family: "Consolas";
+                                        font-size: 12px;
+                                        color: #0F172A;
+                                        wrap: char-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

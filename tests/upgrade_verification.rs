@@ -30,6 +30,7 @@ use sea_tool::case_sqlite::{
 };
 use sea_tool::case_store::create_case;
 use sea_tool::fs_scanner::read_entry_bytes_via_device;
+use sea_tool::mcp::bridge::run_stdio_bridge_loop;
 use sea_tool::mcp::dlp_egress::{evaluate_egress_payload, ExternalMcpTarget};
 use sea_tool::mcp::handlers::{registered_tool_names, McpServer};
 use sea_tool::mcp::http_transport::{
@@ -37,9 +38,16 @@ use sea_tool::mcp::http_transport::{
     McpRequestProcessor,
 };
 use sea_tool::mcp::run_stdio_loop;
+use sea_tool::mcp::runtime::{
+    build_http_client_config_json, build_stdio_bridge_config_json, run_loopback_self_check,
+    EmbeddedMcpManager,
+};
 use sea_tool::mcp::schema::{JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION};
 use sea_tool::mcp::security::{
     compute_query_hash, process_cursor_signer, sanitize_untrusted_text, CursorPayload,
+};
+use sea_tool::mcp::telemetry::{
+    McpActivityEvent, McpActivityObserver, McpCallStatus, McpDirectionTracker,
 };
 use sea_tool::pipeline::{run_single_pass_pipeline, PipelineConfig};
 use sea_tool::rules_engine::RulesEngine;
@@ -373,6 +381,29 @@ fn p0_drf2024_vhd_single_pass_io_and_forensic_ground_truth() {
         "NTFS trailing backup DBR #505983 should resolve back to volume start and recover NTFS files (incl. 三刀.txt & $IFARRUB.jpg)"
     );
 
+    // Search coverage regression on real DRF2024 FAT32+NTFS case index (restore multi-partition view at #128, or switch back after #505983)
+    // First test '齐河' and '三刀' while active view includes NTFS #505983, then switch to FAT32 #128 for '李长琦' / '萧品佳'
+    let q_qihe = store
+        .query_files_page(
+            &FileQueryFilter {
+                search_query: "齐河".to_string(),
+                ..Default::default()
+            },
+            0,
+            50,
+            None,
+        )
+        .unwrap();
+    assert!(
+        q_qihe.iter().any(|f| {
+            f.name.contains("三刀")
+                || f.name.contains("FARRUB")
+                || f.recycle_orig_path.as_deref().unwrap_or("").contains("齐河")
+        }),
+        "searching '齐河' should hit 三刀.txt and recycled 齐河.jpg, got {:?}",
+        q_qihe.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+
     let (vol_128, files_128) = relocate_virtual_dbr(&case_dir, 128).unwrap();
     assert_eq!(files_128.len(), 17, "DBR #128 should recover 17 FAT32 files");
     assert!(
@@ -382,6 +413,38 @@ fn p0_drf2024_vhd_single_pass_io_and_forensic_ground_truth() {
     assert!(
         !vol_128.has_boot_anomaly,
         "#128 relocation bug check: healthy primary partition #128 must clear has_boot_anomaly"
+    );
+
+    let q_lichangqi = store
+        .query_files_page(
+            &FileQueryFilter {
+                search_query: "李长琦".to_string(),
+                ..Default::default()
+            },
+            0,
+            50,
+            None,
+        )
+        .unwrap();
+    assert!(
+        q_lichangqi.len() >= 4,
+        "searching '李长琦' should hit all 4 insurance OLE2 docs (incl. _WRL2937.tmp), got {}",
+        q_lichangqi.len()
+    );
+    let q_xiaopinjia = store
+        .query_files_page(
+            &FileQueryFilter {
+                search_query: "萧品佳".to_string(),
+                ..Default::default()
+            },
+            0,
+            50,
+            None,
+        )
+        .unwrap();
+    assert!(
+        q_xiaopinjia.iter().any(|f| f.name.contains("WRL2937")),
+        "searching '萧品佳' should hit _WRL2937.tmp"
     );
 }
 
@@ -571,6 +634,7 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
                     mtime_utc: "2026-11-18 10:00:00".to_string(),
                     atime_utc: "-".to_string(),
                     ctime_utc: "2026-11-18 10:00:00".to_string(),
+                    etime_utc: String::new(),
                     status_label: if id % 20 == 0 {
                         "已删除".to_string()
                     } else {
@@ -607,6 +671,8 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
                     recycle_orig_path: None,
                     deleted_at_utc: None,
                     blake3: None,
+                    md5: None,
+                    doc_metadata: Vec::new(),
                 });
             }
             store.insert_files_batch(&batch).unwrap();
@@ -857,6 +923,70 @@ fn build_minimal_fat16_image(file_payload: &[u8]) -> Vec<u8> {
     disk
 }
 
+#[test]
+fn partitions_keep_annotations_and_failed_rebuild_keeps_last_snapshot() {
+    use sea_tool::case_store::{load_case_meta, unload_source, update_source_meta};
+    let temp = TempDir::new().unwrap();
+    let mut disk = build_minimal_fat16_image(b"AAAA");
+    let mut second = build_minimal_fat16_image(b"BBBB");
+    disk[2048..2059].copy_from_slice(b"ALPHA   TXT");
+    second[2048..2059].copy_from_slice(b"BETA    TXT");
+    let sector = (disk.len() / 512 + 1) as u32;
+    disk[0x1ce..0x1de].copy_from_slice(&second[0x1be..0x1ce]);
+    disk[0x1ce + 8..0x1ce + 12].copy_from_slice(&sector.to_le_bytes());
+    disk.extend_from_slice(&second);
+    let path = temp.path().join("multi.img");
+    fs::write(&path, disk).unwrap();
+    let case = create_case(temp.path(), "identity", "examiner").unwrap();
+    let dir = Path::new(&case.case_dir);
+    let (_, files) = load_and_analyze_evidence(dir, &path, None, |_, _| {}).unwrap();
+    let alpha = files.iter().find(|f| f.name == "ALPHA.TXT").unwrap().id;
+    let beta = files.iter().find(|f| f.name == "BETA.TXT").unwrap().id;
+    let store = CaseSqliteStore::open_or_create(dir).unwrap();
+    store
+        .append_file_annotation(alpha, EvidenceTag::Notable, "only Alpha", "examiner")
+        .unwrap();
+    let (_, files) = relocate_virtual_dbr(dir, sector as u64).unwrap();
+    assert_eq!(files[0].id, beta);
+    assert!(store.list_file_annotations(beta).unwrap().is_empty());
+    let previous = store.snapshot_epoch().unwrap();
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON files BEGIN SELECT RAISE(FAIL,'simulated storage failure'); END;").unwrap();
+    assert!(relocate_virtual_dbr(dir, 1).is_err());
+    assert_eq!(store.snapshot_epoch().unwrap(), previous);
+    assert_eq!(
+        load_case_meta(dir).unwrap().active_dbr_sector,
+        Some(sector as u64)
+    );
+    assert_eq!(
+        store.get_file_by_id(beta).unwrap().unwrap().name,
+        "BETA.TXT"
+    );
+    conn.execute_batch("DROP TRIGGER fail_write").unwrap();
+    let (_, files) = relocate_virtual_dbr(dir, 1).unwrap();
+    assert_eq!((files[0].id, files[0].tag), (alpha, EvidenceTag::Notable));
+    assert_eq!(
+        store.list_file_annotations(alpha).unwrap()[0].note,
+        "only Alpha"
+    );
+    let source = load_case_meta(dir).unwrap().source_image.unwrap();
+    let other = create_case(temp.path(), "other", "examiner").unwrap();
+    assert!(
+        update_source_meta(Path::new(&other.case_dir), &source, |_| panic!(
+            "wrong case"
+        ))
+        .is_err()
+    );
+    unload_source(dir, &source).unwrap();
+    assert!(store.load_volume_state().unwrap().is_none());
+    assert!(update_source_meta(dir, &source, |_| panic!("stale image")).is_err());
+    let (_, files) = load_and_analyze_evidence(dir, &path, None, |_, _| {}).unwrap();
+    assert_eq!(
+        files.iter().find(|f| f.id == alpha).unwrap().tag,
+        EvidenceTag::Notable
+    );
+}
+
 fn rpc_call_direct(srv: &McpServer, id: i64, method: &str, params: Value) -> JsonRpcResponse {
     srv.handle_json_rpc(
         JsonRpcRequest {
@@ -884,6 +1014,17 @@ impl Write for SharedStdioBuf {
     }
 }
 
+fn tool_err_code_from_resp(resp: &JsonRpcResponse) -> i32 {
+    if let Some(err) = &resp.error {
+        return err.code;
+    }
+    let res = resp.result.as_ref().expect("expected CallToolResult");
+    assert_eq!(res["isError"], true, "expected isError=true, got: {res}");
+    res["structuredContent"]["error_code"]
+        .as_i64()
+        .expect("expected structuredContent.error_code") as i32
+}
+
 #[test]
 fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     let _shared = GLOBAL_RESOURCE_MEASUREMENT_GATE
@@ -904,8 +1045,8 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     enable_case_audit_signing(&case_dir).unwrap();
     load_and_analyze_evidence(&case_dir, &img_path, None, |_, _| {}).unwrap();
 
-    // 1. stdio MCP NDJSON transport + 12 tools + prompt injection/RLO/Tag strip + PII window redaction
-    assert_eq!(registered_tool_names().len(), 12);
+    // 1. stdio MCP NDJSON transport + 30 tools + prompt injection/RLO/Tag strip + PII window redaction
+    assert_eq!(registered_tool_names().len(), 30);
     let srv = Arc::new(McpServer::new(ws.clone(), false));
 
     let stdio_in = format!(
@@ -921,7 +1062,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     let lines: Vec<String> = out_str.lines().map(|s| s.to_string()).collect();
     assert_eq!(lines.len(), 2, "notification must produce 0 responses, got {lines:?}");
     let list_resp: Value = serde_json::from_str(&lines[1]).unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 30);
 
     // 5-layer prompt injection + RLO + Unicode Tag stripping
     let (cleaned, tags) =
@@ -941,7 +1082,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
             "arguments": { "case_id": meta.case_id, "file_id": 1, "redaction_mode": "raw" }
         }),
     );
-    assert_eq!(raw_err.error.as_ref().unwrap().code, ERR_POLICY_RAW_PII_FORBIDDEN);
+    assert_eq!(tool_err_code_from_resp(&raw_err), ERR_POLICY_RAW_PII_FORBIDDEN);
 
     let fw = rpc_call_direct(
         &srv,
@@ -956,6 +1097,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     assert!(!fw_s.contains("192.168.10.5"));
     assert!(!fw_s.contains("13800138000"));
     assert!(!fw_s.contains("6222021900047712880"));
+    assert!(!fw_s.contains("31 33 38 30 30"), "hex dump must redact phone bytes");
     assert!(!fw_s.contains('\u{202E}'));
     assert!(!fw_s.contains('\u{E0041}'));
     assert!(fw_s.contains("[RFC1918_PRIVATE]"));
@@ -984,7 +1126,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
             "arguments": { "case_id": meta.case_id, "format": "md", "filename": "bad.html" }
         }),
     );
-    assert_eq!(html_err.error.as_ref().unwrap().code, ERR_HTML_EXPORT_FORBIDDEN);
+    assert_eq!(tool_err_code_from_resp(&html_err), ERR_HTML_EXPORT_FORBIDDEN);
 
     let trav_err = rpc_call_direct(
         &srv,
@@ -995,7 +1137,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
             "arguments": { "case_id": meta.case_id, "format": "md", "filename": "../escape.md" }
         }),
     );
-    assert_eq!(trav_err.error.as_ref().unwrap().code, ERR_PATH_TRAVERSAL_BLOCKED);
+    assert_eq!(tool_err_code_from_resp(&trav_err), ERR_PATH_TRAVERSAL_BLOCKED);
 
     let inside_ev = case_dir.join("inside_case.dd");
     fs::write(&inside_ev, b"dummy").unwrap();
@@ -1021,7 +1163,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
         }),
     );
     assert_eq!(
-        mcp_iso_err.error.as_ref().unwrap().code,
+        tool_err_code_from_resp(&mcp_iso_err),
         ERR_PATH_TRAVERSAL_BLOCKED
     );
 
@@ -1054,7 +1196,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
             "arguments": { "case_id": meta.case_id, "cursor": "tampered.payload" }
         }),
     );
-    assert_eq!(bad_cur.error.as_ref().unwrap().code, ERR_INVALID_CURSOR);
+    assert_eq!(tool_err_code_from_resp(&bad_cur), ERR_INVALID_CURSOR);
 
     let reloc = rpc_call_direct(
         &srv,
@@ -1077,7 +1219,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
         }),
     );
     assert_eq!(
-        stale_cur.error.as_ref().unwrap().code,
+        tool_err_code_from_resp(&stale_cur),
         ERR_CURSOR_EXPIRED_OR_VOLUME_CHANGED
     );
 
@@ -1364,4 +1506,236 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     let r_del = verify_audit_chain(&log_dir).unwrap();
     assert!(!r_del.valid);
     assert_eq!(r_del.broken_at_seq, Some(2));
+}
+
+struct TestMcpTelemetryCollector {
+    tracker: Arc<Mutex<McpDirectionTracker>>,
+    mutated_cases: Arc<Mutex<Vec<String>>>,
+}
+
+impl McpActivityObserver for TestMcpTelemetryCollector {
+    fn on_event(&self, event: McpActivityEvent) {
+        if let Some(cid) = self.tracker.lock().unwrap().apply_event(event) {
+            self.mutated_cases.lock().unwrap().push(cid);
+        }
+    }
+}
+
+#[test]
+fn p2_embedded_mcp_bridge_direction_telemetry_and_security_blocks_work_end_to_end() {
+    let _shared = GLOBAL_RESOURCE_MEASUREMENT_GATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("cases");
+    let ev_dir = tmp.path().join("evidence");
+    fs::create_dir_all(&ev_dir).unwrap();
+    let img_path = ev_dir.join("embedded_e2e.dd");
+    fs::write(&img_path, build_minimal_fat16_image(b"Suspicious payload 198.51.100.42\n")).unwrap();
+
+    let meta = create_case(&ws, "EmbeddedMcpE2E", "investigator").unwrap();
+    let case_dir = PathBuf::from(&meta.case_dir);
+    load_and_analyze_evidence(&case_dir, &img_path, None, |_, _| {}).unwrap();
+
+    let tracker = Arc::new(Mutex::new(McpDirectionTracker::default()));
+    let mutated_cases = Arc::new(Mutex::new(Vec::new()));
+    let observer: Arc<dyn McpActivityObserver> = Arc::new(TestMcpTelemetryCollector {
+        tracker: Arc::clone(&tracker),
+        mutated_cases: Arc::clone(&mutated_cases),
+    });
+
+    let mgr = EmbeddedMcpManager::new(tmp.path().join("empty_ws"), false, observer);
+    let token = generate_random_bearer_token().unwrap();
+    let addr = mgr.start(0, token.clone()).unwrap();
+    assert!(mgr.is_running());
+
+    // Dynamically switch workspace & active GUI case while server is running
+    mgr.set_workspace_root(ws.clone());
+    mgr.set_active_case_id(Some(meta.case_name.clone()));
+
+    let self_check_msg =
+        run_loopback_self_check(addr.port(), &token, Some(&meta.case_name)).unwrap();
+    assert!(self_check_msg.contains("30 个取证工具就绪"));
+    assert!(self_check_msg.contains("1 个案件"));
+
+    // Verify generated config snippets carry required Origin & Bearer or --bridge + SEATOOL_MCP_TOKEN env
+    let http_cfg = build_http_client_config_json(addr.port(), &token);
+    assert!(http_cfg.contains(&format!("http://127.0.0.1:{}/mcp", addr.port())));
+    assert!(http_cfg.contains("Origin"));
+    let bridge_cfg = build_stdio_bridge_config_json(Path::new("seatool-mcp.exe"), addr.port(), &token);
+    assert!(bridge_cfg.contains("--bridge"));
+    assert!(bridge_cfg.contains("SEATOOL_MCP_TOKEN"));
+
+    // Run full 5-phase AI workflow over stdio-to-HTTP/SSE bridge (including Stage 04 Findings Ledger)
+    let endpoint = format!("http://{addr}/mcp");
+    let bridge_input = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":MCP_PROTOCOL_VERSION,"clientInfo":{"name":"claude-e2e","version":"2.0"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"seatool_list_cases","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"seatool_get_volume_analysis","arguments":{"case_id":meta.case_id}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"seatool_list_files","arguments":{"case_id":meta.case_id}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"seatool_read_file_window","arguments":{"case_id":meta.case_id,"file_id":1,"length":256}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"seatool_verify_evidence_integrity","arguments":{"case_id":meta.case_id},"_meta":{"progressToken":"e2e-prog"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"seatool_pin_finding","arguments":{"case_id":meta.case_id,"title":"外联载荷确认","category":"涉案文件","evidence_anchor":"/NOTES.TXT","raw_excerpt":"Suspicious payload 198.51.100.42","reasoning":"Primary evidence payload observed at file #1"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"seatool_pin_finding","arguments":{"case_id":meta.case_id,"title":"MBR 扇区待核验线索","category":"关键偏移命中","evidence_anchor":"0x0000","raw_excerpt":"EB 3C 90","reasoning":"Temporary hypothesis to be excluded by investigator"}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"seatool_append_file_annotation","arguments":{"case_id":meta.case_id,"file_id":1,"tag":"Notable","note":"External C2 IP confirmed"}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"seatool_export_markdown_report","arguments":{"case_id":meta.case_id,"format":"md","filename":"forbidden.html"}}}),
+    );
+    let out_buf = SharedStdioBuf::default();
+    run_stdio_bridge_loop(
+        &endpoint,
+        &token,
+        std::io::Cursor::new(bridge_input.as_bytes()),
+        out_buf.clone(),
+    )
+    .unwrap();
+    let bridge_out = String::from_utf8(out_buf.0.lock().unwrap().clone()).unwrap();
+    assert!(bridge_out.contains("notifications/progress"));
+    assert!(bridge_out.contains("forbidden.html") || bridge_out.contains("-32015"));
+
+    // Verify annotation & pinned findings persisted into SQLite and mutation event captured
+    let store = CaseSqliteStore::open_or_create(&case_dir).unwrap();
+    let anns = store.list_file_annotations(1).unwrap();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].note, "External C2 IP confirmed");
+    assert_eq!(store.get_finding_counts().unwrap().pending, 2);
+    assert!(mutated_cases.lock().unwrap().iter().any(|c| c == &meta.case_id));
+
+    // Verify local HTTP REST API: unauthenticated -> 401; authenticated -> toggles verified/excluded + syncs report & audit log
+    {
+        use std::io::Read as _;
+        let mut s_unauth = std::net::TcpStream::connect(addr).unwrap();
+        let req_unauth = format!(
+            "GET /api/cases/{}/findings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1\r\nConnection: close\r\n\r\n",
+            meta.case_id, addr.port()
+        );
+        s_unauth.write_all(req_unauth.as_bytes()).unwrap();
+        let mut resp_unauth = String::new();
+        let _ = s_unauth.read_to_string(&mut resp_unauth);
+        assert!(resp_unauth.starts_with("HTTP/1.1 401"), "unauth REST must 401: {resp_unauth}");
+
+        let post_status = |fid: u64, st: &str| {
+            let body = json!({ "status": st, "actor": "reviewer-1" }).to_string();
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /api/cases/{}/findings/{fid}/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                meta.case_id,
+                addr.port(),
+                body.len(),
+                body
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 200"), "POST finding status failed: {resp}");
+            resp
+        };
+        let r1 = post_status(1, "verified");
+        assert!(r1.contains("\"verified\":1"));
+        let r2 = post_status(2, "excluded");
+        assert!(r2.contains("\"excluded\":1"));
+
+        let mut s_list = std::net::TcpStream::connect(addr).unwrap();
+        let req_list = format!(
+            "GET /api/cases/{}/findings HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+            meta.case_id, addr.port()
+        );
+        s_list.write_all(req_list.as_bytes()).unwrap();
+        let mut resp_list = String::new();
+        let _ = s_list.read_to_string(&mut resp_list);
+        assert!(resp_list.starts_with("HTTP/1.1 200"));
+        assert!(resp_list.contains("外联载荷确认"));
+        let logs_after_rest = read_logs_desc(&case_dir).unwrap();
+        assert!(logs_after_rest.iter().any(|e| e.action == "FINDING_STATUS_UPDATE"));
+    }
+
+    // Verify HTTP 403 / 401 rejections are also surfaced into the real-time telemetry feed
+    {
+        use std::io::Read as _;
+        let mut s403 = std::net::TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.invalid\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            addr.port()
+        );
+        s403.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s403.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 403"));
+    }
+
+    let snap = tracker.lock().unwrap().clone();
+    assert!(snap.server_running);
+    assert!(snap.active_client.contains("claude-e2e"));
+    assert!(snap.phase_counts.iter().all(|&c| c > 0), "all 5 phases should have activity: {:?}", snap.phase_counts);
+    let traj = snap.trajectory_text();
+    assert!(traj.contains("案件定位"));
+    assert!(traj.contains("卷结构探查"));
+    assert!(traj.contains("文件勘验"));
+    assert!(traj.contains("线索与验真"));
+    assert!(traj.contains("报告固定"));
+    assert!(snap.blocked_calls >= 2);
+    assert!(snap.last_event_was_block);
+    assert!(snap.records.iter().any(|r| r.status == McpCallStatus::Blocked));
+
+    // Verify verification persisted into case_meta & reflected in report + precise pii_masked tags
+    let fresh_meta = sea_tool::case_store::load_case_meta(&case_dir).unwrap();
+    assert_eq!(
+        fresh_meta.source_image.as_ref().and_then(|s| s.verify_passed),
+        Some(true),
+        "seatool_verify_evidence_integrity must persist verify_passed into case_meta.json"
+    );
+    let rpt_after = mgr
+        .server()
+        .handle_json_rpc(
+            sea_tool::mcp::schema::JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(99)),
+                method: "tools/call".to_string(),
+                params: Some(json!({
+                    "name": "seatool_generate_report_preview",
+                    "arguments": { "case_id": meta.case_id, "section": 1 }
+                })),
+            },
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let sec1_md = rpt_after.result.as_ref().unwrap()["structuredContent"]["untrusted_report"]["payload"]["markdown"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        sec1_md.contains("已复核一致"),
+        "expected section 1 report to reflect persisted verification pass, got: {sec1_md}"
+    );
+    let rpt_sec3 = mgr
+        .server()
+        .handle_json_rpc(
+            sea_tool::mcp::schema::JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(100)),
+                method: "tools/call".to_string(),
+                params: Some(json!({
+                    "name": "seatool_generate_report_preview",
+                    "arguments": { "case_id": meta.case_id, "section": 3 }
+                })),
+            },
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let sec3_md = rpt_sec3.result.as_ref().unwrap()["structuredContent"]["untrusted_report"]["payload"]["markdown"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        sec3_md.contains("案件证据篮与验真结论")
+            && sec3_md.contains("外联载荷确认")
+            && !sec3_md.contains("MBR 扇区待核验线索"),
+        "expected Stage 05 section 3 report to include verified finding and omit excluded finding, got: {sec3_md}"
+    );
+
+    mgr.stop();
+    assert!(!mgr.is_running());
 }

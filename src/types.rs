@@ -50,6 +50,44 @@ impl EvidenceTag {
     pub fn is_tagged(self) -> bool {
         !matches!(self, Self::None)
     }
+
+    pub fn ui_options() -> [&'static str; 3] {
+        ["无标记", "Notable (重点)", "FollowUp (待查)"]
+    }
+
+    pub fn from_ui_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Notable,
+            2 => Self::FollowUp,
+            _ => Self::None,
+        }
+    }
+
+    pub fn to_ui_index(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::Notable | Self::Bookmark => 1,
+            Self::FollowUp => 2,
+        }
+    }
+}
+
+#[cfg(test)]
+mod evidence_tag_ui_tests {
+    use super::EvidenceTag;
+
+    #[test]
+    fn evidence_tag_ui_mapping_folds_bookmark_into_notable() {
+        assert_eq!(EvidenceTag::ui_options().len(), 3);
+        assert_eq!(EvidenceTag::from_ui_index(0), EvidenceTag::None);
+        assert_eq!(EvidenceTag::from_ui_index(1), EvidenceTag::Notable);
+        assert_eq!(EvidenceTag::from_ui_index(2), EvidenceTag::FollowUp);
+        assert_eq!(EvidenceTag::from_ui_index(99), EvidenceTag::None);
+        assert_eq!(EvidenceTag::None.to_ui_index(), 0);
+        assert_eq!(EvidenceTag::Notable.to_ui_index(), 1);
+        assert_eq!(EvidenceTag::Bookmark.to_ui_index(), 1);
+        assert_eq!(EvidenceTag::FollowUp.to_ui_index(), 2);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +235,8 @@ pub struct ForensicFileEntry {
     pub mtime_utc: String,
     pub atime_utc: String,
     pub ctime_utc: String,
+    #[serde(default)]
+    pub etime_utc: String,
     pub status_label: String,
     pub is_deleted: bool,
     pub is_hidden: bool,
@@ -239,6 +279,10 @@ pub struct ForensicFileEntry {
     pub deleted_at_utc: Option<String>,
     #[serde(default)]
     pub blake3: Option<String>,
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub doc_metadata: Vec<KeyValuePair>,
 }
 
 impl ForensicFileEntry {
@@ -433,17 +477,29 @@ pub trait VirtualBlockDevice: Send + Sync {
     /// Container metadata and validation status.
     fn container_info(&self) -> &ContainerInfo;
 
+    /// Ordered container files contributing bytes to this device (entry image first for VHD).
+    fn backing_paths(&self) -> &[std::path::PathBuf] {
+        &[]
+    }
+
     /// Reads up to `buf.len()` bytes at logical byte `offset`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String>;
 
     /// Reads exactly `buf.len()` bytes at logical byte `offset`, failing on short read.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        let read = self.read_at(offset, buf)?;
-        if read < buf.len() {
-            return Err(format!(
-                "short read at offset {offset}: got {read} of {} bytes",
-                buf.len()
-            ));
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = offset
+                .checked_add(done as u64)
+                .ok_or("read offset overflow")?;
+            let n = self.read_at(pos, &mut buf[done..])?;
+            if n == 0 || n > buf.len() - done {
+                return Err(format!(
+                    "short read at offset {pos}: expected {} more bytes",
+                    buf.len() - done
+                ));
+            }
+            done += n;
         }
         Ok(())
     }
@@ -628,7 +684,24 @@ pub enum TimelineSource {
     RecycleBin,
     RegistryHive,
     WindowsEvtx,
+    LinuxLog,
     ExifMetadata,
+    BrowserHistory,
+    WindowsLnk,
+    WindowsPrefetch,
+}
+
+/// Extracted OS-level host profiling or artifact record (Windows Registry / Linux logs & configs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostArtifactRecord {
+    pub id: u64,
+    pub os_family: String,
+    pub category: String,
+    pub subject: String,
+    pub detail: String,
+    pub timestamp_utc: Option<String>,
+    pub source_path: String,
+    pub file_id: Option<usize>,
 }
 
 /// Normalized forensic timeline event across filesystem, log, registry, EVTX, and EXIF sources.
@@ -739,8 +812,131 @@ pub struct FileAnnotation {
     pub created_at_utc: String,
 }
 
+/// Canonical classification category for pinned findings in Stage 04 (`04 线索与验真`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FindingCategory {
+    #[serde(rename = "卷结构异常")]
+    VolumeAnomaly,
+    #[serde(rename = "关键偏移命中")]
+    OffsetHit,
+    #[serde(rename = "涉案文件")]
+    EvidenceFile,
+    #[serde(rename = "关联线索")]
+    CorrelatedClue,
+}
+
+impl FindingCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VolumeAnomaly => "卷结构异常",
+            Self::OffsetHit => "关键偏移命中",
+            Self::EvidenceFile => "涉案文件",
+            Self::CorrelatedClue => "关联线索",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed {
+            "卷结构异常" => return Ok(Self::VolumeAnomaly),
+            "关键偏移命中" => return Ok(Self::OffsetHit),
+            "涉案文件" => return Ok(Self::EvidenceFile),
+            "关联线索" => return Ok(Self::CorrelatedClue),
+            _ => {}
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "volume_anomaly" | "volumeanomaly" => Ok(Self::VolumeAnomaly),
+            "offset_hit" | "offsethit" => Ok(Self::OffsetHit),
+            "evidence_file" | "evidencefile" => Ok(Self::EvidenceFile),
+            "correlated_clue" | "correlatedclue" => Ok(Self::CorrelatedClue),
+            _ => Err(format!(
+                "Invalid finding category '{trimmed}': expected '卷结构异常', '关键偏移命中', '涉案文件', or '关联线索'."
+            )),
+        }
+    }
+}
+
+/// Human review lifecycle state for a finding pinned in the Findings Ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingStatus {
+    #[default]
+    Pending,
+    Verified,
+    Excluded,
+}
+
+impl FindingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Verified => "verified",
+            Self::Excluded => "excluded",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Pending => "待核验",
+            Self::Verified => "已验真",
+            Self::Excluded => "已排除",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        match trimmed {
+            "待核验" => return Ok(Self::Pending),
+            "已验真" => return Ok(Self::Verified),
+            "已排除" => return Ok(Self::Excluded),
+            _ => {}
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "verified" => Ok(Self::Verified),
+            "excluded" => Ok(Self::Excluded),
+            _ => Err(format!(
+                "Invalid finding status '{trimmed}': expected 'pending', 'verified', or 'excluded'."
+            )),
+        }
+    }
+}
+
+/// Aggregated status counts across all findings in a case's Findings Ledger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingCounts {
+    pub total: usize,
+    pub pending: usize,
+    pub verified: usize,
+    pub excluded: usize,
+}
+
+/// Verified forensic conclusion persisted in `findings_ledger` (Stage 04: 案件证据篮).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingRecord {
+    pub id: u64,
+    pub case_id: String,
+    pub title: String,
+    pub category: FindingCategory,
+    pub evidence_anchor: String,
+    pub anchor_kind: String,
+    pub resolved_file_id: Option<usize>,
+    pub resolved_byte_offset: Option<u64>,
+    pub resolved_sector: Option<u64>,
+    pub anchor_sha256: Option<String>,
+    pub raw_excerpt: String,
+    pub reasoning: String,
+    pub status: FindingStatus,
+    pub verification_source: String,
+    pub actor: String,
+    pub reviewer: Option<String>,
+    pub reviewer_note: String,
+    pub created_at_utc: String,
+    pub updated_at_utc: String,
+}
+
 // ============================================================================
-// Standardized MCP JSON-RPC Error Codes (-32001 .. -32016)
+// Standardized MCP JSON-RPC Error Codes (-32001 .. -32017)
 // ============================================================================
 
 pub const ERR_ISOLATION_BLOCK: i32 = -32001;
@@ -759,6 +955,7 @@ pub const ERR_AUDIT_LOG_FAILED: i32 = -32013;
 pub const ERR_HUMAN_APPROVAL_REQUIRED: i32 = -32014;
 pub const ERR_HTML_EXPORT_FORBIDDEN: i32 = -32015;
 pub const ERR_PATH_TRAVERSAL_BLOCKED: i32 = -32016;
+pub const ERR_EVIDENCE_HALLUCINATION_BLOCKED: i32 = -32017;
 
 #[cfg(test)]
 mod tests {

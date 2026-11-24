@@ -58,6 +58,8 @@ pub struct CaseAuditKeyFile {
     pub algorithm: String,
     pub public_key_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpapi_secret_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key_hex: Option<String>,
     pub created_at_utc: String,
 }
@@ -238,7 +240,123 @@ mod os_lock {
     }
 }
 
+#[cfg(windows)]
+mod dpapi {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x0000_0001;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *mut DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *mut DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *mut DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *mut DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut copy = plain.to_vec();
+        let mut in_blob = DataBlob {
+            cb_data: copy.len().min(u32::MAX as usize) as u32,
+            pb_data: copy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let descr: Vec<u16> = "SeaToolEd25519AuditKey\0".encode_utf16().collect();
+        let ok = unsafe {
+            CryptProtectData(
+                &mut in_blob,
+                descr.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        copy.fill(0);
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(format!(
+                "DPAPI 保护审计签名私钥失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let protected =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(protected)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut copy = cipher.to_vec();
+        let mut in_blob = DataBlob {
+            cb_data: copy.len().min(u32::MAX as usize) as u32,
+            pb_data: copy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &mut in_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(format!(
+                "DPAPI 解密审计签名私钥失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let plain =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            std::ptr::write_bytes(out_blob.pb_data, 0, out_blob.cb_data as usize);
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(plain)
+    }
+}
+
 /// 为指定案件启用可选 Ed25519 审计签名密钥（若已存在则直接读取返回）。
+/// Windows 平台默认通过 DPAPI (`CryptProtectData`) 加密私钥，磁盘不再落盘明文私钥。
 pub fn enable_case_audit_signing(case_dir: &Path) -> Result<CaseAuditKeyFile, String> {
     let _lock = os_lock::AuditFileLock::acquire(&case_dir.join(AUDIT_LOCK_FILENAME))?;
     let key_path = case_dir.join(AUDIT_KEY_FILENAME);
@@ -259,11 +377,22 @@ pub fn enable_case_audit_signing(case_dir: &Path) -> Result<CaseAuditKeyFile, St
     let pub_hex = hex::encode(pub_bytes);
     let key_id_full = hex::encode(Sha256::digest(pub_bytes));
 
+    #[cfg(windows)]
+    let (dpapi_secret_hex, secret_key_hex) = {
+        let protected = dpapi::protect(&seed)?;
+        (Some(hex::encode(protected)), None)
+    };
+    #[cfg(not(windows))]
+    let (dpapi_secret_hex, secret_key_hex) = (None, Some(hex::encode(seed)));
+
+    seed.fill(0);
+
     let key_file = CaseAuditKeyFile {
         key_id: key_id_full[..16].to_string(),
         algorithm: "Ed25519".to_string(),
         public_key_hex: pub_hex,
-        secret_key_hex: Some(hex::encode(seed)),
+        dpapi_secret_hex,
+        secret_key_hex,
         created_at_utc: Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
     };
     let json = serde_json::to_string_pretty(&key_file)
@@ -281,14 +410,34 @@ fn load_case_signing_key(case_dir: &Path) -> Result<Option<SigningKey>, String> 
         .map_err(|e| format!("读取 {AUDIT_KEY_FILENAME} 失败: {e}"))?;
     let key_file: CaseAuditKeyFile = serde_json::from_str(&raw)
         .map_err(|e| format!("解析 {AUDIT_KEY_FILENAME} 失败: {e}"))?;
+
+    #[cfg(windows)]
+    if let Some(dpapi_hex) = key_file.dpapi_secret_hex.as_deref() {
+        let cipher = hex::decode(dpapi_hex.trim())
+            .map_err(|e| format!("解码 DPAPI 密文十六进制失败: {e}"))?;
+        let mut plain = dpapi::unprotect(&cipher)?;
+        let seed: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Ed25519 私钥长度无效（期望 32 字节）".to_string())?;
+        plain.fill(0);
+        return Ok(Some(SigningKey::from_bytes(&seed)));
+    }
+    #[cfg(not(windows))]
+    if key_file.dpapi_secret_hex.is_some() && key_file.secret_key_hex.is_none() {
+        return Err("当前非 Windows 平台无法解密 Windows DPAPI 保护的审计签名私钥".to_string());
+    }
+
     let Some(secret_hex) = key_file.secret_key_hex else {
         return Ok(None);
     };
-    let secret_bytes = hex::decode(secret_hex.trim())
+    let mut secret_bytes = hex::decode(secret_hex.trim())
         .map_err(|e| format!("解码 Ed25519 私钥十六进制失败: {e}"))?;
     let seed: [u8; 32] = secret_bytes
+        .as_slice()
         .try_into()
         .map_err(|_| "Ed25519 私钥长度无效（期望 32 字节）".to_string())?;
+    secret_bytes.fill(0);
     Ok(Some(SigningKey::from_bytes(&seed)))
 }
 
@@ -498,17 +647,31 @@ pub fn export_logs_jsonl(case_dir: &Path, dest_path: &Path) -> Result<(), String
 /// 3. 重算每条记录 SHA-256 并比对 `entry_sha256`；
 /// 4. 若存在 `ed25519_sig`，使用 `case_audit_key.json` 公钥执行 Ed25519 严格验签。
 pub fn verify_audit_chain(case_dir: &Path) -> Result<AuditChainReport, String> {
-    let _lock = os_lock::AuditFileLock::acquire(&case_dir.join(AUDIT_LOCK_FILENAME)).ok();
+    let _lock = os_lock::AuditFileLock::acquire(&case_dir.join(AUDIT_LOCK_FILENAME))?;
+    verify_audit_chain_locked(case_dir)
+}
+
+pub(crate) fn report_audit_snapshot(
+    case_dir: &Path,
+    verify: bool,
+) -> Result<(Vec<AuditEntry>, Option<AuditChainReport>), String> {
+    let _lock = os_lock::AuditFileLock::acquire(&case_dir.join(AUDIT_LOCK_FILENAME))?;
+    let entries = read_logs_desc(case_dir)?;
+    let chain = if verify { Some(verify_audit_chain_locked(case_dir)?) } else { None };
+    Ok((entries, chain))
+}
+
+fn verify_audit_chain_locked(case_dir: &Path) -> Result<AuditChainReport, String> {
     let log_path = case_dir.join("audit_log.jsonl");
     if !log_path.exists() {
         return Ok(AuditChainReport {
-            valid: true,
+            valid: false,
             total_entries: 0,
             verified_entries: 0,
             broken_at_seq: None,
             head_sha256: AUDIT_GENESIS_HASH.to_string(),
             signature_verified: None,
-            detail: "审计日志尚无记录（空链，创世摘要完整）。".to_string(),
+            detail: "审计日志缺失，无法验真。".to_string(),
         });
     }
 
@@ -526,13 +689,13 @@ pub fn verify_audit_chain(case_dir: &Path) -> Result<AuditChainReport, String> {
     let total_entries = lines.len();
     if total_entries == 0 {
         return Ok(AuditChainReport {
-            valid: true,
+            valid: false,
             total_entries: 0,
             verified_entries: 0,
             broken_at_seq: None,
             head_sha256: AUDIT_GENESIS_HASH.to_string(),
             signature_verified: None,
-            detail: "审计日志文件为空（0 条记录）。".to_string(),
+            detail: "审计日志为空，无法验真。".to_string(),
         });
     }
 
@@ -558,6 +721,13 @@ pub fn verify_audit_chain(case_dir: &Path) -> Result<AuditChainReport, String> {
             }
         };
 
+        if idx == 0 && case_dir.join("case_meta.json").is_file() && entry.action != "CASE_CREATE" {
+            return Ok(AuditChainReport {
+                valid: false, total_entries, verified_entries: 0, broken_at_seq: Some(1),
+                head_sha256: AUDIT_GENESIS_HASH.into(), signature_verified: None,
+                detail: "案件审计链缺少建案首条记录。".into(),
+            });
+        }
         if entry.seq != expected_seq {
             return Ok(AuditChainReport {
                 valid: false,
@@ -700,6 +870,23 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn established_case_requires_its_creation_record() {
+        let tmp = TempDir::new().unwrap();
+        let meta = crate::case_store::create_case(tmp.path(), "check", "review").unwrap();
+        let dir = Path::new(&meta.case_dir);
+        let log = dir.join("audit_log.jsonl");
+        assert!(verify_audit_chain(dir).unwrap().valid);
+        std::fs::rename(&log, dir.join("original.jsonl")).unwrap();
+        let missing = verify_audit_chain(dir).unwrap();
+        assert!(!missing.valid && missing.detail.contains("缺失"));
+        std::fs::write(&log, b"").unwrap();
+        let empty = verify_audit_chain(dir).unwrap();
+        assert!(!empty.valid && empty.detail.contains("为空"));
+        append_log(dir, "review", "READ", "test", AuditStatus::Success).unwrap();
+        assert!(!verify_audit_chain(dir).unwrap().valid);
+    }
+
+    #[test]
     fn audit_chain_detects_tamper_and_deleted_line() {
         let tmp = TempDir::new().unwrap();
         let case_dir = tmp.path();
@@ -814,5 +1001,50 @@ mod tests {
         assert!(report.valid, "chain failed: {}", report.detail);
         assert_eq!(report.total_entries, total);
         assert_eq!(report.verified_entries, total);
+    }
+
+    #[test]
+    fn ed25519_signing_key_uses_dpapi_and_reads_legacy_plaintext() {
+        let tmp = TempDir::new().unwrap();
+        let dpapi_dir = tmp.path().join("dpapi_case");
+        fs::create_dir_all(&dpapi_dir).unwrap();
+        let key_info = enable_case_audit_signing(&dpapi_dir).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(key_info.dpapi_secret_hex.is_some());
+            assert!(key_info.secret_key_hex.is_none());
+            let raw_json = fs::read_to_string(dpapi_dir.join(AUDIT_KEY_FILENAME)).unwrap();
+            assert!(!raw_json.contains("secret_key_hex"));
+        }
+        let e = append_log(&dpapi_dir, "alice", "CASE_CREATE", "c1", AuditStatus::Success).unwrap();
+        assert!(e.ed25519_sig.is_some());
+        let rep = verify_audit_chain(&dpapi_dir).unwrap();
+        assert!(rep.valid);
+        assert_eq!(rep.signature_verified, Some(true));
+
+        // Verify backward compatibility with legacy plaintext secret_key_hex files
+        let legacy_dir = tmp.path().join("legacy_case");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let seed = [0x42u8; 32];
+        let sk = SigningKey::from_bytes(&seed);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let legacy_file = CaseAuditKeyFile {
+            key_id: "legacykeyid00001".to_string(),
+            algorithm: "Ed25519".to_string(),
+            public_key_hex: pub_hex,
+            dpapi_secret_hex: None,
+            secret_key_hex: Some(hex::encode(seed)),
+            created_at_utc: "2026-01-01 00:00:00 UTC".to_string(),
+        };
+        fs::write(
+            legacy_dir.join(AUDIT_KEY_FILENAME),
+            serde_json::to_string_pretty(&legacy_file).unwrap(),
+        )
+        .unwrap();
+        let le = append_log(&legacy_dir, "alice", "CASE_CREATE", "c2", AuditStatus::Success).unwrap();
+        assert!(le.ed25519_sig.is_some());
+        let lrep = verify_audit_chain(&legacy_dir).unwrap();
+        assert!(lrep.valid);
+        assert_eq!(lrep.signature_verified, Some(true));
     }
 }

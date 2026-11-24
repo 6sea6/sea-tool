@@ -388,6 +388,7 @@ fn mbr_type_desc(part_type: u8) -> String {
         0x04 | 0x06 | 0x0E => "FAT16".to_string(),
         0x07 => "NTFS / exFAT".to_string(),
         0x0B | 0x0C => "FAT32".to_string(),
+        0x27 => "Windows 恢复环境 (WinRE / NTFS)".to_string(),
         0x83 => "Linux / EXT4".to_string(),
         0xEE => "GPT 保护分区".to_string(),
         other => format!("MBR 类型 0x{other:02X}"),
@@ -770,6 +771,11 @@ pub fn build_structure_presentation(
                 value: format!("#{mirr}"),
             });
         }
+    } else if bpb.fs_kind == "EXT4" {
+        segments.push(SectorSegment { name: "EXT4 卷".into(), start_sector: vol_start,
+            sector_count:bpb.total_sectors, color_hex:"#DBEAFE".into(),border_color_hex:"#93C5FD".into() });
+        params.push(KeyValuePair {key:"文件系统".into(),value:"EXT4".into()});
+        params.push(KeyValuePair {key:"块大小".into(),value:format!("{} B", bpb.sectors_per_cluster * bpb.bytes_per_sector)});
     } else {
         if vol_start > 0 {
             segments.push(SectorSegment {
@@ -780,13 +786,15 @@ pub fn build_structure_presentation(
                 border_color_hex: "#93C5FD".to_string(),
             });
         }
-        segments.push(SectorSegment {
-            name: "保留区/DBR".to_string(),
-            start_sector: vol_start,
-            sector_count: bpb.reserved_sectors as u64,
-            color_hex: "#DBEAFE".to_string(),
-            border_color_hex: "#93C5FD".to_string(),
-        });
+        if bpb.reserved_sectors > 0 {
+            segments.push(SectorSegment {
+                name: "保留区/DBR".to_string(),
+                start_sector: vol_start,
+                sector_count: bpb.reserved_sectors as u64,
+                color_hex: "#DBEAFE".to_string(),
+                border_color_hex: "#93C5FD".to_string(),
+            });
+        }
         if let Some(f1) = bpb.fat1_sector {
             segments.push(SectorSegment {
                 name: "FAT1".to_string(),
@@ -925,6 +933,495 @@ pub fn build_structure_presentation(
     (segments, params)
 }
 
+fn is_fat32_fat_header(sec: &[u8]) -> bool {
+    if sec.len() < 12 {
+        return false;
+    }
+    let e2 = u32_le(&sec[8..12]) & 0x0FFF_FFFF;
+    matches!(sec[0], 0xF0 | 0xF8)
+        && sec[1] == 0xFF
+        && sec[2] == 0xFF
+        && sec[3] == 0x0F
+        && sec[4] == 0xFF
+        && sec[5] == 0xFF
+        && sec[6] == 0xFF
+        && (sec[7] & 0x0F) == 0x0F
+        && e2 >= 3
+        && e2 != 0x0FFF_FFF7
+}
+
+fn is_valid_fat_dir_sector(sec: &[u8], max_file_bytes: u64) -> bool {
+    if sec.len() < 32 {
+        return false;
+    }
+    let mut valid_83 = 0usize;
+    let slots = (sec.len() / 32).min(16);
+    for i in 0..slots {
+        let slot = &sec[i * 32..(i + 1) * 32];
+        if slot[0] == 0x00 {
+            break;
+        }
+        let attr = slot[11];
+        if attr == 0x0F {
+            if slot[12] != 0x00 || slot[26] != 0x00 || slot[27] != 0x00 {
+                return false;
+            }
+            if slot[0] != 0xE5 && !(1..=31).contains(&(slot[0] & 0x3F)) {
+                return false;
+            }
+            continue;
+        }
+        if (attr & 0xC0) != 0 {
+            return false;
+        }
+        let name_check_slice = if slot[0] == 0xE5 {
+            &slot[1..11]
+        } else {
+            if slot[0] < 0x20 && slot[0] != 0x05 {
+                return false;
+            }
+            &slot[1..11]
+        };
+        if name_check_slice.iter().any(|&b| b < 0x20) {
+            return false;
+        }
+        if slot[1..11].iter().all(|&b| b == b' ') && slot[0] == b' ' {
+            return false;
+        }
+        let fsize = u32_le(&slot[28..32]) as u64;
+        if (attr & 0x18) != 0 && fsize != 0 {
+            return false;
+        }
+        if fsize > max_file_bytes {
+            return false;
+        }
+        let wrt_date = u16_le(&slot[24..26]);
+        if wrt_date != 0 {
+            let month = (wrt_date >> 5) & 0x0F;
+            let day = wrt_date & 0x1F;
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                return false;
+            }
+        }
+        valid_83 += 1;
+    }
+    valid_83 >= 1
+}
+
+fn trace_fat32_chain_len(fat1_prefix: &[u8], start_cluster: u32) -> u64 {
+    let mut cur = start_cluster;
+    let mut len = 0u64;
+    while cur >= 2 && len < 256 {
+        let off = (cur as usize).saturating_mul(4);
+        if off + 4 > fat1_prefix.len() {
+            return len;
+        }
+        let next = u32_le(&fat1_prefix[off..off + 4]) & 0x0FFF_FFFF;
+        if next == 0 {
+            return 0;
+        }
+        len += 1;
+        if next >= 0x0FFF_FFF8 || next == 0x0FFF_FFF7 {
+            break;
+        }
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    len
+}
+
+fn infer_orphan_fat32_spc(
+    stream: &dyn ImageStream,
+    fat1_sector: u64,
+    spf: u64,
+    fdt_sector: u64,
+    fdt_sec: &[u8; 512],
+    logical_sectors: u64,
+) -> u32 {
+    struct ProbeItem {
+        first_cluster: u32,
+        is_dir: bool,
+        file_size: u64,
+        ext: String,
+    }
+    let mut items = Vec::new();
+    for i in 0..16 {
+        let slot = &fdt_sec[i * 32..(i + 1) * 32];
+        if slot[0] == 0x00 {
+            break;
+        }
+        if slot[11] == 0x0F || (slot[11] & 0x08) != 0 {
+            continue;
+        }
+        let clus_hi = u16_le(&slot[20..22]) as u32;
+        let clus_lo = u16_le(&slot[26..28]) as u32;
+        let first_cluster = (clus_hi << 16) | clus_lo;
+        if first_cluster < 2 {
+            continue;
+        }
+        let is_dir = (slot[11] & 0x10) != 0;
+        let file_size = u32_le(&slot[28..32]) as u64;
+        let ext = String::from_utf8_lossy(&slot[8..11])
+            .trim()
+            .to_ascii_lowercase();
+        items.push(ProbeItem {
+            first_cluster,
+            is_dir,
+            file_size,
+            ext,
+        });
+        if items.len() >= 12 {
+            break;
+        }
+    }
+
+    let prefix_sectors = spf.min(64) as usize;
+    let mut fat1_prefix = vec![0u8; prefix_sectors * 512];
+    if let Some(fat1_off) = fat1_sector.checked_mul(SECTOR_SIZE) {
+        let _ = stream.read_at(fat1_off, &mut fat1_prefix);
+    }
+
+    let mut best_spc = 8u32;
+    let mut best_score = i64::MIN;
+    let avail_data_sectors = logical_sectors.saturating_sub(fdt_sector);
+    let max_clus_from_fdt_items = items
+        .iter()
+        .map(|it| it.first_cluster as u64)
+        .max()
+        .unwrap_or(2);
+
+    for spc in [8u32, 4, 16, 2, 32, 1, 64] {
+        let max_fit_clusters = avail_data_sectors / (spc as u64);
+        if max_fit_clusters == 0 || max_clus_from_fdt_items.saturating_sub(1) > max_fit_clusters {
+            continue;
+        }
+        let mut score = 0i64;
+        let cluster_bytes = (spc as u64) * SECTOR_SIZE;
+        for it in &items {
+            if !it.is_dir && it.file_size > 0 {
+                let chain = trace_fat32_chain_len(&fat1_prefix, it.first_cluster);
+                if chain > 0 && chain < 256 {
+                    let min_b = (chain - 1) * cluster_bytes;
+                    let max_b = chain * cluster_bytes;
+                    if it.file_size > min_b && it.file_size <= max_b {
+                        score += 40;
+                    } else if it.file_size > max_b {
+                        score -= 20;
+                    }
+                }
+            }
+            let target_sec = fdt_sector + ((it.first_cluster as u64) - 2) * (spc as u64);
+            if let Some(tsec) = read_sector(stream, target_sec) {
+                if it.is_dir {
+                    let dot_clus = ((u16_le(&tsec[20..22]) as u32) << 16)
+                        | (u16_le(&tsec[26..28]) as u32);
+                    if &tsec[0..11] == b".          "
+                        && (tsec[11] & 0x10) != 0
+                        && dot_clus == it.first_cluster
+                    {
+                        score += 200;
+                    }
+                    if &tsec[32..43] == b"..         " && (tsec[43] & 0x10) != 0 {
+                        score += 100;
+                    }
+                } else if it.file_size > 0 {
+                    let kind = crate::fs::detect_magic_kind(&tsec);
+                    let matched = matches!(
+                        (it.ext.as_str(), kind),
+                        ("jpg" | "jpeg", crate::fs::MagicKind::Jpeg)
+                            | ("png", crate::fs::MagicKind::Png)
+                            | ("gif", crate::fs::MagicKind::Gif)
+                            | ("bmp", crate::fs::MagicKind::Bmp)
+                            | ("pdf", crate::fs::MagicKind::Pdf)
+                            | ("doc" | "xls" | "ppt" | "tmp", crate::fs::MagicKind::Ole2)
+                            | (
+                                "docx" | "xlsx" | "pptx" | "zip",
+                                crate::fs::MagicKind::ZipOrOoxml
+                            )
+                            | ("rar", crate::fs::MagicKind::Rar)
+                            | ("7z", crate::fs::MagicKind::SevenZip)
+                            | ("gz" | "tgz", crate::fs::MagicKind::Gzip)
+                            | ("exe" | "dll", crate::fs::MagicKind::PeExecutable)
+                            | ("sqlite" | "db", crate::fs::MagicKind::Sqlite)
+                    );
+                    if matched {
+                        score += 80;
+                    } else if kind != crate::fs::MagicKind::Unknown {
+                        score += 15;
+                    }
+                }
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_spc = spc;
+        }
+    }
+    best_spc
+}
+
+/// 当原始与备份 DBR 均被格式化破坏时，依据残留孤儿 FAT32 表头（`F8 FF FF 0F`）定位配对 FAT1/FAT2 与 FDT 并重建虚拟 BPB。
+pub fn probe_orphan_fat32_at_fat1(stream: &dyn ImageStream, fat1_sector: u64) -> Option<BpbMetrics> {
+    let fat1_sec = read_sector(stream, fat1_sector)?;
+    if !is_fat32_fat_header(&fat1_sec) {
+        return None;
+    }
+    let logical_size = stream.logical_size();
+    let logical_sectors = logical_size / SECTOR_SIZE;
+    const MAX_SPF: u64 = 131_072;
+    const CHUNK_SECTORS: usize = 2048;
+
+    let search_end_sec = (fat1_sector + MAX_SPF).min(logical_sectors);
+    let mut chunk_buf = vec![0u8; CHUNK_SECTORS * 512];
+    let mut cur_sec = fat1_sector + 1;
+
+    while cur_sec < search_end_sec {
+        let remain_secs = (search_end_sec - cur_sec).min(CHUNK_SECTORS as u64) as usize;
+        let to_read = remain_secs * 512;
+        let off = cur_sec.checked_mul(SECTOR_SIZE)?;
+        let Ok(n) = stream.read_at(off, &mut chunk_buf[..to_read]) else {
+            break;
+        };
+        let got_secs = n / 512;
+        if got_secs == 0 {
+            break;
+        }
+        for i in 0..got_secs {
+            let s = &chunk_buf[i * 512..(i + 1) * 512];
+            if s[0..4] == fat1_sec[0..4]
+                && s[8..12] == fat1_sec[8..12]
+                && is_fat32_fat_header(s)
+            {
+                let fat2_sector = cur_sec + i as u64;
+                let spf = fat2_sector - fat1_sector;
+                let Some(fdt_sector) = fat2_sector.checked_add(spf) else {
+                    continue;
+                };
+                if spf < 1 || fdt_sector >= logical_sectors {
+                    continue;
+                }
+                let Some(fdt_sec) = read_sector(stream, fdt_sector) else {
+                    continue;
+                };
+                if !is_valid_fat_dir_sector(&fdt_sec, logical_size) {
+                    continue;
+                }
+                let spc = infer_orphan_fat32_spc(
+                    stream,
+                    fat1_sector,
+                    spf,
+                    fdt_sector,
+                    &fdt_sec,
+                    logical_sectors,
+                );
+                let max_data_secs_by_fat =
+                    ((spf * 512) / 4).saturating_sub(2).saturating_mul(spc as u64);
+                let rem_disk_secs = logical_sectors.saturating_sub(fat1_sector);
+                let total_sectors = (2 * spf + max_data_secs_by_fat)
+                    .min(rem_disk_secs)
+                    .max(2 * spf + spc as u64);
+
+                let mut vol_label = String::new();
+                for idx in 0..16 {
+                    let slot = &fdt_sec[idx * 32..(idx + 1) * 32];
+                    if slot[0] == 0x00 {
+                        break;
+                    }
+                    if slot[11] == 0x08 && slot[0] != 0xE5 {
+                        vol_label = String::from_utf8_lossy(&slot[0..11]).trim().to_string();
+                        break;
+                    }
+                }
+                let oem_or_label = if vol_label.is_empty() {
+                    "虚拟FAT32重组".to_string()
+                } else {
+                    format!("{vol_label} (虚拟FAT32重组)")
+                };
+
+                return Some(BpbMetrics {
+                    fs_kind: "FAT32".to_string(),
+                    dbr_sector: fat1_sector,
+                    bytes_per_sector: 512,
+                    sectors_per_cluster: spc,
+                    reserved_sectors: 0,
+                    num_fats: 2,
+                    sectors_per_fat: spf,
+                    root_entries: 0,
+                    root_cluster: 2,
+                    total_sectors,
+                    fat1_sector: Some(fat1_sector),
+                    fat2_sector: Some(fat2_sector),
+                    fdt_sector: Some(fdt_sector),
+                    data_start_sector: Some(fdt_sector),
+                    mft_start_sector: None,
+                    mft_mirr_start_sector: None,
+                    mft_record_size: None,
+                    volume_start_sector: fat1_sector,
+                    oem_or_label,
+                });
+            }
+        }
+        cur_sec += got_secs as u64;
+    }
+    None
+}
+
+fn scan_range_for_orphan_fat(
+    stream: &dyn ImageStream,
+    range_start: u64,
+    range_end: u64,
+    known_fat1: &HashSet<u64>,
+    buf: &mut [u8],
+    out: &mut Vec<CandidateDbr>,
+    skip_until_sector: &mut u64,
+) {
+    let aligned_start = ((range_start + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
+    let aligned_end = (range_end / SECTOR_SIZE) * SECTOR_SIZE;
+    if aligned_end <= aligned_start {
+        return;
+    }
+    let mut cur = aligned_start;
+    while cur < aligned_end {
+        let base_sec = cur / SECTOR_SIZE;
+        if base_sec + ((buf.len() / 512) as u64) <= *skip_until_sector {
+            cur = (*skip_until_sector).saturating_mul(SECTOR_SIZE);
+            continue;
+        }
+        let remain = (aligned_end - cur) as usize;
+        let to_read = remain.min(buf.len());
+        let to_read_aligned = to_read - (to_read % 512);
+        if to_read_aligned == 0 {
+            break;
+        }
+        let Ok(n) = stream.read_at(cur, &mut buf[..to_read_aligned]) else {
+            break;
+        };
+        let sectors_read = n / 512;
+        if sectors_read == 0 {
+            break;
+        }
+        for i in 0..sectors_read {
+            let cand_sec = base_sec + i as u64;
+            if cand_sec < *skip_until_sector || known_fat1.contains(&cand_sec) {
+                continue;
+            }
+            let s = &buf[i * 512..(i + 1) * 512];
+            if is_fat32_fat_header(s) {
+                if let Some(bpb) = probe_orphan_fat32_at_fat1(stream, cand_sec) {
+                    let fat2 = bpb.fat2_sector.unwrap_or(cand_sec);
+                    let fdt = bpb.fdt_sector.unwrap_or(cand_sec);
+                    out.push(CandidateDbr {
+                        sector: cand_sec,
+                        label: format!(
+                            "#{cand_sec} · FAT32 (孤儿FAT重构: FAT2 #{fat2}, FDT #{fdt}, SPC={})",
+                            bpb.sectors_per_cluster
+                        ),
+                        fs_kind: "FAT32".to_string(),
+                        is_primary_active: false,
+                    });
+                    *skip_until_sector = fdt.saturating_add(1);
+                }
+            }
+        }
+        cur += (sectors_read as u64) * SECTOR_SIZE;
+    }
+}
+
+/// 在常规目录为空或无 DBR 签名时，扫描已分配扇区寻找孤儿 FAT32 表（`F8 FF FF 0F`）以生成可重定位虚拟 BPB 候选。
+pub fn scan_orphan_fat_tables(
+    stream: &dyn ImageStream,
+    existing_cands: &[CandidateDbr],
+) -> Vec<CandidateDbr> {
+    let mut known_fat1 = HashSet::new();
+    for c in existing_cands {
+        if let Some(bpb) = parse_bpb_at_sector(stream, c.sector) {
+            if let Some(f1) = bpb.fat1_sector {
+                known_fat1.insert(f1);
+            }
+        }
+    }
+
+    const SCAN_CHUNK: usize = 4 * 1024 * 1024;
+    let logical_size = stream.logical_size();
+    let mut buf = vec![0u8; SCAN_CHUNK];
+    let mut out = Vec::new();
+    let mut skip_until_sector = 0u64;
+
+    if let Some(ext_map) = stream.extent_map() {
+        let mut merged_span: Option<(u64, u64)> = None;
+        for entry in ext_map.iter_allocated() {
+            if entry.kind == ExtentKind::Zero || entry.len == 0 {
+                continue;
+            }
+            let s = entry.logical_offset;
+            let e = entry.logical_offset.saturating_add(entry.len).min(logical_size);
+            if let Some((ms, me)) = merged_span {
+                if s <= me {
+                    merged_span = Some((ms, me.max(e)));
+                    continue;
+                }
+                scan_range_for_orphan_fat(
+                    stream,
+                    ms,
+                    me,
+                    &known_fat1,
+                    &mut buf,
+                    &mut out,
+                    &mut skip_until_sector,
+                );
+            }
+            merged_span = Some((s, e));
+        }
+        if let Some((ms, me)) = merged_span {
+            scan_range_for_orphan_fat(
+                stream,
+                ms,
+                me,
+                &known_fat1,
+                &mut buf,
+                &mut out,
+                &mut skip_until_sector,
+            );
+        }
+    } else {
+        scan_range_for_orphan_fat(
+            stream,
+            0,
+            logical_size,
+            &known_fat1,
+            &mut buf,
+            &mut out,
+            &mut skip_until_sector,
+        );
+    }
+    out
+}
+
+fn probe_volume_geometry(stream: &dyn ImageStream, sector: u64) -> Option<BpbMetrics> {
+    if let Some(bpb) = parse_bpb_at_sector(stream, sector) {
+        return Some(bpb);
+    }
+    let dev = crate::fs_scanner::ImageStreamDeviceAdapter { stream };
+    if let Some(bpb) = crate::fs::exfat::probe_exfat_bpb(&dev, sector) {
+        return Some(bpb);
+    }
+    if let Some(sb) = crate::fs::ext4::probe_ext4_superblock(&dev, sector) {
+        return Some(BpbMetrics {
+            fs_kind: "EXT4".into(),
+            dbr_sector: sector,
+            volume_start_sector: sector,
+            bytes_per_sector: 512,
+            sectors_per_cluster: (sb.block_size / 512) as u32,
+            total_sectors: sb.blocks_count.checked_mul(sb.block_size / 512)?,
+            oem_or_label: sb.volume_name,
+            ..Default::default()
+        });
+    }
+    probe_orphan_fat32_at_fat1(stream, sector)
+}
+
 /// 探测整盘引导状态、分区与初始激活 DBR（支持单趟流水线预扫描候选列表 `precomputed_candidates` 以消除二次全盘读放大）。
 pub fn probe_volume_with_candidates(
     stream: &dyn ImageStream,
@@ -945,7 +1442,7 @@ pub fn probe_volume_with_candidates(
             .collect();
     }
 
-    let sector0_is_dbr = parse_bpb_at_sector(stream, 0).is_some();
+    let sector0_is_dbr = probe_volume_geometry(stream, 0).is_some();
     let default_hint = if let Some(first_part) = partitions.first() {
         Some(first_part.start_sector)
     } else if sector0_is_dbr {
@@ -954,28 +1451,51 @@ pub fn probe_volume_with_candidates(
         None
     };
 
-    let candidate_dbrs = match precomputed_candidates {
+    let mut candidate_dbrs = match precomputed_candidates {
         Some(mut cands) => {
             for c in &mut cands {
                 c.is_primary_active = default_hint == Some(c.sector);
-                let role = if c.is_primary_active {
-                    "主引导扇区"
-                } else {
-                    "备份/候选 DBR"
-                };
-                c.label = format!("#{} · {} ({role})", c.sector, c.fs_kind);
+                if !c.label.contains("孤儿FAT") {
+                    let role = if c.is_primary_active {
+                        "主引导扇区"
+                    } else {
+                        "备份/候选 DBR"
+                    };
+                    c.label = format!("#{} · {} ({role})", c.sector, c.fs_kind);
+                }
             }
             cands
         }
         None => scan_candidate_dbrs(stream, default_hint),
     };
 
+    for sector in partitions
+        .iter()
+        .map(|p| p.start_sector)
+        .chain(std::iter::once(0))
+    {
+        if candidate_dbrs.iter().any(|c| c.sector == sector) {
+            continue;
+        }
+        if let Some(bpb) = probe_volume_geometry(stream, sector) {
+            candidate_dbrs.push(CandidateDbr {
+                sector,
+                label: format!("#{sector} · {}", bpb.fs_kind),
+                fs_kind: bpb.fs_kind,
+                is_primary_active: default_hint == Some(sector),
+            });
+        }
+    }
     if candidate_dbrs.is_empty() {
-        return Err("未在镜像内探测到有效的 FAT/NTFS 引导扇区（DBR）或分区表：请确认该文件为有效磁盘取证镜像。".to_string());
+        let orphan_cands = scan_orphan_fat_tables(stream, &candidate_dbrs);
+        candidate_dbrs.extend(orphan_cands);
+    }
+    if candidate_dbrs.is_empty() {
+        return Err("未在镜像内探测到支持的文件系统卷或引导扇区：请确认该文件为有效磁盘取证镜像。".to_string());
     }
 
     let active_dbr_sector = if let Some(forced) = override_dbr_sector {
-        if parse_bpb_at_sector(stream, forced).is_some() {
+        if probe_volume_geometry(stream, forced).is_some() {
             forced
         } else {
             return Err(format!("指定重定位扇区 #{forced} 不是有效的引导扇区。"));
@@ -990,11 +1510,12 @@ pub fn probe_volume_with_candidates(
         candidate_dbrs[0].sector
     };
 
-    let bpb = parse_bpb_at_sector(stream, active_dbr_sector)
+    let bpb = probe_volume_geometry(stream, active_dbr_sector)
         .ok_or_else(|| format!("解析扇区 #{active_dbr_sector} 的 BPB 参数失败。"))?;
     let (sector_segments, struct_params) =
         build_structure_presentation(stream.container_info(), &bpb);
 
+    let sector0_sig_wiped = sector0_sig_wiped && !(active_dbr_sector == 0 && bpb.fs_kind == "EXT4");
     let mut anomaly_msgs = Vec::new();
     if sector0_sig_wiped {
         anomaly_msgs.push(format!(
