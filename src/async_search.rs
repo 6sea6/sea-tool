@@ -15,6 +15,7 @@ use crate::{
     timeline_source_short, truncate_ui_chars, AppState, FileRowItem, MainWindow, TimelineRowItem,
 };
 use rusqlite::InterruptHandle;
+use sea_tool::block_dev::{read_source_entry_window, DevicePool};
 use sea_tool::case_sqlite::{
     get_file_by_id_on_conn, list_file_annotations_on_conn, open_read_connection_at,
     query_anchor_id_on_conn, query_file_list_rows_by_ids_on_conn, query_file_list_rows_on_conn,
@@ -24,6 +25,7 @@ use sea_tool::case_sqlite::{
     query_timeline_filtered_on_conn, read_entry_window, timeline_distribution_on_conn,
     FileListRow, FileQueryFilter, FileSortBy, TimelineQueryFilter,
 };
+use sea_tool::case_store::SourceEvidenceMeta;
 use sea_tool::hot_index::{HotFileIndex, PrefixSearchCache};
 use sea_tool::strings_ioc::{
     decode_bytes_with_encoding, extract_strings_window, format_hex_window, TextEncoding,
@@ -33,7 +35,7 @@ use sea_tool::{inspect_entry_on_demand, UI_ANCHOR_STRIDE, UI_PAGE_LRU_CAP, UI_PA
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel, Weak};
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -123,6 +125,7 @@ struct FileModelInner {
 pub struct AsyncFileListModel {
     inner: Mutex<FileModelInner>,
     multi_partition: AtomicBool,
+    multi_source: AtomicBool,
     notify: ModelNotify,
 }
 
@@ -137,6 +140,7 @@ impl AsyncFileListModel {
                 page_tx: None,
             }),
             multi_partition: AtomicBool::new(false),
+            multi_source: AtomicBool::new(false),
             notify: ModelNotify::default(),
         }
     }
@@ -147,6 +151,14 @@ impl AsyncFileListModel {
 
     pub fn is_multi_partition(&self) -> bool {
         self.multi_partition.load(Ordering::Relaxed)
+    }
+
+    pub fn set_multi_source(&self, multi: bool) {
+        self.multi_source.store(multi, Ordering::Relaxed);
+    }
+
+    pub fn is_multi_source(&self) -> bool {
+        self.multi_source.load(Ordering::Relaxed)
     }
 
     pub fn attach_page_sender(&self, tx: Option<mpsc::Sender<FilePageReq>>) {
@@ -253,6 +265,7 @@ impl AsyncFileListModel {
             is_anomalous: false,
             part_badge: SharedString::default(),
             part_tone: 0,
+            source_badge: SharedString::default(),
             is_group_start: false,
             tree_branch: SharedString::default(),
             file_name: SharedString::from("正在异步加载…"),
@@ -611,6 +624,7 @@ fn list_row_to_ui_item(
     is_group_start: bool,
     tree_branch: &str,
     multi_partition: bool,
+    multi_source: bool,
     tz_override_secs: Option<i32>,
 ) -> FileRowItem {
     let disp_part = f.partition_index.max(1);
@@ -630,6 +644,11 @@ fn list_row_to_ui_item(
         f.name.as_str()
     };
     let (origin_badge, origin_is_warn) = compute_origin_badge_light(f);
+    let source_badge = if multi_source && !f.source_id.is_empty() {
+        SharedString::from(&f.source_id)
+    } else {
+        SharedString::default()
+    };
 
     FileRowItem {
         id: f.id as i32,
@@ -641,6 +660,7 @@ fn list_row_to_ui_item(
         is_anomalous: f.is_deleted || f.is_hidden || f.is_ads || f.sig_mismatch || f.has_iocs(),
         part_badge: SharedString::from(part_badge),
         part_tone,
+        source_badge,
         is_group_start,
         tree_branch: SharedString::from(tree_branch),
         file_name: SharedString::from(file_name),
@@ -658,6 +678,7 @@ fn format_file_page_with_boundaries(
     page_cap: usize,
     sort_by: FileSortBy,
     multi_partition: bool,
+    multi_source: bool,
     tz_override_secs: Option<i32>,
 ) -> Vec<FileRowItem> {
     let start = usize::from(has_prev_pad);
@@ -675,13 +696,16 @@ fn format_file_page_with_boundaries(
             let next = rows.get(i + 1);
             let is_group_start = match prev {
                 Some(p) => {
-                    p.partition_index != entry.partition_index || p.parent_dir != entry.parent_dir
+                    p.source_id != entry.source_id
+                        || p.partition_index != entry.partition_index
+                        || p.parent_dir != entry.parent_dir
                 }
                 None => true,
             };
             let tree_branch = match next {
                 Some(n)
-                    if n.partition_index == entry.partition_index
+                    if n.source_id == entry.source_id
+                        && n.partition_index == entry.partition_index
                         && n.parent_dir == entry.parent_dir =>
                 {
                     "├─"
@@ -693,6 +717,7 @@ fn format_file_page_with_boundaries(
                 is_group_start,
                 tree_branch,
                 multi_partition,
+                multi_source,
                 tz_override_secs,
             ));
         } else {
@@ -701,6 +726,7 @@ fn format_file_page_with_boundaries(
                 false,
                 "",
                 multi_partition,
+                multi_source,
                 tz_override_secs,
             ));
         }
@@ -733,6 +759,7 @@ struct ActiveFileQueryState {
     generation: u64,
     filter: FileQueryFilter,
     multi_partition: bool,
+    multi_source: bool,
     tz_override_secs: Option<i32>,
     matched_ids: Option<Arc<Vec<u32>>>,
     anchors: BTreeMap<usize, usize>,
@@ -749,6 +776,7 @@ struct FileSearchTask {
     gen: u64,
     filter: FileQueryFilter,
     multi_partition: bool,
+    multi_source: bool,
     tz_override_secs: Option<i32>,
     clear_selection: bool,
 }
@@ -796,8 +824,29 @@ enum DetailWorkerCmd {
     },
 }
 
-fn compute_window_preview_off_thread(
+fn read_window_via_pool_or_dev(
+    case_dir: &Path,
+    pool: Option<&DevicePool>,
+    source: Option<&SourceEvidenceMeta>,
+    dev: Option<&Arc<dyn VirtualBlockDevice>>,
     entry: &ForensicFileEntry,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    if let (Some(p), Some(src)) = (pool, source) {
+        return read_source_entry_window(case_dir, p, src, entry, offset, len);
+    }
+    if let Some(d) = dev {
+        return read_entry_window(d.as_ref(), entry, offset, len);
+    }
+    Err("只读证据句柄未就绪".to_string())
+}
+
+fn compute_window_preview_off_thread(
+    case_dir: &Path,
+    entry: &ForensicFileEntry,
+    pool: Option<&DevicePool>,
+    source: Option<&SourceEvidenceMeta>,
     dev: Option<&Arc<dyn VirtualBlockDevice>>,
     offset: u64,
     encoding: TextEncoding,
@@ -825,8 +874,7 @@ fn compute_window_preview_off_thread(
             || entry.header_hex_16.starts_with("50 4B 03 04"))
         && !entry.strings_preview.trim().is_empty()
     {
-        let hex_bytes = dev
-            .and_then(|d| read_entry_window(d.as_ref(), entry, 0, 4096).ok())
+        let hex_bytes = read_window_via_pool_or_dev(case_dir, pool, source, dev, entry, 0, 4096)
             .unwrap_or_default();
         (
             entry.strings_preview.clone(),
@@ -843,8 +891,8 @@ fn compute_window_preview_off_thread(
             entry.size.min(4096),
             Vec::new(),
         )
-    } else if let Some(d) = dev {
-        match read_entry_window(d.as_ref(), entry, clamped_off, 4096) {
+    } else if source.is_some() || dev.is_some() {
+        match read_window_via_pool_or_dev(case_dir, pool, source, dev, entry, clamped_off, 4096) {
             Ok(bytes) => {
                 let (s, hv) = if encoding != TextEncoding::Auto {
                     decode_bytes_with_encoding(&bytes, encoding)
@@ -936,6 +984,7 @@ impl CaseQueryRuntime {
             generation: 0,
             filter: FileQueryFilter::default(),
             multi_partition: false,
+            multi_source: false,
             tz_override_secs: None,
             matched_ids: None,
             anchors: BTreeMap::new(),
@@ -1016,6 +1065,7 @@ impl CaseQueryRuntime {
                     let hot_opt = hot_slot.lock().unwrap().clone();
                     let gen = task.gen;
                     let multi = task.multi_partition;
+                    let multi_src = task.multi_source;
                     let has_query = !task.filter.search_query.trim().is_empty();
 
                     if let Some(hot) = hot_opt {
@@ -1044,6 +1094,7 @@ impl CaseQueryRuntime {
                             UI_PAGE_ROWS,
                             task.filter.sort_by,
                             multi,
+                            multi_src,
                             task.tz_override_secs,
                         );
 
@@ -1052,6 +1103,7 @@ impl CaseQueryRuntime {
                             aq.generation = gen;
                             aq.filter = task.filter.clone();
                             aq.multi_partition = multi;
+                            aq.multi_source = multi_src;
                             aq.tz_override_secs = task.tz_override_secs;
                             aq.matched_ids = Some(Arc::clone(&stage1.matched_ids));
                             aq.anchors.clear();
@@ -1137,6 +1189,7 @@ impl CaseQueryRuntime {
                                     UI_PAGE_ROWS,
                                     task.filter.sort_by,
                                     multi,
+                                    multi_src,
                                     task.tz_override_secs,
                                 );
                                 {
@@ -1239,6 +1292,7 @@ impl CaseQueryRuntime {
                                 UI_PAGE_ROWS,
                                 task.filter.sort_by,
                                 multi,
+                                multi_src,
                                 task.tz_override_secs,
                             );
                             {
@@ -1246,6 +1300,7 @@ impl CaseQueryRuntime {
                                 aq.generation = gen;
                                 aq.filter = task.filter.clone();
                                 aq.multi_partition = multi;
+                                aq.multi_source = multi_src;
                                 aq.tz_override_secs = task.tz_override_secs;
                                 aq.matched_ids = None;
                                 aq.anchors.clear();
@@ -1368,7 +1423,7 @@ impl CaseQueryRuntime {
                         {
                             break;
                         }
-                        let (filter, multi, tz_override, matched_ids_opt, anchor_start) = {
+                        let (filter, multi, multi_src, tz_override, matched_ids_opt, anchor_start) = {
                             let aq = active_q.lock().unwrap();
                             if aq.generation != req.gen {
                                 continue;
@@ -1383,6 +1438,7 @@ impl CaseQueryRuntime {
                             (
                                 aq.filter.clone(),
                                 aq.multi_partition,
+                                aq.multi_source,
                                 aq.tz_override_secs,
                                 aq.matched_ids.clone(),
                                 anc,
@@ -1470,6 +1526,7 @@ impl CaseQueryRuntime {
                                 UI_PAGE_ROWS,
                                 filter.sort_by,
                                 multi,
+                                multi_src,
                                 tz_override,
                             );
                             if items.is_empty() {
@@ -1857,7 +1914,26 @@ impl CaseQueryRuntime {
                             if dgen.load(Ordering::SeqCst) != gen {
                                 continue;
                             }
-                            if let (Some(e), Some(d)) = (entry.as_mut(), dev.as_ref()) {
+                            let (pool, case_meta_opt) = {
+                                let st = st_rc.lock().unwrap();
+                                (Arc::clone(&st.device_pool), st.active_case.clone())
+                            };
+                            let source_opt = entry.as_ref().and_then(|e| {
+                                case_meta_opt.as_ref().and_then(|m| {
+                                    if e.source_id.trim().is_empty() {
+                                        m.active_source().cloned()
+                                    } else {
+                                        m.find_source(&e.source_id)
+                                            .or_else(|| m.active_source())
+                                            .cloned()
+                                    }
+                                })
+                            });
+                            let resolved_dev = source_opt
+                                .as_ref()
+                                .and_then(|s| pool.get_or_open(&cdir, s).ok())
+                                .or_else(|| dev.clone());
+                            if let (Some(e), Some(d)) = (entry.as_mut(), resolved_dev.as_ref()) {
                                 if e.sha256 == "Pending" || e.header_hex_16.is_empty() || e.md5.is_none() {
                                     inspect_entry_on_demand(d.as_ref(), e);
                                 }
@@ -1867,8 +1943,11 @@ impl CaseQueryRuntime {
                                     let anns = list_file_annotations_on_conn(conn, e.id)
                                         .unwrap_or_default();
                                     let win_p = compute_window_preview_off_thread(
+                                        &cdir,
                                         e,
-                                        dev.as_ref(),
+                                        Some(pool.as_ref()),
+                                        source_opt.as_ref(),
+                                        resolved_dev.as_ref(),
                                         0,
                                         encoding,
                                     );
@@ -1888,7 +1967,7 @@ impl CaseQueryRuntime {
                             let cdir_ui = cdir.clone();
                             let st_ui = Arc::clone(&st_rc);
                             let gen_check = Arc::clone(&dgen);
-                            let dev_ui = dev;
+                            let dev_ui = resolved_dev.or(dev);
                             let _ = weak_ui.upgrade_in_event_loop(move |ui| {
                                 if gen_check.load(Ordering::SeqCst) != gen
                                     || !showing_case(&ui, &cdir_ui)
@@ -1908,8 +1987,24 @@ impl CaseQueryRuntime {
                             if dgen.load(Ordering::SeqCst) != gen {
                                 continue;
                             }
+                            let (pool, case_meta_opt) = {
+                                let st = st_rc.lock().unwrap();
+                                (Arc::clone(&st.device_pool), st.active_case.clone())
+                            };
+                            let source_opt = case_meta_opt.as_ref().and_then(|m| {
+                                if entry.source_id.trim().is_empty() {
+                                    m.active_source().cloned()
+                                } else {
+                                    m.find_source(&entry.source_id)
+                                        .or_else(|| m.active_source())
+                                        .cloned()
+                                }
+                            });
                             let payload = compute_window_preview_off_thread(
+                                &cdir,
                                 &entry,
+                                Some(pool.as_ref()),
+                                source_opt.as_ref(),
                                 dev.as_ref(),
                                 offset,
                                 encoding,
@@ -1984,6 +2079,7 @@ impl CaseQueryRuntime {
         gen: u64,
         filter: FileQueryFilter,
         multi_partition: bool,
+        multi_source: bool,
         tz_override_secs: Option<i32>,
         clear_selection: bool,
     ) {
@@ -1991,6 +2087,7 @@ impl CaseQueryRuntime {
             gen,
             filter,
             multi_partition,
+            multi_source,
             tz_override_secs,
             clear_selection,
         });

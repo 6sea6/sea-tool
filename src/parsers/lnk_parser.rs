@@ -263,6 +263,7 @@ pub fn parse_lnk_to_forensic_records(
 
     arts.push(HostArtifactRecord {
         id: 0,
+        source_id: String::new(),
         os_family: "windows".to_string(),
         category: "WindowsLnk".to_string(),
         subject: target.clone(),
@@ -275,6 +276,7 @@ pub fn parse_lnk_to_forensic_records(
     for (kind, utc, ms) in parsed.timestamps {
         events.push(TimelineEvent {
             id: 0,
+            source_id: String::new(),
             timestamp_utc: utc,
             epoch_millis: ms,
             source: TimelineSource::WindowsLnk,

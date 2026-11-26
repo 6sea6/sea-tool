@@ -309,6 +309,7 @@ pub fn parse_registry_hive(bytes: &[u8], hive_name: &str) -> Result<RegistryHive
             });
             summary.timeline_events.push(TimelineEvent {
                 id: 0,
+                source_id: String::new(),
                 timestamp_utc: ts_utc,
                 epoch_millis: epoch_ms,
                 source: TimelineSource::RegistryHive,
@@ -337,6 +338,7 @@ pub fn parse_registry_hive(bytes: &[u8], hive_name: &str) -> Result<RegistryHive
                 });
                 summary.timeline_events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: ts_utc,
                     epoch_millis: epoch_ms,
                     source: TimelineSource::RegistryHive,
@@ -401,6 +403,7 @@ fn walk_nk(
                 if let Some((ts_utc, epoch_ms)) = filetime_to_utc(nk.last_write_ft) {
                     summary.timeline_events.push(TimelineEvent {
                         id: 0,
+                        source_id: String::new(),
                         timestamp_utc: ts_utc,
                         epoch_millis: epoch_ms,
                         source: TimelineSource::RegistryHive,
@@ -441,6 +444,7 @@ fn walk_nk(
                 });
                 summary.timeline_events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: ts_utc,
                     epoch_millis: epoch_ms,
                     source: TimelineSource::RegistryHive,
@@ -526,6 +530,7 @@ fn walk_nk(
                     });
                     summary.timeline_events.push(TimelineEvent {
                         id: 0,
+                        source_id: String::new(),
                         timestamp_utc: ts_utc,
                         epoch_millis: epoch_ms,
                         source: TimelineSource::RegistryHive,

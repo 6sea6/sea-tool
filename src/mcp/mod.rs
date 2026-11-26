@@ -566,6 +566,6 @@ mod tests {
         let r2: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(r2["id"], 2);
         let r3: Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 37);
     }
 }

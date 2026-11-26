@@ -192,7 +192,25 @@ fn case_id_schema() -> Value {
         "type": "string",
         "minLength": 1,
         "maxLength": 128,
-        "description": "Case identifier (case_id) or case folder name inside the configured workspace (e.g. '001-DiskCase' or '现场扣押U盘')."
+        "description": "Case ID or folder name in workspace (e.g. '001-DiskCase')."
+    })
+}
+
+fn source_id_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "maxLength": 64,
+        "default": null,
+        "description": "Optional source_id scope (e.g. 'src-001')."
+    })
+}
+
+fn group_name_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "maxLength": 128,
+        "default": null,
+        "description": "Optional group prefix filter."
     })
 }
 
@@ -202,14 +220,14 @@ fn redaction_mode_schema(allow_raw_pii: bool) -> Value {
             "type": "string",
             "enum": ["masked", "hashed", "raw"],
             "default": "masked",
-            "description": "PII/RFC1918 redaction policy ('masked' masks sensitive tokens, 'hashed' emits short SHA-256 placeholders, 'raw' returns unmasked evidence)."
+            "description": "PII mode: 'masked' (default), 'hashed', or 'raw'."
         })
     } else {
         json!({
             "type": "string",
             "enum": ["masked", "hashed"],
             "default": "masked",
-            "description": "PII/RFC1918 redaction policy ('masked' masks sensitive tokens, 'hashed' emits short SHA-256 placeholders; 'raw' is disabled on this server unless enabled via SeaTool MCP settings or --allow-raw-pii)."
+            "description": "PII mode: 'masked' (default) or 'hashed'."
         })
     }
 }
@@ -219,7 +237,7 @@ fn response_format_schema() -> Value {
         "type": "string",
         "enum": ["markdown", "json"],
         "default": "markdown",
-        "description": "Text presentation format for content[0].text ('markdown' for concise human/LLM-friendly summary [default], 'json' for compact machine-readable JSON). structuredContent is always returned as JSON."
+        "description": "Output format: 'markdown' or 'json'."
     })
 }
 
@@ -227,7 +245,7 @@ fn cursor_schema() -> Value {
     json!({
         "type": ["string", "null"],
         "default": null,
-        "description": "Opaque HMAC-SHA256 pagination cursor returned in page_info.next_cursor from a previous call; pass null to start from the first page."
+        "description": "Cursor from page_info.next_cursor."
     })
 }
 
@@ -237,7 +255,7 @@ fn limit_schema(default_val: usize, max_val: usize) -> Value {
         "minimum": 1,
         "maximum": max_val,
         "default": default_val,
-        "description": format!("Maximum number of items to return in this page (1..={max_val}, default {default_val}).")
+        "description": format!("Page size (1..={max_val}, def {default_val}).")
     })
 }
 
@@ -247,7 +265,7 @@ fn max_bytes_schema(default_val: usize) -> Value {
         "minimum": MIN_MAX_BYTES,
         "maximum": MAX_MAX_BYTES,
         "default": default_val,
-        "description": format!("Maximum serialized JSON response byte budget ({MIN_MAX_BYTES}..={MAX_MAX_BYTES}, default {default_val}).")
+        "description": format!("Byte budget ({MIN_MAX_BYTES}..={MAX_MAX_BYTES}, def {default_val}).")
     })
 }
 
@@ -265,7 +283,7 @@ pub fn tool_definitions() -> Vec<Value> {
     tool_definitions_for_policy(true)
 }
 
-/// Returns all 30 Sea Tool MCP tool definitions dynamically tailored to whether `raw` PII output is enabled.
+/// Returns all 35 Sea Tool MCP tool definitions dynamically tailored to whether `raw` PII output is enabled.
 pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
     let defs = shared_schema_defs();
     let tools = vec![
@@ -316,7 +334,9 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                                 "actor": { "type": "string" },
                                 "created_at_utc": { "type": "string" },
                                 "is_fixed": { "type": "boolean" },
-                                "has_index": { "type": "boolean" }
+                                "has_index": { "type": "boolean" },
+                                "source_count": { "type": "integer", "minimum": 0 },
+                                "ready_source_count": { "type": "integer", "minimum": 0 }
                             }
                         }
                     },
@@ -352,6 +372,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "properties": {
                     "case_id": { "type": "string" },
                     "case_name": { "type": "string" },
+                    "source_id": { "type": ["string", "null"] },
                     "snapshot_epoch": { "type": "integer", "minimum": 0 },
                     "container": { "type": ["object", "null"] },
                     "sector0_sig_wiped": { "type": "boolean" },
@@ -377,47 +398,52 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "file_id": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Direct single-file lookup by file_id." },
+                    "file_ids": { "type": ["array", "null"], "maxItems": 100, "items": { "type": "integer", "minimum": 1 }, "default": null, "description": "Direct batch lookup by up to 100 file_ids." },
                     "filter_pill": {
                         "type": "string",
                         "enum": ["all", "has_iocs", "deleted", "hidden", "ads", "sig_mismatch", "tagged"],
                         "default": "all",
-                        "description": "Forensic anomaly filter pill (e.g. 'deleted', 'ads', 'sig_mismatch', 'has_iocs', or 'all')."
+                        "description": "Anomaly filter pill ('all', 'deleted', 'hidden', 'ads', 'sig_mismatch', 'has_iocs', 'tagged')."
                     },
+                    "deleted_only": { "type": "boolean", "default": false, "description": "Alias for filter_pill='deleted'." },
                     "partition_index": {
                         "type": ["integer", "null"],
                         "minimum": 0,
                         "default": null,
-                        "description": "Optional partition index filter matching seatool_get_volume_analysis.partitions[].index and seatool_list_dir_tree (0 for unpartitioned/superfloppy/relocated single volume, 1..N for MBR/GPT partitions)."
+                        "description": "Partition index (0 unpartitioned, 1..N MBR/GPT)."
                     },
                     "parent_dir": {
                         "type": ["string", "null"],
                         "maxLength": 512,
                         "default": null,
-                        "description": "Optional normalized parent directory path filter (e.g. '/Users/Alice/Desktop' or '/')."
+                        "description": "Exact parent directory filter."
                     },
+                    "path_prefix": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Directory subtree prefix filter." },
+                    "name_pattern": { "type": ["string", "null"], "maxLength": 256, "default": null, "description": "Glob filter (* / ?) on file name or path." },
                     "extension": {
                         "type": ["string", "null"],
                         "maxLength": 32,
                         "default": null,
-                        "description": "Optional lowercase file extension filter without leading dot (e.g. 'docx', 'pdf', 'exe')."
+                        "description": "Lowercase extension without dot."
                     },
                     "magic_type": {
                         "type": ["string", "null"],
                         "enum": ["all", "document", "image", "archive", "executable", "database", "text", "other", null],
                         "default": null,
-                        "description": "Optional true file-header magic category filter (Autopsy Sort Files by Type: document/image/archive/executable/database/text/other)."
+                        "description": "True header magic category filter."
                     },
                     "search_query": {
                         "type": "string",
                         "maxLength": 256,
                         "default": "",
-                        "description": "FTS5 trigram / substring search across file path, name, IOCs, and extracted searchable text (e.g. 'password')."
+                        "description": "FTS5/substring search across name, path, IOCs, and text."
                     },
                     "sort_by": {
                         "type": "string",
-                        "enum": ["id", "hierarchy", "path", "size_desc", "mtime_desc"],
+                        "enum": ["id", "relevance", "hierarchy", "path", "size_desc", "mtime_desc"],
                         "default": "id",
-                        "description": "Ordering key for cursor pagination ('id', 'hierarchy', 'path', 'size_desc', or 'mtime_desc')."
+                        "description": "Sort key (defaults to 'relevance' when search_query is non-empty)."
                     },
                     "include_strings_snippet": {
                         "type": "boolean",
@@ -511,26 +537,33 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": "string",
                         "enum": ["auto", "strings", "hex", "both", "extracted_text"],
                         "default": "auto",
-                        "description": "Output view mode: 'auto' chooses strings or hex, 'both' returns both, 'extracted_text' pages parsed Office/PDF/container text."
+                        "description": "View: 'auto', 'strings', 'hex', 'both', or 'extracted_text' (Office/PDF/container text)."
                     },
                     "view": {
                         "type": ["string", "null"],
                         "enum": ["auto", "strings", "hex", "both", "extracted_text", null],
                         "default": null,
-                        "description": "Ergonomic alias for 'mode' ('auto', 'strings', 'hex', 'both', or 'extracted_text')."
+                        "description": "Alias for 'mode'."
                     },
                     "encoding": {
                         "type": "string",
                         "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le"],
                         "default": "auto",
-                        "description": "Character encoding used when decoding raw bytes into strings_text ('auto', 'utf-8', 'gbk', 'utf-16le', 'ascii', plus aliases 'utf8'/'gb18030'/'utf16le')."
+                        "description": "Text decoding: 'auto', 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', or 'ascii'."
                     },
                     "text_encoding": {
                         "type": ["string", "null"],
                         "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
                         "default": null,
-                        "description": "Ergonomic alias for 'encoding' ('auto', 'utf-8', 'gbk', 'utf-16le', 'ascii')."
+                        "description": "Alias for 'encoding'."
                     },
+                    "decoding": {
+                        "type": ["string", "null"],
+                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
+                        "default": null,
+                        "description": "Alias for 'encoding'."
+                    },
+                    "compute_hash": { "type": "boolean", "default": false, "description": "Stream-compute full-file SHA-256 and BLAKE3 digests on demand." },
                     "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "response_format": response_format_schema()
                 },
@@ -572,32 +605,32 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": ["integer", "null"],
                         "minimum": 0,
                         "default": null,
-                        "description": "Zero-based logical block address (LBA) sector index to begin reading (e.g. 0 for MBR, 2048 for partition start). Required unless 'sector' alias is provided."
+                        "description": "0-based LBA sector to start (required unless 'sector' given)."
                     },
                     "sector": {
                         "type": ["integer", "null"],
                         "minimum": 0,
                         "default": null,
-                        "description": "Ergonomic alias for 'start_sector' (0-based LBA sector index)."
+                        "description": "Alias for 'start_sector'."
                     },
                     "sector_count": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_SECTOR_WINDOW_SECTORS,
                         "default": 1,
-                        "description": "Number of contiguous sectors to read (1..=32, default 1)."
+                        "description": "Contiguous sectors to read (1..=32)."
                     },
                     "encoding": {
                         "type": "string",
                         "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le"],
                         "default": "auto",
-                        "description": "Character encoding for decoded_text output alongside redacted hex_view ('auto', 'utf-8', 'gbk', 'utf-16le', 'ascii', plus aliases 'utf8'/'gb18030'/'utf16le')."
+                        "description": "Text decoding: 'auto', 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', or 'ascii'."
                     },
                     "text_encoding": {
                         "type": ["string", "null"],
                         "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
                         "default": null,
-                        "description": "Ergonomic alias for 'encoding' ('auto', 'utf-8', 'gbk', 'utf-16le', 'ascii')."
+                        "description": "Alias for 'encoding'."
                     },
                     "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "response_format": response_format_schema()
@@ -689,7 +722,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_virtual_dbr_preview",
             "title": "Virtual In-Memory DBR Probe / Relocate",
-            "description": "Probes BPB metrics at a candidate DBR sector (dry_run=true is read-only; dry_run=false rebuilds case_index.db with the relocated virtual DBR and bumps snapshot_epoch, invalidating prior pagination cursors).",
+            "description": "Probes BPB at target_sector (dry_run=true read-only; false rebuilds case_index.db and bumps snapshot_epoch).",
             "annotations": tool_annotations(false, false, false),
             "inputSchema": {
                 "type": "object",
@@ -699,14 +732,15 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     "target_sector": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Candidate DBR/FAT1 LBA sector number discovered from seatool_get_volume_analysis (e.g. 63 or 400)."
+                        "description": "Candidate DBR/FAT1 LBA sector from volume analysis."
                     },
                     "dry_run": {
                         "type": "boolean",
                         "default": true,
-                        "description": "When true (default), probes BPB strictly in memory without altering case_index.db. Set false to persist virtual relocation."
+                        "description": "In-memory probe if true (default); persist relocation if false."
                     },
-                    "redaction_mode": redaction_mode_schema(allow_raw_pii)
+                    "redaction_mode": redaction_mode_schema(allow_raw_pii),
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -730,7 +764,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_verify_evidence_integrity",
             "title": "Verify Source Image SHA-256 & Audit Chain",
-            "description": "Streams source evidence in 4 MB chunks to reverify SHA-256/MD5/BLAKE3 (emitting notifications/progress), persists verification status into case_meta.json, and verifies the audit_log.jsonl SHA-256/Ed25519 chain.",
+            "description": "Reverifies evidence image SHA-256/MD5/BLAKE3, updates case_meta.json, and checks audit_log.jsonl SHA-256/Ed25519 chain.",
             "annotations": tool_annotations(false, false, true),
             "inputSchema": {
                 "type": "object",
@@ -740,25 +774,26 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     "verify_image_hash": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Whether to stream-recompute hashes over the bound evidence image file(s)."
+                        "description": "Recompute hashes over evidence image(s)."
                     },
                     "verify_audit_chain": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Whether to verify SHA-256 hash linkage and optional Ed25519 signatures on audit_log.jsonl."
+                        "description": "Verify audit_log.jsonl hash chain & Ed25519 signatures."
                     },
                     "expected_sha256": {
                         "type": ["string", "null"],
                         "maxLength": 64,
                         "default": null,
-                        "description": "Optional external 64-hex-char SHA-256 digest to compare against the evidence image."
+                        "description": "Expected 64-hex SHA-256 digest."
                     },
                     "expected_md5": {
                         "type": ["string", "null"],
                         "maxLength": 32,
                         "default": null,
-                        "description": "Optional external 32-hex-char MD5 digest to compare against the evidence image."
-                    }
+                        "description": "Expected 32-hex MD5 digest."
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -777,7 +812,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_generate_report_preview",
             "title": "Generate Pure Markdown Report Preview",
-            "description": "Renders a six-section pure Markdown forensic report preview in memory with optional section selector, PII redaction, and verified Findings Ledger conclusions (if pinned via Stage 04). Enforces Anti-Hallucination Guard on supplied evidence_anchor.",
+            "description": "Renders a 6-section Markdown report preview in memory (with Findings Ledger and PII redaction), guarding evidence_anchor.",
             "annotations": tool_annotations(true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -785,17 +820,15 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "properties": {
                     "case_id": case_id_schema(),
                     "section": {
-                        "type": ["integer", "null"],
-                        "minimum": 1,
-                        "maximum": 6,
+                        "type": ["integer", "string", "null"],
                         "default": null,
-                        "description": "Optional section number 1..=6 (1=Case & Image Fixation, 2=Volume/Partitions, 3=Key Files & Anomalies, 4=IOC & Timeline, 5=Bookmarks & Annotations, 6=Audit Chain). Omit for full report."
+                        "description": "Section 1..=6 or alias ('overview','volume','files','findings','timeline','audit')."
                     },
                     "evidence_anchor": {
                         "type": ["string", "null"],
                         "maxLength": 512,
                         "default": null,
-                        "description": "Optional primary physical offset ('0x...' / 'LBA #...') or indexed file path ('/...') verified by the server-side Anti-Hallucination Guard before rendering."
+                        "description": "Optional verified offset ('0x...'/'LBA #...') or path ('/...')."
                     },
                     "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
@@ -849,7 +882,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "maxLength": 64,
                         "default": null,
                         "description": "Optional investigator/analyst identity override; defaults to the connected MCP client identity."
-                    }
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -866,11 +900,11 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_export_isolated_copy",
             "title": "Export Isolated Evidence File Copy",
-            "description": "Extracts an evidence file or NTFS ADS stream strictly into case_dir/exports/ (<= 256 MB). Requires explicit human_approved=true confirmation; custom destination paths are forbidden.",
+            "description": "Streams an evidence file or slice strictly into case_dir/exports/ (<= 1 GiB full or <= 256 MiB per slice). Requires human_approved=true; custom dest_path is forbidden.",
             "annotations": tool_annotations(false, false, true),
             "inputSchema": {
                 "type": "object",
-                "required": ["case_id", "file_id", "justification"],
+                "required": ["case_id", "file_id"],
                 "properties": {
                     "case_id": case_id_schema(),
                     "file_id": {
@@ -878,17 +912,56 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "minimum": 1,
                         "description": "Indexed file_id to extract from the read-only image."
                     },
+                    "offset": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Optional byte offset for sliced export." },
+                    "length": { "type": ["integer", "null"], "minimum": 1, "maximum": MAX_EXPORT_COPY_BYTES, "default": null, "description": "Optional byte count (<= 256 MiB) for sliced export." },
                     "justification": {
-                        "type": "string",
-                        "minLength": 1,
+                        "type": ["string", "null"],
                         "maxLength": 512,
-                        "description": "Audit-logged reason for extracting an isolated copy (e.g. 'Static malware analysis of suspicious payload')."
+                        "default": null,
+                        "description": "Audit-logged export reason (falls back to reason/note/intent if omitted)."
                     },
+                    "reason": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for justification." },
+                    "note": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for justification." },
                     "human_approved": {
                         "type": "boolean",
                         "default": false,
                         "description": "Must be explicitly set to true after obtaining human investigator approval."
-                    }
+                    },
+                    "register_as_child_source": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If true, registers exported copy under case_dir/exports/ as a derived child source (adds DerivedFrom edge)."
+                    },
+                    "child_kind": {
+                        "type": ["string", "null"],
+                        "enum": ["disk_image", "composite_disk", "logical_archive", "memory_dump", "standalone_artifact", null],
+                        "default": null,
+                        "description": "Optional EvidenceKind for derived child source."
+                    },
+                    "child_tier": {
+                        "type": "string",
+                        "enum": ["l1_fast", "l2_artifacts", "l3_deep"],
+                        "default": "l2_artifacts",
+                        "description": "Ingest tier when register_as_child_source=true and auto_ingest=true."
+                    },
+                    "auto_ingest": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Immediately ingest registered child source."
+                    },
+                    "bitlocker_recovery_key": {
+                        "type": ["string", "null"],
+                        "maxLength": 80,
+                        "default": null,
+                        "description": "Optional 48-digit BitLocker recovery password if child copy is BitLocker-encrypted (in-memory only)."
+                    },
+                    "bitlocker_fvek": {
+                        "type": ["string", "null"],
+                        "maxLength": 160,
+                        "default": null,
+                        "description": "Optional BitLocker FVEK hex key if child copy is BitLocker-encrypted (in-memory only)."
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -899,7 +972,9 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     "case_id": { "type": "string" },
                     "file_id": { "type": "integer", "minimum": 1 },
                     "justification": { "type": "string" },
-                    "export_record": { "type": "object" }
+                    "export_record": { "type": "object" },
+                    "child_source": { "type": ["object", "null"] },
+                    "child_ingest_summary": { "type": ["object", "null"] }
                 }
             }
         }),
@@ -907,7 +982,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_export_markdown_report",
             "title": "Export Pure Markdown Report, CSV Manifest, or TSK Bodyfile",
-            "description": "Writes pure .md report (including Stage 04 Findings Ledger entries), .csv file manifest, or .body TSK bodyfile strictly under case_dir/reports/. HTML/HTM, path traversal, and fabricated evidence_anchor values are blocked.",
+            "description": "Exports .md report, .csv manifest, or .body timeline into case_dir/reports/ (blocks HTML, traversal, unverified anchors).",
             "annotations": tool_annotations(false, false, true),
             "inputSchema": {
                 "type": "object",
@@ -916,21 +991,21 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     "case_id": case_id_schema(),
                     "format": {
                         "type": "string",
-                        "enum": ["md", "csv", "bodyfile"],
+                        "enum": ["md", "markdown", "csv", "bodyfile", "body"],
                         "default": "md",
-                        "description": "Output file format: 'md' (Markdown report), 'csv' (file hash manifest), or 'bodyfile' (TSK v3 timeline)."
+                        "description": "Format: 'md'/'markdown', 'csv', or 'bodyfile'/'body' (TSK v3)."
                     },
                     "filename": {
                         "type": ["string", "null"],
                         "maxLength": 128,
                         "default": null,
-                        "description": "Optional bare filename inside case_dir/reports/ with matching extension (e.g. 'final_report.md'); no slashes or '..'."
+                        "description": "Bare filename under case_dir/reports/ (no slashes/'..')."
                     },
                     "evidence_anchor": {
                         "type": ["string", "null"],
                         "maxLength": 512,
                         "default": null,
-                        "description": "Optional primary physical offset ('0x...' / 'LBA #...') or indexed file path ('/...') verified by the server-side Anti-Hallucination Guard prior to exporting."
+                        "description": "Optional verified offset ('0x...'/'LBA #...') or path ('/...')."
                     },
                     "redaction_mode": redaction_mode_schema(allow_raw_pii)
                 },
@@ -963,8 +1038,11 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": ["integer", "null"],
                         "minimum": 0,
                         "default": null,
-                        "description": "Optional partition index filter matching seatool_get_volume_analysis.partitions[].index and seatool_list_dir_tree (0 for unpartitioned/superfloppy/relocated single volume, 1..N for MBR/GPT partitions)."
+                        "description": "Partition index (0 unpartitioned, 1..N MBR/GPT)."
                     },
+                    "parent_dir": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Filter directories to this subtree." },
+                    "path_prefix": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Filter directories by path prefix." },
+                    "max_depth": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "default": null, "description": "Maximum directory depth relative to prefix root." },
                     "cursor": cursor_schema(),
                     "limit": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
                     "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
@@ -1018,6 +1096,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "default": null,
                         "description": "Optional inclusive upper bound in Unix epoch milliseconds."
                     },
+                    "start_utc": { "type": ["string", "null"], "maxLength": 64, "default": null, "description": "Optional UTC start time ('YYYY-MM-DD HH:MM:SS' or ISO-8601)." },
+                    "end_utc": { "type": ["string", "null"], "maxLength": 64, "default": null, "description": "Optional UTC end time ('YYYY-MM-DD HH:MM:SS' or ISO-8601)." },
                     "suspect_only": {
                         "type": "boolean",
                         "default": false,
@@ -1193,7 +1273,10 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "maxLength": 512,
                         "default": "",
                         "description": "Optional justification or context note recorded in export response."
-                    }
+                    },
+                    "justification": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for note." },
+                    "reason": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for note." },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1223,7 +1306,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": ["string", "null"],
                         "maxLength": 64,
                         "default": null,
-                        "description": "Optional artifact category filter (e.g. 'UserAssist', 'UsbDevice', 'SamAccount', 'CupsPrint', 'ShellHistory', 'HostInfo')."
+                        "description": "Optional case-insensitive artifact category filter (canonical values e.g. 'WindowsUser', 'WindowsHost', 'WindowsUsb', 'WindowsRunKey', 'BrowserHistory', 'LinuxUser', 'LinuxSsh', 'LinuxCron'; aliases 'SAM', 'Host', 'USB', 'Browser' are also accepted)."
                     },
                     "search_query": {
                         "type": "string",
@@ -1263,6 +1346,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id", "title"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "source_id": source_id_schema(),
                     "title": {
                         "type": "string",
                         "minLength": 1,
@@ -1292,7 +1376,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "maxLength": 2000,
                         "default": "",
                         "description": "Optional investigator explanation stored with the bookmark (<= 2000 chars)."
-                    }
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1330,7 +1415,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     },
                     "relation": {
                         "type": "string",
-                        "enum": ["DerivedFrom", "CarvedFrom", "Corroborates", "TimestompContradicts"],
+                        "enum": ["DerivedFrom", "CarvedFrom", "Corroborates", "TimestompContradicts", "derived_from", "carved_from", "corroborates", "timestomp_contradicts"],
                         "description": "Directed forensic causal relationship between source and target."
                     },
                     "target_type": {
@@ -1350,7 +1435,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "maxLength": 2000,
                         "default": "",
                         "description": "Optional forensic rationale supporting this causal link (<= 2000 chars)."
-                    }
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1407,6 +1493,12 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "group_name": { "type": ["string", "null"], "maxLength": 128, "default": null, "description": "Optional evidence source group filter." },
+                    "filter_pill": { "type": "string", "enum": ["all", "has_iocs", "deleted", "hidden", "ads", "sig_mismatch", "tagged"], "default": "all", "description": "File subset filter pill." },
+                    "parent_dir": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Filter scanned files by parent_dir." },
+                    "path_prefix": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Filter scanned files by directory path prefix." },
+                    "extension": { "type": ["string", "null"], "maxLength": 32, "default": null, "description": "Filter scanned files by extension." },
+                    "file_ids": { "type": ["array", "null"], "items": { "type": "integer", "minimum": 1 }, "maxItems": 500, "default": null, "description": "Explicit file_id list to scan (up to 500)." },
                     "keywords": {
                         "type": ["array", "null"],
                         "items": { "type": "string", "minLength": 1, "maxLength": 256 },
@@ -1443,17 +1535,23 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "default": 500,
                         "description": "Maximum number of indexed files to scan (1..=5000, default 500)."
                     },
-                    "redaction_mode": redaction_mode_schema(allow_raw_pii)
+                    "limit": limit_schema(50, 200),
+                    "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
+                    "redaction_mode": redaction_mode_schema(allow_raw_pii),
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
             "outputSchema": {
                 "type": "object",
-                "required": ["case_id", "scanned_files", "matched_hits", "persisted", "persisted_count", "hits"],
+                "required": ["case_id", "scanned_files", "matched_hits", "returned_hits", "truncated_by_budget", "max_bytes", "persisted", "persisted_count", "hits"],
                 "properties": {
                     "case_id": { "type": "string" },
                     "scanned_files": { "type": "integer", "minimum": 0 },
                     "matched_hits": { "type": "integer", "minimum": 0 },
+                    "returned_hits": { "type": "integer", "minimum": 0 },
+                    "truncated_by_budget": { "type": "boolean" },
+                    "max_bytes": { "type": "integer", "minimum": MIN_MAX_BYTES },
                     "persisted": { "type": "boolean" },
                     "persisted_count": { "type": "integer", "minimum": 0 },
                     "hits": { "type": "array", "items": { "type": "object" } }
@@ -1596,9 +1694,9 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     },
                     "template": {
                         "type": "string",
-                        "enum": ["auto", "mbr", "ebr_chain", "gpt", "fat_bpb", "ntfs_bpb", "fat_dir", "mft_record", "ntfs_mft"],
+                        "enum": ["auto", "mbr", "ebr_chain", "gpt", "fat_bpb", "ntfs_bpb", "fat_dir", "mft_record", "ntfs_mft", "ext4_superblock", "lvm2_pv", "esp32_pt"],
                         "default": "auto",
-                        "description": "Binary structure template to apply ('auto' detects signature automatically; 'mft_record' and 'ntfs_mft' are aliases)."
+                        "description": "Binary structure template ('auto' detects MBR/GPT/FAT/NTFS/MFT/EXT4/LVM2/ESP32)."
                     },
                     "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "response_format": response_format_schema()
@@ -1629,20 +1727,24 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
             "annotations": tool_annotations(false, false, true),
             "inputSchema": {
                 "type": "object",
-                "required": ["case_id", "start_offset", "length", "human_approved"],
+                "required": ["case_id", "human_approved"],
                 "properties": {
                     "case_id": case_id_schema(),
                     "start_offset": {
-                        "type": "integer",
+                        "type": ["integer", "null"],
                         "minimum": 0,
-                        "description": "Zero-based logical byte offset in the evidence image."
+                        "default": null,
+                        "description": "Zero-based logical byte offset (optional if start_sector provided)."
                     },
                     "length": {
-                        "type": "integer",
+                        "type": ["integer", "null"],
                         "minimum": 1,
                         "maximum": MAX_EXPORT_COPY_BYTES,
-                        "description": "Number of bytes to copy (1..=268435456)."
+                        "default": null,
+                        "description": "Bytes to copy (1..=268435456; optional if sector_count provided)."
                     },
+                    "start_sector": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Alias for start_offset in LBA sectors." },
+                    "sector_count": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Alias for length in LBA sectors." },
                     "output_name": {
                         "type": ["string", "null"],
                         "maxLength": 128,
@@ -1655,10 +1757,13 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "default": null,
                         "description": "Optional investigator rationale recorded in structured output and audit log."
                     },
+                    "reason": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for justification." },
+                    "note": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for justification." },
                     "human_approved": {
                         "type": "boolean",
                         "description": "Must be true to confirm investigator authorization for writing an isolated block copy."
-                    }
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1682,7 +1787,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_export_raw_image",
             "title": "Convert Evidence Container or Partition to RAW (.dd)",
-            "description": "Read-only streams the full logical disk (or a single partition) from VHD/VHDX/E01/RAW into an isolated RAW .dd image under case_dir/exports/, with optional post-write SHA-256 + MD5 read-back verification. Requires human_approved=true.",
+            "description": "Streams disk or partition from VHD/VHDX/E01/RAW to an isolated .dd image under case_dir/exports/ (requires human_approved=true).",
             "annotations": tool_annotations(false, false, true),
             "inputSchema": {
                 "type": "object",
@@ -1693,29 +1798,32 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": ["integer", "null"],
                         "minimum": 1,
                         "default": null,
-                        "description": "Optional 1-based partition index to extract only that partition; omit to convert the entire logical disk."
+                        "description": "1-based partition index (omit for full logical disk)."
                     },
                     "output_name": {
                         "type": ["string", "null"],
                         "maxLength": 128,
                         "default": null,
-                        "description": "Optional output filename under case_dir/exports/ ('.dd' appended if missing)."
+                        "description": "Output filename under case_dir/exports/ ('.dd' auto-appended)."
                     },
                     "verify_after_write": {
                         "type": "boolean",
                         "default": true,
-                        "description": "If true, re-reads the exported .dd file to verify target SHA-256 and MD5 match the source stream."
+                        "description": "Verify exported .dd SHA-256 and MD5 match source."
                     },
                     "justification": {
                         "type": ["string", "null"],
                         "maxLength": 512,
                         "default": null,
-                        "description": "Optional investigator rationale recorded in structured output and audit log."
+                        "description": "Optional rationale for audit log."
                     },
+                    "reason": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for justification." },
+                    "note": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Alias for justification." },
                     "human_approved": {
                         "type": "boolean",
-                        "description": "Must be true to confirm investigator authorization for writing an isolated .dd image."
-                    }
+                        "description": "Must be true to write .dd image."
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1746,58 +1854,60 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_pin_finding",
             "title": "Pin Forensic Finding to Case Ledger (Stage 04)",
-            "description": "Stage 04 (04 线索与验真) closed-loop tool: pins a verified analytical finding into the case Findings Ledger before Stage 05 report generation. Runs mandatory Anti-Hallucination Guard on case_id and evidence_anchor (physical offset '0x...' / 'LBA #...' or indexed file path '/...'), rejecting fabricated out-of-bounds offsets or non-existent paths with isError=true. By default (auto_bookmark=true), also anchors a deduplicated SHA-256 physical sector bookmark and accepts optional causal_links (or follow-up seatool_add_evidence_edge calls) so Stage 03 '证据与工件' bookmarks & causal graph stay synchronized with Stage 04 '案件证据篮'.",
+            "description": "Stage 04 tool: pins a verified finding into the Findings Ledger before report export. Validates evidence_anchor/file_id, auto-bookmarks physical sector hits (auto_bookmark=true), and accepts optional causal_links.",
             "annotations": tool_annotations(false, false, false),
             "inputSchema": {
                 "type": "object",
-                "required": ["case_id", "title", "category", "evidence_anchor", "raw_excerpt", "reasoning"],
+                "required": ["case_id", "title", "category", "raw_excerpt", "reasoning"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "file_id": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Indexed file_id anchor alternative to evidence_anchor." },
                     "title": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 256,
-                        "description": "Concise forensic conclusion title summarizing the verified finding."
+                        "description": "Concise forensic conclusion title."
                     },
                     "category": {
                         "type": "string",
-                        "enum": ["卷结构异常", "关键偏移命中", "涉案文件", "关联线索"],
-                        "description": "Finding category: '卷结构异常' (volume/boot anomaly), '关键偏移命中' (physical offset hit), '涉案文件' (evidence file), or '关联线索' (correlated clue)."
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Category: 'volume_anomaly'|'offset_hit'|'evidence_file'|'correlated_clue' (or Chinese '卷结构异常'|'关键偏移命中'|'涉案文件'|'关联线索')."
                     },
                     "evidence_anchor": {
-                        "type": "string",
-                        "minLength": 1,
+                        "type": ["string", "null"],
                         "maxLength": 512,
-                        "description": "Verified physical offset ('0x1FE', '0x1000..0x1200', 'LBA #128') or indexed evidence file path ('/Users/secret.doc', 'file:12')."
+                        "default": null,
+                        "description": "Single primary anchor: offset ('0x1FE', 'LBA #128'), path ('/etc/hosts'), 'file:12', or 'file_id=12:/path@0x10'; link extra items in causal_links."
                     },
                     "raw_excerpt": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096,
-                        "description": "Raw hex bytes or text excerpt observed directly from read-only inspection at evidence_anchor."
+                        "description": "Observed hex or text excerpt at anchor."
                     },
                     "reasoning": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4000,
-                        "description": "Analytical explanation connecting raw_excerpt and evidence_anchor to the forensic conclusion."
+                        "description": "Analytical reasoning connecting excerpt/anchor to conclusion."
                     },
                     "actor": {
                         "type": ["string", "null"],
                         "maxLength": 128,
                         "default": null,
-                        "description": "Optional investigator or AI client identifier override; defaults to the active MCP session actor."
+                        "description": "Optional actor override."
                     },
                     "auto_bookmark": {
                         "type": "boolean",
                         "default": true,
-                        "description": "When true (default), automatically captures and persists a deduplicated SHA-256 sector bookmark in case_index.db whenever evidence_anchor resolves to a physical disk offset/sector."
+                        "description": "Auto-save SHA-256 sector bookmark for physical anchors."
                     },
                     "causal_links": {
                         "type": ["array", "null"],
                         "default": null,
                         "maxItems": 16,
-                        "description": "Optional directed causal edges linking this finding/artifact to related evidence nodes in the Evidence Graph (equivalent to calling seatool_add_evidence_edge).",
+                        "description": "Optional causal edges to Evidence Graph nodes.",
                         "items": {
                             "type": "object",
                             "required": ["relation", "target_type", "target_id"],
@@ -1806,7 +1916,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                                 "source_id": { "type": ["string", "null"], "maxLength": 128, "default": null },
                                 "relation": {
                                     "type": "string",
-                                    "enum": ["DerivedFrom", "CarvedFrom", "Corroborates", "TimestompContradicts"]
+                                    "enum": ["DerivedFrom", "CarvedFrom", "Corroborates", "TimestompContradicts", "derived_from", "carved_from", "corroborates", "timestomp_contradicts"]
                                 },
                                 "target_type": { "type": "string", "minLength": 1, "maxLength": 64 },
                                 "target_id": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -1814,7 +1924,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                             },
                             "additionalProperties": false
                         }
-                    }
+                    },
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1836,7 +1947,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_list_findings",
             "title": "List Pinned Case Findings & Review Status (Stage 04)",
-            "description": "Stage 04 (04 线索与验真) read-only query: lists all findings pinned in the case Findings Ledger (`findings_ledger`) along with human review status (`pending` 待核验 / `verified` 已验真 / `excluded` 已排除) and aggregated counts.",
+            "description": "Lists pinned Findings Ledger entries with review status ('pending'/'verified'/'excluded') and counts.",
             "annotations": tool_annotations(true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -1847,7 +1958,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": ["string", "null"],
                         "enum": ["pending", "verified", "excluded", null],
                         "default": null,
-                        "description": "Optional human review status filter: 'pending' (待核验), 'verified' (已验真), or 'excluded' (已排除)."
+                        "description": "Filter by 'pending', 'verified', or 'excluded'."
                     },
                     "category": {
                         "type": ["string", "null"],
@@ -1880,6 +1991,451 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 }
             }
         }),
+        // 31. seatool_list_sources
+        json!({
+            "name": "seatool_list_sources",
+            "title": "List Heterogeneous Evidence Sources in Case",
+            "description": "Paginated list of registered case evidence sources (disk/composite/archive/memory/artifact) with group, status, and counts.",
+            "annotations": tool_annotations(true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id"],
+                "properties": {
+                    "case_id": case_id_schema(),
+                    "group_name": group_name_schema(),
+                    "kind": {
+                        "type": ["string", "null"],
+                        "enum": ["disk_image", "composite_disk", "logical_archive", "memory_dump", "standalone_artifact", null],
+                        "default": null,
+                        "description": "Optional evidence kind filter."
+                    },
+                    "parse_status": {
+                        "type": ["string", "null"],
+                        "maxLength": 32,
+                        "default": null,
+                        "description": "Optional status filter (e.g. 'registered', 'ready_l1', 'ready_l2', 'ready_l3', 'failed')."
+                    },
+                    "limit": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Zero-based pagination offset."
+                    },
+                    "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
+                    "response_format": response_format_schema()
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "$defs": defs,
+                "type": "object",
+                "required": ["case_id", "active_source_id", "groups", "total_matching", "returned_count", "offset", "has_more", "sources"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "active_source_id": { "type": ["string", "null"] },
+                    "groups": { "type": "array", "items": { "type": "object" } },
+                    "total_matching": { "type": "integer", "minimum": 0 },
+                    "returned_count": { "type": "integer", "minimum": 0 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "has_more": { "type": "boolean" },
+                    "sources": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        }),
+        // 32. seatool_get_source_detail
+        json!({
+            "name": "seatool_get_source_detail",
+            "title": "Get Evidence Source Detail & Volume Summary",
+            "description": "Read-only inspection of a specific registered evidence source (or active source if source_id omitted): hashes, container/composite configuration, timezone calibration, parse status/tier, item counts, and partition/volume summary.",
+            "annotations": tool_annotations(true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id"],
+                "properties": {
+                    "case_id": case_id_schema(),
+                    "source_id": source_id_schema(),
+                    "response_format": response_format_schema()
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "$defs": defs,
+                "type": "object",
+                "required": ["case_id", "source", "volume_summary"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "source": { "type": "object" },
+                    "volume_summary": { "type": ["object", "null"] }
+                }
+            }
+        }),
+        // 33. seatool_correlate_iocs
+        json!({
+            "name": "seatool_correlate_iocs",
+            "title": "Correlate Cross-Source IOC Collisions",
+            "description": "Read-only cross-source correlation: finds IOC indicators (IPs, URLs, domains, hashes, rules) appearing across >= min_sources distinct evidence sources within the case, with optional subject group scoping and PII/RFC1918 redaction.",
+            "annotations": tool_annotations(true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id"],
+                "properties": {
+                    "case_id": case_id_schema(),
+                    "category": {
+                        "type": ["string", "null"],
+                        "maxLength": 64,
+                        "default": null,
+                        "description": "Optional IOC category filter (e.g. 'IP', 'URL', 'Domain', 'Email', 'KeywordHit')."
+                    },
+                    "public_only": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), exclude internal RFC1918/private IOCs and local artifacts."
+                    },
+                    "min_sources": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 64,
+                        "default": 2,
+                        "description": "Minimum number of distinct evidence sources required for an IOC collision (default 2)."
+                    },
+                    "group_name": group_name_schema(),
+                    "limit": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Zero-based pagination offset."
+                    },
+                    "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
+                    "redaction_mode": redaction_mode_schema(allow_raw_pii),
+                    "response_format": response_format_schema()
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "$defs": defs,
+                "type": "object",
+                "required": ["case_id", "min_sources", "public_only", "redaction_mode", "total_matching", "returned_count", "offset", "has_more", "collisions"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "min_sources": { "type": "integer", "minimum": 2 },
+                    "public_only": { "type": "boolean" },
+                    "group_name": { "type": ["string", "null"] },
+                    "redaction_mode": { "type": "string" },
+                    "total_matching": { "type": "integer", "minimum": 0 },
+                    "returned_count": { "type": "integer", "minimum": 0 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "has_more": { "type": "boolean" },
+                    "max_bytes": { "type": "integer", "minimum": MIN_MAX_BYTES },
+                    "collisions": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        }),
+        // 34. seatool_correlate_hashes
+        json!({
+            "name": "seatool_correlate_hashes",
+            "title": "Correlate Cross-Source File SHA-256 Collisions",
+            "description": "Read-only cross-source file identity correlation: discovers identical non-empty physical/logical files (matching SHA-256) present across >= min_sources distinct evidence sources (e.g., identical payload across server disk, suspect mobile ZIP, and suspect PC).",
+            "annotations": tool_annotations(true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id"],
+                "properties": {
+                    "case_id": case_id_schema(),
+                    "min_sources": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 64,
+                        "default": 2,
+                        "description": "Minimum number of distinct evidence sources sharing the same SHA-256 (default 2)."
+                    },
+                    "min_size_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1,
+                        "description": "Minimum file size in bytes (default 1, excludes empty 0-byte files)."
+                    },
+                    "extension": {
+                        "type": ["string", "null"],
+                        "maxLength": 32,
+                        "default": null,
+                        "description": "Optional lowercase file extension filter (without leading dot, e.g. 'apk', 'pdf', 'exe')."
+                    },
+                    "group_name": group_name_schema(),
+                    "limit": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Zero-based pagination offset."
+                    },
+                    "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
+                    "response_format": response_format_schema()
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "$defs": defs,
+                "type": "object",
+                "required": ["case_id", "min_sources", "min_size_bytes", "total_matching", "returned_count", "offset", "has_more", "collisions"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "min_sources": { "type": "integer", "minimum": 2 },
+                    "min_size_bytes": { "type": "integer", "minimum": 1 },
+                    "group_name": { "type": ["string", "null"] },
+                    "total_matching": { "type": "integer", "minimum": 0 },
+                    "returned_count": { "type": "integer", "minimum": 0 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "has_more": { "type": "boolean" },
+                    "max_bytes": { "type": "integer", "minimum": MIN_MAX_BYTES },
+                    "collisions": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        }),
+        // 35. seatool_register_evidence_source
+        json!({
+            "name": "seatool_register_evidence_source",
+            "title": "Register & Ingest Evidence Source (Human Approved)",
+            "description": "Registers an external evidence path (or a derived copy inside case_dir/exports/ when parent_source_id is supplied) and optionally executes L1/L2/L3 ingest (supports BitLocker keys in RAM). Requires human_approved=true.",
+            "annotations": tool_annotations(false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id", "path", "human_approved"],
+                "properties": {
+                    "case_id": case_id_schema(),
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "description": "External evidence path (or exports/... copy when parent_source_id is set)."
+                    },
+                    "display_name": {
+                        "type": ["string", "null"],
+                        "maxLength": 128,
+                        "default": null,
+                        "description": "Optional human-readable label."
+                    },
+                    "group_name": group_name_schema(),
+                    "parent_source_id": {
+                        "type": ["string", "null"],
+                        "maxLength": 64,
+                        "default": null,
+                        "description": "Parent source_id required when registering an isolated export under case_dir/exports/."
+                    },
+                    "parent_file_id": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "default": null,
+                        "description": "Optional parent file_id for DerivedFrom lineage edge."
+                    },
+                    "kind": {
+                        "type": ["string", "null"],
+                        "enum": ["disk_image", "composite_disk", "logical_archive", "memory_dump", "standalone_artifact", null],
+                        "default": null,
+                        "description": "Optional EvidenceKind override."
+                    },
+                    "batch_directory": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Recursively discover directory sources when true."
+                    },
+                    "auto_ingest": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Immediately execute tiered ingestion into case_index.db."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["l1_fast", "l2_artifacts", "l3_deep"],
+                        "default": "l2_artifacts",
+                        "description": "Ingest depth tier when auto_ingest=true."
+                    },
+                    "timezone_offset_secs": {
+                        "type": ["integer", "null"],
+                        "minimum": -43200,
+                        "maximum": 50400,
+                        "default": null,
+                        "description": "UTC offset in seconds (-43200..=50400)."
+                    },
+                    "timezone_label": {
+                        "type": ["string", "null"],
+                        "maxLength": 64,
+                        "default": null,
+                        "description": "Timezone label (e.g. 'UTC+8')."
+                    },
+                    "bitlocker_recovery_key": {
+                        "type": ["string", "null"],
+                        "maxLength": 80,
+                        "default": null,
+                        "description": "Optional 48-digit BitLocker recovery password (in-memory only, never logged)."
+                    },
+                    "bitlocker_fvek": {
+                        "type": ["string", "null"],
+                        "maxLength": 160,
+                        "default": null,
+                        "description": "Optional BitLocker FVEK hex key (in-memory only, never logged)."
+                    },
+                    "bitlocker_partition_index": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "default": null,
+                        "description": "Optional BitLocker partition index target."
+                    },
+                    "human_approved": {
+                        "type": "boolean",
+                        "description": "Must be true to authorize source registration."
+                    },
+                    "response_format": response_format_schema()
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "$defs": defs,
+                "type": "object",
+                "required": ["case_id", "registered_sources", "ingested_summaries"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "registered_sources": { "type": "array", "items": { "type": "object" } },
+                    "ingested_summaries": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        }),
+        // 36. seatool_create_case
+        json!({
+            "name": "seatool_create_case",
+            "title": "Create Isolated Forensic Case (Human Approved)",
+            "description": "Creates a new physically isolated case directory under the configured workspace root, initializes exports/, reports/, case_meta.json, and writes the initial CASE_CREATE audit log entry. Requires explicit human_approved=true confirmation.",
+            "annotations": tool_annotations(false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_object": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "default": null,
+                        "description": "Short target/subject label for the new case directory (e.g. 'SuspectLaptop' or '决赛服务器')."
+                    },
+                    "case_name": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "default": null,
+                        "description": "Ergonomic alias for target_object when creating a case."
+                    },
+                    "case_code": {
+                        "type": ["string", "null"],
+                        "maxLength": 32,
+                        "default": null,
+                        "description": "Optional custom case prefix code (auto-assigned sequentially 001, 002, ... if omitted)."
+                    },
+                    "actor": {
+                        "type": ["string", "null"],
+                        "maxLength": 64,
+                        "default": null,
+                        "description": "Optional investigator/examiner name stored in case_meta.json and audit_log.jsonl."
+                    },
+                    "human_approved": {
+                        "type": "boolean",
+                        "description": "Must be true to confirm creating a new case directory in the workspace."
+                    },
+                    "response_format": response_format_schema()
+                },
+                "required": ["human_approved"],
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["case_id", "case_name", "target_object", "actor", "case_dir", "created_at_utc"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "case_name": { "type": "string" },
+                    "target_object": { "type": "string" },
+                    "actor": { "type": "string" },
+                    "case_dir": { "type": "string" },
+                    "created_at_utc": { "type": "string" }
+                }
+            }
+        }),
+        // 37. seatool_ingest_source
+        json!({
+            "name": "seatool_ingest_source",
+            "title": "Ingest or Upgrade Registered Evidence Source (Human Approved)",
+            "description": "Executes read-only tiered ingestion (l1_fast, l2_artifacts, or l3_deep) for a source previously registered with auto_ingest=false or upgrades an existing source to a deeper tier. Atomically publishes parsed volume, file, IOC, timeline, and host-artifact tables into case_index.db.",
+            "annotations": tool_annotations(false, false, true),
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id", "source_id", "human_approved"],
+                "properties": {
+                    "case_id": case_id_schema(),
+                    "source_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Registered evidence source_id (e.g. 'src-004') from seatool_list_sources."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["l1_fast", "l2_artifacts", "l3_deep"],
+                        "default": "l2_artifacts",
+                        "description": "Target ingestion depth tier: 'l1_fast' (volume & filesystem metadata), 'l2_artifacts' (OS artifacts, rules IOCs, timeline), or 'l3_deep' (adds unallocated carving)."
+                    },
+                    "compute_sha256": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, computes streaming container SHA-256/MD5 during ingest instead of deferring."
+                    },
+                    "force_reingest": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Re-run ingestion even if already at or above requested tier."
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run ingestion asynchronously in live server process (keep session open; poll seatool_get_source_detail)."
+                    },
+                    "bitlocker_recovery_key": {
+                        "type": ["string", "null"],
+                        "maxLength": 80,
+                        "default": null,
+                        "description": "Optional 48-digit BitLocker recovery password (in-memory only)."
+                    },
+                    "bitlocker_fvek": {
+                        "type": ["string", "null"],
+                        "maxLength": 160,
+                        "default": null,
+                        "description": "Optional BitLocker FVEK hex key (in-memory only)."
+                    },
+                    "bitlocker_partition_index": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "default": null,
+                        "description": "Optional BitLocker partition index."
+                    },
+                    "human_approved": {
+                        "type": "boolean",
+                        "description": "Must be true to authorize read-only indexing of the registered evidence source."
+                    },
+                    "response_format": response_format_schema()
+                },
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["case_id", "source_id", "already_ingested"],
+                "properties": {
+                    "case_id": { "type": "string" },
+                    "source_id": { "type": "string" },
+                    "already_ingested": { "type": "boolean" },
+                    "background": { "type": "boolean" },
+                    "parse_status": { "type": "string" },
+                    "summary": { "type": ["object", "null"] },
+                    "hint": { "type": "string" }
+                }
+            }
+        }),
     ];
 
     apply_tool_schema_middleware(tools)
@@ -1905,10 +2461,50 @@ fn apply_tool_schema_middleware(tools: Vec<Value>) -> Vec<Value> {
                 .unwrap_or(&name)
                 .to_string();
 
+            let supports_source_id = matches!(
+                name.as_str(),
+                "seatool_get_volume_analysis"
+                    | "seatool_list_files"
+                    | "seatool_read_sector_window"
+                    | "seatool_query_iocs"
+                    | "seatool_virtual_dbr_preview"
+                    | "seatool_verify_evidence_integrity"
+                    | "seatool_generate_report_preview"
+                    | "seatool_export_markdown_report"
+                    | "seatool_list_dir_tree"
+                    | "seatool_query_timeline"
+                    | "seatool_list_carved_hits"
+                    | "seatool_get_host_artifacts"
+                    | "seatool_scan_rules"
+                    | "seatool_parse_sector_template"
+                    | "seatool_search_raw_bytes"
+                    | "seatool_export_raw_range"
+                    | "seatool_export_raw_image"
+                    | "seatool_pin_finding"
+            );
+            let supports_group_name = matches!(
+                name.as_str(),
+                "seatool_list_files"
+                    | "seatool_list_dir_tree"
+                    | "seatool_query_iocs"
+                    | "seatool_query_timeline"
+                    | "seatool_list_carved_hits"
+                    | "seatool_get_host_artifacts"
+                    | "seatool_generate_report_preview"
+                    | "seatool_export_markdown_report"
+                    | "seatool_scan_rules"
+            );
+
             if let Some(props) = tool
                 .pointer_mut("/inputSchema/properties")
                 .and_then(Value::as_object_mut)
             {
+                if supports_source_id && !props.contains_key("source_id") {
+                    props.insert("source_id".to_string(), source_id_schema());
+                }
+                if supports_group_name && !props.contains_key("group_name") {
+                    props.insert("group_name".to_string(), group_name_schema());
+                }
                 props.insert(
                     "intent".to_string(),
                     json!({
@@ -1927,12 +2523,19 @@ fn apply_tool_schema_middleware(tools: Vec<Value>) -> Vec<Value> {
                     | "seatool_export_raw_image"
                     | "seatool_export_markdown_report"
             );
+            let is_sandbox_ingest = matches!(
+                name.as_str(),
+                "seatool_register_evidence_source" | "seatool_create_case" | "seatool_ingest_source"
+            );
             let requires_human_approval = matches!(
                 name.as_str(),
                 "seatool_export_isolated_copy"
                     | "seatool_export_carved_hit"
                     | "seatool_export_raw_range"
                     | "seatool_export_raw_image"
+                    | "seatool_register_evidence_source"
+                    | "seatool_create_case"
+                    | "seatool_ingest_source"
             );
             let is_relocate = name == "seatool_virtual_dbr_preview";
             let is_verify = name == "seatool_verify_evidence_integrity";
@@ -1953,6 +2556,8 @@ fn apply_tool_schema_middleware(tools: Vec<Value>) -> Vec<Value> {
                     "read_only"
                 } else if is_sandbox_export {
                     "sandbox_export"
+                } else if is_sandbox_ingest {
+                    "sandbox_ingest"
                 } else if is_relocate {
                     "sandbox_relocate"
                 } else if is_verify {
@@ -1966,11 +2571,28 @@ fn apply_tool_schema_middleware(tools: Vec<Value>) -> Vec<Value> {
                     "permissionLevel".to_string(),
                     Value::String(perm_level.to_string()),
                 );
-                if is_sandbox_export {
+                if is_sandbox_export || is_sandbox_ingest {
                     ann.insert(
                         "requiresHumanApproval".to_string(),
                         Value::Bool(requires_human_approval),
                     );
+                }
+            }
+
+            if let Some(out_schema) = tool.get_mut("outputSchema").and_then(Value::as_object_mut) {
+                let serialized = serde_json::to_string(out_schema).unwrap_or_default();
+                let uses_page = serialized.contains("#/$defs/PageInfo");
+                let uses_env = serialized.contains("#/$defs/UntrustedEvidenceEnvelope");
+                if let Some(defs_obj) = out_schema.get_mut("$defs").and_then(Value::as_object_mut) {
+                    if !uses_page {
+                        defs_obj.remove("PageInfo");
+                    }
+                    if !uses_env {
+                        defs_obj.remove("UntrustedEvidenceEnvelope");
+                    }
+                    if defs_obj.is_empty() {
+                        out_schema.remove("$defs");
+                    }
                 }
             }
 
@@ -1982,6 +2604,7 @@ fn apply_tool_schema_middleware(tools: Vec<Value>) -> Vec<Value> {
 fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
     let input_props = json!({
         "case_id": case_id_schema(),
+        "partition_index": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Restrict raw search to partition bounds." },
         "query": {
             "type": ["string", "null"],
             "minLength": 1,
@@ -1995,25 +2618,27 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
             "minItems": 1,
             "maxItems": 32,
             "items": { "type": "string", "minLength": 1, "maxLength": 512 },
-            "description": "Optional batch list of up to 32 hex or text patterns scanned concurrently in a single read-only disk pass (with UTF-8/GBK/UTF-16LE auto-matching when mode='text' and encoding='auto'). Prefer passing queries=[...] instead of calling seatool_search_raw_bytes repeatedly."
+            "description": "Batch list of up to 32 hex or text patterns scanned in one pass."
         },
+        "pattern": { "type": ["string", "null"], "minLength": 1, "maxLength": 512, "default": null, "description": "Alias for 'query'." },
+        "patterns": { "type": ["array", "null"], "default": null, "minItems": 1, "maxItems": 32, "items": { "type": "string", "minLength": 1, "maxLength": 512 }, "description": "Alias for 'queries'." },
         "mode": {
             "type": "string",
             "enum": ["hex", "text"],
             "default": "hex",
-            "description": "Search mode enum ('hex' or 'text'). If omitted, automatically switches to 'text' when 'encoding'/'text_encoding' or 'case_insensitive=true' is provided."
+            "description": "Search mode ('hex' or 'text'); auto-switches to 'text' if encoding/case_insensitive given."
         },
         "encoding": {
             "type": "string",
             "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le"],
             "default": "auto",
-            "description": "Text encoding used when mode='text': 'auto' (default: concurrently matches UTF-8, GBK, UTF-16LE and deduplicates by offset), 'utf-8', 'gbk', 'utf-16le', or 'ascii' (also accepts 'utf8', 'gb18030', 'utf16le')."
+            "description": "Text encoding: 'auto' (UTF-8+GBK+UTF-16LE), 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', or 'ascii'."
         },
         "text_encoding": {
             "type": ["string", "null"],
             "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
             "default": null,
-            "description": "Ergonomic alias for 'encoding' ('auto', 'utf-8', 'gbk', 'utf-16le', 'ascii')."
+            "description": "Alias for 'encoding'."
         },
         "case_insensitive": {
             "type": "boolean",
@@ -2024,20 +2649,33 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
             "type": ["integer", "null"],
             "minimum": 1,
             "default": null,
-            "description": "Optional offset modulus filter (e.g. 512 for sector-aligned matching)."
+            "description": "Offset modulus (e.g. 512 for sector alignment)."
         },
         "offset_rem": {
             "type": ["integer", "null"],
             "minimum": 0,
             "default": null,
-            "description": "Optional remainder required for byte_offset % offset_mod == offset_rem (e.g. 510 for 55 AA, 0 for FAT1 header)."
+            "description": "Required byte_offset % offset_mod (e.g. 510 for 55 AA)."
         },
         "start_offset": {
             "type": "integer",
             "minimum": 0,
             "default": 0,
-            "description": "Optional starting byte offset to resume scanning from (pass next_offset from a previous page)."
+            "description": "Start byte offset (pass next_offset to resume)."
         },
+        "max_scan_bytes": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "default": null,
+            "description": "Max logical bytes to scan per call."
+        },
+        "end_offset": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "default": null,
+            "description": "Exclusive ending byte offset."
+        },
+        "context_bytes": { "type": ["integer", "null"], "minimum": 8, "maximum": 512, "default": null, "description": "Context bytes around hits (8..=512, default 64)." },
         "limit": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
         "page_size": {
             "type": ["integer", "null"],
@@ -2051,14 +2689,14 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
             "minimum": 1,
             "maximum": 500,
             "default": 100,
-            "description": "Legacy alias for 'limit' (1..=500); prefer 'limit' for bounded context."
+            "description": "Legacy alias for 'limit' (1..=500)."
         },
         "max_matches": {
             "type": ["integer", "null"],
             "minimum": 1,
             "maximum": 500,
             "default": null,
-            "description": "Alias for 'limit' / 'max_hits' (1..=500)."
+            "description": "Alias for 'limit'/'max_hits'."
         },
         "max_bytes": max_bytes_schema(65_536),
         "redaction_mode": redaction_mode_schema(allow_raw_pii),
@@ -2069,7 +2707,7 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
         "required": [
             "hit_index", "offset_hex", "offset_dec", "byte_offset",
             "sector", "sector_index", "sector_offset",
-            "matched_encoding", "context_hex", "context_preview"
+            "matched_encoding", "hex_context", "ascii_context"
         ],
         "properties": {
             "hit_index": { "type": "integer", "minimum": 1 },
@@ -2097,6 +2735,9 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
         "returned_hits": { "type": "integer", "minimum": 0 },
         "has_more": { "type": "boolean" },
         "next_offset": { "type": ["integer", "null"] },
+        "scanned_end_offset": { "type": "integer", "minimum": 0 },
+        "scan_limit_reached": { "type": "boolean" },
+        "per_query_hits": { "type": "object" },
         "truncated": { "type": "boolean" },
         "truncated_by_budget": { "type": "boolean" },
         "hits": {
@@ -2108,7 +2749,7 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
     json!({
         "name": "seatool_search_raw_bytes",
         "title": "Search Raw Disk Bytes / Hex / Multi-Encoding Text",
-        "description": "Streams the read-only disk image in 4 MiB chunks with boundary overlap and sparse zero-hole skipping to find Hex byte sequences or encoded text hits. Supports batch queries=[...] and mode='text' with encoding='auto' (default) to concurrently scan UTF-8, GBK, and UTF-16LE in a single disk pass.",
+        "description": "Streams disk image in 4 MiB chunks (skipping sparse zeros) for hex or text hits. Supports batch queries/patterns and encoding='auto' (UTF-8/GBK/UTF-16LE).",
         "annotations": tool_annotations(true, false, true),
         "inputSchema": {
             "type": "object",
@@ -2208,10 +2849,34 @@ pub fn resource_templates() -> Vec<Value> {
             "description": "Sector-anchored evidence bookmarks and causal graph edges.",
             "mimeType": "application/json"
         }),
+        json!({
+            "uriTemplate": "forensic://case/{case_id}/sources",
+            "name": "Case Evidence Sources Inventory",
+            "description": "All heterogeneous evidence sources and subject groups registered in the case.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "forensic://case/{case_id}/sources/{source_id}",
+            "name": "Single Evidence Source Detail",
+            "description": "Metadata, hashes, timezone calibration, parse status/tier, and volume summary for one source.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "forensic://case/{case_id}/correlations/iocs",
+            "name": "Cross-Source IOC Collisions",
+            "description": "Public/routable IOC indicators observed across multiple distinct sources in the case.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "forensic://case/{case_id}/correlations/hashes",
+            "name": "Cross-Source SHA-256 Hash Collisions",
+            "description": "Identical physical/logical files (matching SHA-256) present across multiple sources in the case.",
+            "mimeType": "application/json"
+        }),
     ]
 }
 
-/// Returns all 4 forensic prompt templates (`prompts/list`).
+/// Returns all 5 forensic prompt templates (`prompts/list`).
 pub fn prompt_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -2242,6 +2907,14 @@ pub fn prompt_definitions() -> Vec<Value> {
             "name": "forensic_court_ready_md_review",
             "title": "Court-Ready Markdown Report & Integrity Chain Review",
             "description": "Guides SHA-256 fixation verification, audit hash-chain validation, and final pure Markdown report verification.",
+            "arguments": [
+                { "name": "case_id", "description": "Target case identifier", "required": true }
+            ]
+        }),
+        json!({
+            "name": "forensic_multi_source_correlation",
+            "title": "Multi-Source Heterogeneous Correlation & Subject Reconstruction",
+            "description": "Guides cross-source investigation across servers, PC disks, mobile ZIP backups, memory dumps, and firmware artifacts using IOC collisions, SHA-256 file collisions, and timezone-normalized timelines.",
             "arguments": [
                 { "name": "case_id", "description": "Target case identifier", "required": true }
             ]

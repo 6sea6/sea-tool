@@ -518,7 +518,7 @@ fn ole2_metadata_tmp_preview_hidden_inheritance_and_landline_ioc() {
 
 #[test]
 fn mcp_chinese_case_id_and_all_new_p1_tools_and_resources() {
-    assert_eq!(registered_tool_names().len(), 30);
+    assert_eq!(registered_tool_names().len(), 37);
 
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("ws");

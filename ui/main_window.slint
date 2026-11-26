@@ -1,8 +1,8 @@
 import { Palette } from "std-widgets.slint";
 import { ReadOnlyBadge, PrimaryButton, SecondaryButton, LightProgressBar, UiActions, McpHexCompareUiRow } from "theme_widgets.slint";
-import { StageCase, CaseListItem } from "stage_case.slint";
+import { StageCase, CaseListItem, SourceRowItem } from "stage_case.slint";
 import { StageStruct, SectorSegmentItem, PartitionRowItem, KeyValueItem, TemplateFieldItem, RawSearchHitItem } from "stage_struct.slint";
-import { StageFiles, FileSummary, DirTreeNodeItem, FileRowItem, IocItem, FileAnnotationItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, HostArtifactRowItem, BookmarkRowItem, EdgeRowItem, GraphNodeUiItem, GraphSegmentUiItem, GraphArrowUiItem, GraphEdgeBadgeUiItem, GraphNeighborUiItem, GraphQuickInspectState } from "stage_files.slint";
+import { StageFiles, FileSummary, DirTreeNodeItem, FileRowItem, CrossCollisionItem, IocItem, FileAnnotationItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, HostArtifactRowItem, BookmarkRowItem, EdgeRowItem, GraphNodeUiItem, GraphSegmentUiItem, GraphArrowUiItem, GraphEdgeBadgeUiItem, GraphNeighborUiItem, GraphQuickInspectState } from "stage_files.slint";
 import { StageReport, AuditRowItem, MdBlockItem, FindingRowItem } from "stage_report.slint";
 import {
     StageMcp,
@@ -20,7 +20,7 @@ import {
     McpToolCatalogUiItem,
 } from "stage_mcp.slint";
 
-export { UiActions, FileSummary, CaseListItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, TemplateFieldItem, RawSearchHitItem, DirTreeNodeItem, FileRowItem, IocItem, FileAnnotationItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, HostArtifactRowItem, BookmarkRowItem, EdgeRowItem, GraphNodeUiItem, GraphSegmentUiItem, GraphArrowUiItem, GraphEdgeBadgeUiItem, GraphNeighborUiItem, GraphQuickInspectState, AuditRowItem, MdBlockItem, FindingRowItem, McpTraceRowItem, McpSearchHitUiItem, McpHexCompareUiRow, McpAnomalyUiBadge, McpVolPartUiRow, McpKvUiRow, McpJsonLineUiRow, McpDlpHitUiRow, McpInspectorState, McpFindingCardUiItem, McpCaseChipUiItem, McpAssetPartUiItem, McpToolCatalogUiItem }
+export { UiActions, FileSummary, CaseListItem, SourceRowItem, SectorSegmentItem, PartitionRowItem, KeyValueItem, TemplateFieldItem, RawSearchHitItem, DirTreeNodeItem, FileRowItem, CrossCollisionItem, IocItem, FileAnnotationItem, CarvedRowItem, TimelineRowItem, TimelineBurstBucketItem, HostArtifactRowItem, BookmarkRowItem, EdgeRowItem, GraphNodeUiItem, GraphSegmentUiItem, GraphArrowUiItem, GraphEdgeBadgeUiItem, GraphNeighborUiItem, GraphQuickInspectState, AuditRowItem, MdBlockItem, FindingRowItem, McpTraceRowItem, McpSearchHitUiItem, McpHexCompareUiRow, McpAnomalyUiBadge, McpVolPartUiRow, McpKvUiRow, McpJsonLineUiRow, McpDlpHitUiRow, McpInspectorState, McpFindingCardUiItem, McpCaseChipUiItem, McpAssetPartUiItem, McpToolCatalogUiItem }
 
 component HudPhaseChip inherits Rectangle {
     in property <string> label;
@@ -159,6 +159,18 @@ export component MainWindow inherits Window {
     in property <string> verify-status-text: "";
     in property <int> verify-state: 0;
     in-out property <string> pending-replace-evidence-path: "";
+    in property <[SourceRowItem]> source-rows: [];
+    in-out property <string> selected-source-id: "";
+    in property <bool> ingest-queue-running: false;
+    in property <bool> ingest-queue-paused: false;
+    in property <float> ingest-queue-progress: 0.0;
+    in property <string> ingest-queue-status: "";
+    in-out property <bool> show-composite-panel: false;
+    in-out property <int> composite-layout-index: 0;
+    in-out property <string> composite-stripe-kb: "64";
+    in-out property <string> composite-group-name: "阵列组";
+    in property <string> composite-members-summary: "";
+    in-out property <int> source-tz-select-index: 1;
 
     // Stage 02 属性
     in-out property <int> struct-subview: 0;
@@ -171,6 +183,8 @@ export component MainWindow inherits Window {
     in property <[KeyValueItem]> struct-params: [];
     in property <string> tsk-status: "";
     in property <string> active-fs-family: "";
+    in property <[string]> struct-source-options: [];
+    in-out property <int> struct-source-index: 0;
     in-out property <string> sector-jump-input: "0";
     in property <string> sector-location-label: "LBA #0 · 偏移 0x00000000";
     in-out property <bool> sector-show-decoded: false;
@@ -258,6 +272,10 @@ export component MainWindow inherits Window {
     in-out property <int> selected-tree-index: 0;
     in-out property <int> selected-partition-filter: -1;
     in-out property <string> selected-dir-filter: "";
+    in property <[string]> scope-options: ["全部检材"];
+    in-out property <int> scope-index: 0;
+    in property <[CrossCollisionItem]> cross-ioc-collisions: [];
+    in property <[CrossCollisionItem]> cross-hash-collisions: [];
     in property <string> active-scope-label: "";
     in property <[string]> dir-options: ["全部目录"];
     in-out property <int> dir-index: 0;
@@ -309,6 +327,8 @@ export component MainWindow inherits Window {
     in property <[MdBlockItem]> markdown-blocks: [];
     in-out property <bool> markdown-raw-mode: false;
     in-out property <bool> report-concise-mode: false;
+    in property <[string]> report-scope-options: ["整案报告"];
+    in-out property <int> report-scope-index: 0;
     in property <[AuditRowItem]> audit-rows: [];
     in property <[FindingRowItem]> finding-rows: [];
     in property <int> finding-pending-count: 0;
@@ -442,6 +462,16 @@ export component MainWindow inherits Window {
     callback open-case-at(int);
     callback switch-case-clicked();
     callback pick-evidence-clicked();
+    callback add-single-source-clicked();
+    callback import-folder-sources-clicked();
+    callback pick-composite-members-clicked();
+    callback create-composite-source-clicked();
+    callback start-batch-ingest-clicked();
+    callback toggle-pause-ingest-clicked();
+    callback cancel-ingest-clicked();
+    callback select-source-clicked(string);
+    callback calibrate-source-tz-clicked(string, int);
+    callback remove-source-clicked(string);
     callback pick-replace-evidence-clicked();
     callback confirm-replace-evidence();
     callback cancel-replace-evidence();
@@ -451,6 +481,7 @@ export component MainWindow inherits Window {
     callback unload-evidence-clicked();
     callback close-case-clicked();
     callback relocate-dbr(int);
+    callback struct-source-changed(int);
     callback partition-clicked(int);
     callback jump-partition-workbench(int);
     callback open-sector-workbench();
@@ -467,6 +498,9 @@ export component MainWindow inherits Window {
     callback remove-raw-search-hit(int);
     callback file-filter-changed();
     callback file-search-edited();
+    callback scope-changed(int);
+    callback refresh-collisions-clicked();
+    callback jump-collision-file(int);
     callback tree-node-clicked(int);
     callback tree-node-toggle-expand(int);
     callback clear-scope-clicked();
@@ -511,6 +545,7 @@ export component MainWindow inherits Window {
     callback file-list-step(int);
     callback fill-edge-endpoint(int, int);
     callback refresh-report();
+    callback report-scope-changed(int);
     callback report-concise-mode-changed(bool);
     callback verify-chain-clicked();
     callback export-logs-clicked();
@@ -1053,6 +1088,18 @@ export component MainWindow inherits Window {
                                 verify-status-text: root.verify-status-text;
                                 verify-state: root.verify-state;
                                 pending-replace-evidence-path <=> root.pending-replace-evidence-path;
+                                source-rows: root.source-rows;
+                                selected-source-id <=> root.selected-source-id;
+                                ingest-queue-running: root.ingest-queue-running;
+                                ingest-queue-paused: root.ingest-queue-paused;
+                                ingest-queue-progress: root.ingest-queue-progress;
+                                ingest-queue-status: root.ingest-queue-status;
+                                show-composite-panel <=> root.show-composite-panel;
+                                composite-layout-index <=> root.composite-layout-index;
+                                composite-stripe-kb <=> root.composite-stripe-kb;
+                                composite-group-name <=> root.composite-group-name;
+                                composite-members-summary: root.composite-members-summary;
+                                source-tz-select-index <=> root.source-tz-select-index;
 
                                 pick-workspace-dir => { root.pick-workspace-dir(); }
                                 create-case-clicked => { root.create-case-clicked(); }
@@ -1061,6 +1108,16 @@ export component MainWindow inherits Window {
                                 open-case-at(idx) => { root.open-case-at(idx); }
                                 switch-case-clicked => { root.switch-case-clicked(); }
                                 pick-evidence-clicked => { root.pick-evidence-clicked(); }
+                                add-single-source-clicked => { root.add-single-source-clicked(); }
+                                import-folder-sources-clicked => { root.import-folder-sources-clicked(); }
+                                pick-composite-members-clicked => { root.pick-composite-members-clicked(); }
+                                create-composite-source-clicked => { root.create-composite-source-clicked(); }
+                                start-batch-ingest-clicked => { root.start-batch-ingest-clicked(); }
+                                toggle-pause-ingest-clicked => { root.toggle-pause-ingest-clicked(); }
+                                cancel-ingest-clicked => { root.cancel-ingest-clicked(); }
+                                select-source-clicked(sid) => { root.select-source-clicked(sid); }
+                                calibrate-source-tz-clicked(sid, tz_idx) => { root.calibrate-source-tz-clicked(sid, tz_idx); }
+                                remove-source-clicked(sid) => { root.remove-source-clicked(sid); }
                                 pick-replace-evidence-clicked => { root.pick-replace-evidence-clicked(); }
                                 confirm-replace-evidence => { root.confirm-replace-evidence(); }
                                 cancel-replace-evidence => { root.cancel-replace-evidence(); }
@@ -1085,6 +1142,8 @@ export component MainWindow inherits Window {
                                 struct-params: root.struct-params;
                                 tsk-status: root.tsk-status;
                                 active-fs-family: root.active-fs-family;
+                                struct-source-options: root.struct-source-options;
+                                struct-source-index <=> root.struct-source-index;
                                 sector-jump-input <=> root.sector-jump-input;
                                 sector-location-label: root.sector-location-label;
                                 sector-show-decoded <=> root.sector-show-decoded;
@@ -1108,6 +1167,7 @@ export component MainWindow inherits Window {
                                 raw-search-status: root.raw-search-status;
                                 raw-search-hits: root.raw-search-hits;
                                 relocate-dbr(idx) => { root.relocate-dbr(idx); }
+                                struct-source-changed(idx) => { root.struct-source-changed(idx); }
                                 partition-clicked(idx) => { root.partition-clicked(idx); }
                                 jump-partition-workbench(idx) => { root.jump-partition-workbench(idx); }
                                 open-sector-workbench => { root.open-sector-workbench(); }
@@ -1190,6 +1250,10 @@ export component MainWindow inherits Window {
                                 selected-tree-index <=> root.selected-tree-index;
                                 selected-partition-filter <=> root.selected-partition-filter;
                                 selected-dir-filter <=> root.selected-dir-filter;
+                                scope-options: root.scope-options;
+                                scope-index <=> root.scope-index;
+                                cross-ioc-collisions: root.cross-ioc-collisions;
+                                cross-hash-collisions: root.cross-hash-collisions;
                                 active-scope-label: root.active-scope-label;
                                 dir-options: root.dir-options;
                                 dir-index <=> root.dir-index;
@@ -1236,6 +1300,9 @@ export component MainWindow inherits Window {
 
                                 filter-changed => { root.file-filter-changed(); }
                                 search-edited => { root.file-search-edited(); }
+                                scope-changed(idx) => { root.scope-changed(idx); }
+                                refresh-collisions-clicked => { root.refresh-collisions-clicked(); }
+                                jump-collision-file(fid) => { root.jump-collision-file(fid); }
                                 tree-node-clicked(idx) => { root.tree-node-clicked(idx); }
                                 tree-node-toggle-expand(idx) => { root.tree-node-toggle-expand(idx); }
                                 clear-scope-clicked => { root.clear-scope-clicked(); }
@@ -1290,6 +1357,8 @@ export component MainWindow inherits Window {
                                 markdown-blocks: root.markdown-blocks;
                                 markdown-raw-mode <=> root.markdown-raw-mode;
                                 report-concise-mode <=> root.report-concise-mode;
+                                report-scope-options: root.report-scope-options;
+                                report-scope-index <=> root.report-scope-index;
                                 audit-rows: root.audit-rows;
                                 finding-rows: root.finding-rows;
                                 finding-pending-count: root.finding-pending-count;
@@ -1301,6 +1370,7 @@ export component MainWindow inherits Window {
                                 chain-valid: root.chain-valid;
                                 chain-badge-text: root.chain-badge-text;
                                 refresh-report => { root.refresh-report(); }
+                                report-scope-changed(idx) => { root.report-scope-changed(idx); }
                                 report-concise-mode-changed(c) => { root.report-concise-mode-changed(c); }
                                 verify-chain-clicked => { root.verify-chain-clicked(); }
                                 export-logs-clicked => { root.export-logs-clicked(); }

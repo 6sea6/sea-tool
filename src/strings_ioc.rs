@@ -677,8 +677,25 @@ pub fn extract_strings_window(bytes: &[u8]) -> (String, bool) {
 
 /// 构建用于关键词检索与正则匹配的跨编码文本（覆盖高置信度 UTF-8 / UTF-16LE / GB18030 连续可打印片段，彻底消除二进制乱码膨胀）。
 pub fn extract_searchable_text(bytes: &[u8]) -> String {
-    let slice = &bytes[..bytes.len().min(SEARCH_TEXT_BYTES_LIMIT)];
-    if slice.is_empty() {
+    extract_searchable_text_with_limits(bytes, SEARCH_TEXT_BYTES_LIMIT, usize::MAX)
+}
+
+/// 按需深度文本提取（面向 `seatool_read_file_window(mode="extracted_text")` 等按需调用，不受 256 KiB 入库扫描截断限制）。
+pub fn extract_searchable_text_deep(
+    bytes: &[u8],
+    max_scan_bytes: usize,
+    max_out_bytes: usize,
+) -> String {
+    extract_searchable_text_with_limits(bytes, max_scan_bytes, max_out_bytes)
+}
+
+fn extract_searchable_text_with_limits(
+    bytes: &[u8],
+    max_scan_bytes: usize,
+    max_out_bytes: usize,
+) -> String {
+    let slice = &bytes[..bytes.len().min(max_scan_bytes)];
+    if slice.is_empty() || max_out_bytes == 0 {
         return String::new();
     }
     if let Some(png_text) = extract_png_metadata_text(slice) {
@@ -686,6 +703,7 @@ pub fn extract_searchable_text(bytes: &[u8]) -> String {
     }
 
     let mut parts = Vec::new();
+    let mut cur_len = 0usize;
     if let Some(t) = try_decode_clean_utf16le(slice) {
         parts.push(t);
     } else if let Some(t) = try_decode_clean_utf8(slice) {
@@ -707,11 +725,24 @@ pub fn extract_searchable_text(bytes: &[u8]) -> String {
             .chain(extract_gb18030_runs(slice, &utf8_cjk_spans))
         {
             if seen.insert(run.clone()) {
+                let add = run.len() + usize::from(!parts.is_empty());
+                if cur_len.saturating_add(add) > max_out_bytes {
+                    break;
+                }
+                cur_len = cur_len.saturating_add(add);
                 parts.push(run);
             }
         }
     }
-    parts.join("\n")
+    let mut joined = parts.join("\n");
+    if joined.len() > max_out_bytes {
+        let mut end = max_out_bytes;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
+    }
+    joined
 }
 
 /// 校验 Luhn Mod-10 算法

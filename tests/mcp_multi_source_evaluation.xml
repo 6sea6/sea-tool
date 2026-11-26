@@ -1,0 +1,42 @@
+<evaluation>
+   <qa_pair>
+      <question>Using case eval-multi-001, find the publicly routable IPv4 indicator that appears across at least three distinct evidence sources spanning multiple subject groups. Respond with only the IPv4 address.</question>
+      <answer>198.51.100.77</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, identify the identical non-empty binary payload shared across three distinct evidence sources spanning both the server infrastructure and mobile backups. What is the basename (filename and extension only, case-sensitive) of this shared payload inside the 韦明辉 logical archive?</question>
+      <answer>stage2.bin</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, a suspicious contact email address collides across both a mobile logical backup archive and a standalone Android package belonging to another suspect. What is the exact source_id of the standalone_artifact carrying that email indicator?</question>
+      <answer>src-005</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, locate the volatile Linux memory dump registered under subject group 韦明辉, inspect its memory stream contents, and extract the exact alphanumeric token following decrypted_session_token=.</question>
+      <answer>MEM_KEY_ALPHA_9941</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>Find the RAID 0 multi-disk composite array registered under group 决赛服务器 in case eval-multi-001, inspect its volume structure, and report the uppercase filesystem identifier detected on its primary partition (e.g., NTFS, FAT16, EXT4).</question>
+      <answer>FAT12</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, verify the calibrated timezone labels of the primary single disk in 决赛服务器 and the mobile logical archive in 韦明辉. Is the mobile archive calibrated to UTC+8 while the primary server disk uses UTC+0? Answer True or False.</question>
+      <answer>True</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>Inside the mobile logical archive belonging to 韦明辉 in case eval-multi-001, inspect the personal notes directory to recover the hyphenated uppercase server backup passphrase hint. Respond with only the passphrase.</question>
+      <answer>PHOENIX-DELTA-42</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, locate and read AUDIT.LOG inside the RAID 0 composite source under 决赛服务器 to determine which suspect username authenticated via operator_login=. Respond with only the exact lowercase username.</question>
+      <answer>chenzhipeng</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, correlate identical physical/logical file SHA-256 hashes appearing in at least three distinct evidence sources and inspect the shared binary's size. What is the exact file size in bytes? Respond with a single integer.</question>
+      <answer>60</answer>
+   </qa_pair>
+   <qa_pair>
+      <question>In case eval-multi-001, enumerate the heterogeneous evidence inventory belonging specifically to subject group 韦明辉. How many distinct evidence sources are registered under 韦明辉? Respond with a single integer.</question>
+      <answer>2</answer>
+   </qa_pair>
+</evaluation>

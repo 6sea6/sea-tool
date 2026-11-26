@@ -209,6 +209,14 @@ pub fn reverify_source(
     reverify_source_cancellable(src, None, progress)
 }
 
+/// Returns true when a stored digest is unset or deferred (`""`, `"Pending"`, `"LogicalDir"`).
+pub fn is_pending_hash(digest: &str) -> bool {
+    let trimmed = digest.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Pending")
+        || trimmed.eq_ignore_ascii_case("LogicalDir")
+}
+
 pub fn reverify_source_cancellable(
     src: &SourceEvidenceMeta,
     cancel: Option<&AtomicBool>,
@@ -244,8 +252,21 @@ pub fn reverify_source_cancellable(
         return Err("证据不完整或依赖清单已改变".into());
     }
     let (hash, parts) = hash_parts_cancellable(&paths, cancel, progress)?;
+    let baseline_pending = is_pending_hash(&src.initial_sha256);
+    let parts_match = src.parts.len() == parts.len()
+        && src.parts.iter().zip(parts.iter()).all(|(expected, actual)| {
+            expected.path == actual.path
+                && expected.size == actual.size
+                && (is_pending_hash(&expected.sha256)
+                    || expected.sha256.eq_ignore_ascii_case(&actual.sha256))
+        });
+    let is_match = if baseline_pending {
+        parts_match
+    } else {
+        parts_match && hash.sha256.eq_ignore_ascii_case(src.initial_sha256.trim())
+    };
     Ok(ReverifyResult {
-        is_match: parts == src.parts && hash.sha256 == src.initial_sha256,
+        is_match,
         computed_sha256: hash.sha256,
         computed_md5: hash.md5,
         computed_blake3: hash.blake3,
@@ -282,15 +303,49 @@ pub(crate) fn record_verification(
     result: &Result<ReverifyResult, String>,
 ) -> Result<(), String> {
     crate::case_store::update_source_meta(case_dir, src, |meta| {
-        let current = meta.source_image.as_mut().expect("source binding checked");
-        current.verified_at_utc = Some(
-            chrono::Utc::now()
-                .format("%Y-%m-%d %H:%M:%S UTC")
-                .to_string(),
-        );
-        current.verified_sha256 = result.as_ref().ok().map(|r| r.computed_sha256.clone());
-        current.verify_passed = result.as_ref().ok().map(|r| r.is_match);
-        current.verification_error = result.as_ref().err().cloned();
+        let now_utc = chrono::Utc::now()
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string();
+        let verified_sha = result.as_ref().ok().map(|r| r.computed_sha256.clone());
+        let passed = result.as_ref().ok().map(|r| r.is_match);
+        let err_msg = result.as_ref().err().cloned();
+
+        let matched_sid = meta
+            .sources
+            .iter()
+            .find(|s| (!src.source_id.is_empty() && s.source_id == src.source_id) || s.matches(src))
+            .map(|s| s.source_id.clone());
+
+        let apply_to_entry = |current: &mut SourceEvidenceMeta| {
+            if let Ok(r) = result {
+                if is_pending_hash(&current.initial_sha256) {
+                    current.initial_sha256 = r.computed_sha256.clone();
+                }
+                if is_pending_hash(&current.initial_md5) && !r.computed_md5.is_empty() {
+                    current.initial_md5 = r.computed_md5.clone();
+                }
+                if current.parts.len() == 1 && is_pending_hash(&current.parts[0].sha256) {
+                    current.parts[0].sha256 = r.computed_sha256.clone();
+                }
+            }
+            current.verified_at_utc = Some(now_utc.clone());
+            current.verified_sha256 = verified_sha.clone();
+            current.verify_passed = passed;
+            current.verification_error = err_msg.clone();
+        };
+
+        if let Some(ref sid) = matched_sid {
+            if let Some(slot) = meta.sources.iter_mut().find(|s| &s.source_id == sid) {
+                apply_to_entry(slot);
+            }
+            if meta.active_source_id.as_deref() == Some(sid.as_str()) {
+                if let Some(ref mut legacy_slot) = meta.source_image {
+                    apply_to_entry(legacy_slot);
+                }
+            }
+        } else if let Some(ref mut current) = meta.source_image {
+            apply_to_entry(current);
+        }
     })?;
     Ok(())
 }
@@ -370,9 +425,13 @@ where
     F: FnMut(u64, u64),
 {
     let result = stream_hash_file_cancellable(path, cancel, on_progress)?;
-    let is_match = result
-        .sha256
-        .eq_ignore_ascii_case(expected_sha256.trim());
+    let is_match = if is_pending_hash(expected_sha256) {
+        true
+    } else {
+        result
+            .sha256
+            .eq_ignore_ascii_case(expected_sha256.trim())
+    };
     Ok(ReverifyResult {
         computed_sha256: result.sha256,
         computed_md5: result.md5,
@@ -398,12 +457,7 @@ pub(crate) fn assert_compound_verification(
         initial_sha256: hash.sha256,
         initial_md5: hash.md5,
         parts,
-        verified_sha256: None,
-        verified_at_utc: None,
-        verify_passed: None,
-        verification_error: None,
-        expected_hash: None,
-        expected_hash_match: None,
+        ..Default::default()
     };
     assert!(reverify_source(&src, |_, _| {}).unwrap().is_match);
     std::fs::rename(dependency, dependency.with_extension("offline")).unwrap();

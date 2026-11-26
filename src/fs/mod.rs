@@ -1,10 +1,13 @@
 //! Deep filesystem parsing and recovery subsystems.
 
+pub mod embedded_ro;
 pub mod exfat;
 pub mod ext4;
 pub mod fat_recovery;
+pub mod lvm2;
 pub mod ntfs_deep;
 pub mod ntfs_stream;
+pub mod zfs;
 
 use crate::strings_ioc::{
     extract_ioc_clues, extract_searchable_text, extract_strings_4kb, format_hex_4kb,
@@ -597,6 +600,65 @@ pub(crate) fn read_from_extent_blob(
     read_from_runs(dev, &runs, total_size, offset, len)
 }
 
+/// Returns true for standard read-only OS boilerplate directories (headers, locales, docs,
+/// kernel modules, WinSxS) where bulk ingest can store a compact 4 KiB head preview instead of
+/// 256 KiB of searchable text while keeping the full file readable on demand via `read_file_window`.
+pub(crate) fn is_os_boilerplate_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    if norm == "/usr/lib/os-release" || norm.ends_with("/usr/lib/os-release") {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "/usr/include/",
+        "/usr/src/",
+        "/usr/share/",
+        "/usr/lib/",
+        "/lib/modules/",
+        "/lib/firmware/",
+        "/windows/winsxs/",
+        "/windows/servicing/",
+        "/windows/installer/",
+        "/windows/assembly/",
+        "/windows/system32/catroot",
+        "/windows/syswow64/",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| norm.starts_with(p) || norm.contains(p))
+}
+
+/// Fast-mount placeholder inspection used in `L1FastStructure` (`skip_hash_above_bytes == Some(0)`)
+/// so large multi-partition volumes do not read file payloads into RAM during structure indexing.
+pub(crate) fn metadata_only_inspect(
+    dev: &dyn VirtualBlockDevice,
+    size: u64,
+    ext: &str,
+) -> Result<ContentInspect, String> {
+    if size == 0 {
+        return inspect_runs_streaming(dev, &[], 0, ext, None);
+    }
+    let desc = if ext.is_empty() {
+        "待按需解析".to_string()
+    } else {
+        format!("待按需解析 (.{ext})")
+    };
+    Ok(ContentInspect {
+        sha256: "Pending".to_string(),
+        md5: None,
+        blake3: None,
+        header_hex_16: String::new(),
+        header_magic_desc: desc,
+        sig_mismatch: false,
+        sig_mismatch_detail: String::new(),
+        strings_preview: String::new(),
+        hex_preview: String::new(),
+        has_visible_strings: false,
+        searchable_text: String::new(),
+        iocs: Vec::new(),
+        exif_gps: None,
+    })
+}
+
 /// Inspects file content by streaming coalesced extent runs in bounded chunks (<= 1 MiB)
 /// so multi-GiB files never OOM. Skips full hashing when `total_size > skip_hash_above_bytes`.
 pub(crate) fn inspect_runs_streaming(
@@ -605,6 +667,57 @@ pub(crate) fn inspect_runs_streaming(
     total_size: u64,
     ext: &str,
     skip_hash_above_bytes: Option<u64>,
+) -> Result<ContentInspect, String> {
+    let gen_hex = skip_hash_above_bytes.is_none();
+    inspect_runs_streaming_inner(
+        dev,
+        runs,
+        total_size,
+        ext,
+        skip_hash_above_bytes,
+        SEARCH_TEXT_BYTES_LIMIT,
+        SEARCH_TEXT_BYTES_LIMIT,
+        gen_hex,
+    )
+}
+
+/// Path-aware variant of `inspect_runs_streaming` that keeps bulk ingest fast and compact for
+/// standard read-only OS boilerplate files while preserving full 256 KiB extraction for user,
+/// config, `/etc`, `/var`, `/home`, `/root`, `/users`, and deleted artifacts.
+pub(crate) fn inspect_runs_streaming_for_path(
+    dev: &dyn VirtualBlockDevice,
+    runs: &[(u64, u64, u64)],
+    total_size: u64,
+    ext: &str,
+    path: &str,
+    is_deleted: bool,
+    skip_hash_above_bytes: Option<u64>,
+) -> Result<ContentInspect, String> {
+    let gen_hex = skip_hash_above_bytes.is_none();
+    let is_boilerplate = skip_hash_above_bytes.is_some() && !is_deleted && is_os_boilerplate_path(path);
+    let sample_cap = if is_boilerplate { 4_096 } else { SEARCH_TEXT_BYTES_LIMIT };
+    let text_cap = if is_boilerplate { 1_024 } else { SEARCH_TEXT_BYTES_LIMIT };
+    inspect_runs_streaming_inner(
+        dev,
+        runs,
+        total_size,
+        ext,
+        skip_hash_above_bytes,
+        sample_cap,
+        text_cap,
+        gen_hex,
+    )
+}
+
+fn inspect_runs_streaming_inner(
+    dev: &dyn VirtualBlockDevice,
+    runs: &[(u64, u64, u64)],
+    total_size: u64,
+    ext: &str,
+    skip_hash_above_bytes: Option<u64>,
+    sample_cap: usize,
+    searchable_cap: usize,
+    generate_hex_preview: bool,
 ) -> Result<ContentInspect, String> {
     if total_size == 0 {
         let sha256 = if skip_hash_above_bytes.map(|l| total_size > l).unwrap_or(false) {
@@ -625,7 +738,11 @@ pub(crate) fn inspect_runs_streaming(
         let (header_hex_16, header_magic_desc, sig_mismatch, sig_mismatch_detail) =
             analyze_magic_header_impl(&[], ext);
         let (strings_preview, has_visible_strings) = extract_strings_4kb(&[]);
-        let hex_preview = format_hex_4kb(&[]);
+        let hex_preview = if generate_hex_preview {
+            format_hex_4kb(&[])
+        } else {
+            String::new()
+        };
         return Ok(ContentInspect {
             sha256,
             md5,
@@ -646,8 +763,9 @@ pub(crate) fn inspect_runs_streaming(
     let skip_full_hash = skip_hash_above_bytes
         .map(|limit| total_size > limit)
         .unwrap_or(false);
+    let sample_cap = sample_cap.max(4_096);
     let stream_limit = if skip_full_hash {
-        (SEARCH_TEXT_BYTES_LIMIT as u64).min(total_size)
+        (sample_cap as u64).min(total_size)
     } else {
         total_size
     };
@@ -656,8 +774,7 @@ pub(crate) fn inspect_runs_streaming(
     let mut sha = Sha256::new();
     let mut md5_h = Md5::new();
     let mut b3 = blake3::Hasher::new();
-    let mut preview_sample =
-        Vec::with_capacity(SEARCH_TEXT_BYTES_LIMIT.min(total_size as usize + 64));
+    let mut preview_sample = Vec::with_capacity(sample_cap.min(total_size as usize + 64));
     let mut buf = Vec::new();
     let mut cur_logical: u64 = 0;
 
@@ -683,8 +800,8 @@ pub(crate) fn inspect_runs_streaming(
                 md5_h.update(&buf[..step]);
                 b3.update(&buf[..step]);
             }
-            if preview_sample.len() < SEARCH_TEXT_BYTES_LIMIT {
-                let take = (SEARCH_TEXT_BYTES_LIMIT - preview_sample.len()).min(step);
+            if preview_sample.len() < sample_cap {
+                let take = (sample_cap - preview_sample.len()).min(step);
                 preview_sample.extend_from_slice(&buf[..take]);
             }
             cur_logical += step as u64;
@@ -705,7 +822,15 @@ pub(crate) fn inspect_runs_streaming(
         )
     };
 
-    Ok(inspect_preview_slice(&preview_sample, ext, sha256, md5, blake3))
+    Ok(inspect_preview_slice_with_options(
+        &preview_sample,
+        ext,
+        sha256,
+        md5,
+        blake3,
+        searchable_cap,
+        generate_hex_preview,
+    ))
 }
 
 /// Computes single-file MD5 on-demand from `extent_blob` (bounded to <= 64 MiB) as a fallback
@@ -756,6 +881,7 @@ pub fn compute_entry_md5_streaming(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_preview_slice(
     preview_sample: &[u8],
     ext: &str,
@@ -763,11 +889,42 @@ pub(crate) fn inspect_preview_slice(
     md5: Option<String>,
     blake3: Option<String>,
 ) -> ContentInspect {
+    inspect_preview_slice_with_options(
+        preview_sample,
+        ext,
+        sha256,
+        md5,
+        blake3,
+        SEARCH_TEXT_BYTES_LIMIT,
+        true,
+    )
+}
+
+fn inspect_preview_slice_with_options(
+    preview_sample: &[u8],
+    ext: &str,
+    sha256: String,
+    md5: Option<String>,
+    blake3: Option<String>,
+    searchable_cap: usize,
+    generate_hex_preview: bool,
+) -> ContentInspect {
     let (header_hex_16, header_magic_desc, sig_mismatch, sig_mismatch_detail) =
         analyze_magic_header_impl(preview_sample, ext);
     let (strings_preview, has_visible_strings) = extract_strings_4kb(preview_sample);
-    let hex_preview = format_hex_4kb(preview_sample);
-    let searchable = extract_searchable_text(preview_sample);
+    let hex_preview = if generate_hex_preview {
+        format_hex_4kb(preview_sample)
+    } else {
+        String::new()
+    };
+    let mut searchable = extract_searchable_text(preview_sample);
+    if searchable.len() > searchable_cap {
+        let mut end = searchable_cap;
+        while end > 0 && !searchable.is_char_boundary(end) {
+            end -= 1;
+        }
+        searchable.truncate(end);
+    }
     let iocs = extract_ioc_clues(&searchable);
     let exif_gps = extract_exif_gps_impl(preview_sample);
 

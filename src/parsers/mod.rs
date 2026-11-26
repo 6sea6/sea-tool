@@ -2,6 +2,7 @@
 
 use chrono::DateTime;
 
+pub mod binary_inspect;
 pub mod browser_parser;
 pub mod evtx_parser;
 pub mod linux_artifacts;

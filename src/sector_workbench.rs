@@ -15,7 +15,7 @@ use encoding_rs::{GB18030, UTF_16LE};
 use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,9 @@ pub enum SectorTemplateKind {
     NtfsBpb,
     FatDir,
     MftRecord,
+    Ext4Superblock,
+    Lvm2Pv,
+    Esp32Pt,
 }
 
 impl SectorTemplateKind {
@@ -50,8 +53,11 @@ impl SectorTemplateKind {
             "ntfs" | "ntfs_bpb" | "ntfsbpb" => Ok(Self::NtfsBpb),
             "fat_dir" | "fatdir" | "fdt" => Ok(Self::FatDir),
             "mft" | "mft_record" | "mftrecord" | "ntfs_mft" | "ntfsmft" => Ok(Self::MftRecord),
+            "ext4" | "ext4_superblock" | "ext4_sb" | "ext4superblock" => Ok(Self::Ext4Superblock),
+            "lvm2" | "lvm2_pv" | "lvm_pv" | "lvm2pv" => Ok(Self::Lvm2Pv),
+            "esp32" | "esp32_pt" | "esp32_partition_table" | "esp32pt" => Ok(Self::Esp32Pt),
             other => Err(format!(
-                "不支持的扇区模板 '{other}'：期望 auto | mbr | ebr_chain | gpt | fat_bpb | ntfs_bpb | fat_dir | mft_record | ntfs_mft。"
+                "不支持的扇区模板 '{other}'：期望 auto | mbr | ebr_chain | gpt | fat_bpb | ntfs_bpb | fat_dir | mft_record | ext4_superblock | lvm2_pv | esp32_pt。"
             )),
         }
     }
@@ -65,6 +71,9 @@ impl SectorTemplateKind {
             5 => Self::NtfsBpb,
             6 => Self::FatDir,
             7 => Self::MftRecord,
+            8 => Self::Ext4Superblock,
+            9 => Self::Lvm2Pv,
+            10 => Self::Esp32Pt,
             _ => Self::Auto,
         }
     }
@@ -79,6 +88,9 @@ impl SectorTemplateKind {
             Self::NtfsBpb => 5,
             Self::FatDir => 6,
             Self::MftRecord => 7,
+            Self::Ext4Superblock => 8,
+            Self::Lvm2Pv => 9,
+            Self::Esp32Pt => 10,
         }
     }
 
@@ -92,6 +104,9 @@ impl SectorTemplateKind {
             Self::NtfsBpb => "ntfs_bpb",
             Self::FatDir => "fat_dir",
             Self::MftRecord => "mft_record",
+            Self::Ext4Superblock => "ext4_superblock",
+            Self::Lvm2Pv => "lvm2_pv",
+            Self::Esp32Pt => "esp32_pt",
         }
     }
 
@@ -105,6 +120,9 @@ impl SectorTemplateKind {
             Self::NtfsBpb => "NTFS BPB",
             Self::FatDir => "FAT 32B 目录项 (FDT)",
             Self::MftRecord => "NTFS MFT 记录 (1024B)",
+            Self::Ext4Superblock => "EXT4 超级块 (1024B)",
+            Self::Lvm2Pv => "LVM2 物理卷 (PV/VG)",
+            Self::Esp32Pt => "ESP32 分区表",
         }
     }
 }
@@ -223,6 +241,8 @@ fn gpt_type_name(guid_str: &str) -> &'static str {
         "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => "Microsoft 基本数据分区",
         "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => "Linux 文件系统数据",
         "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => "Linux Swap 分区",
+        "E6D6D379-F507-44C2-A23C-238F2A3DF928" => "Linux LVM 物理卷 (PV)",
+        "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709" => "Linux x86-64 根文件系统",
         "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" => "Windows 恢复环境 (WinRE)",
         _ => "GPT 分区",
     }
@@ -297,6 +317,15 @@ fn detect_auto_template(dev: &dyn VirtualBlockDevice, start_sector: u64, sec: &[
     if sec.len() >= 4 && (&sec[0..4] == b"FILE" || &sec[0..4] == b"BAAD") {
         return SectorTemplateKind::MftRecord;
     }
+    if sec.len() >= 32 && sec[0] == 0xAA && sec[1] == 0x50 {
+        return SectorTemplateKind::Esp32Pt;
+    }
+    if sec.len() >= 32 && &sec[0..8] == b"LABELONE" && &sec[24..32] == b"LVM2 001" {
+        return SectorTemplateKind::Lvm2Pv;
+    }
+    if sec.len() >= 0x3A && u16_le(&sec[0x38..0x3A]) == 0xEF53 {
+        return SectorTemplateKind::Ext4Superblock;
+    }
     if start_sector == 0 {
         // Check if sector 0 is protective MBR (0xEE) or standard MBR
         let has_valid_part = (0..4).any(|i| {
@@ -313,12 +342,28 @@ fn detect_auto_template(dev: &dyn VirtualBlockDevice, start_sector: u64, sec: &[
     if looks_like_fat_dir_sector(sec) {
         return SectorTemplateKind::FatDir;
     }
+    // Probe adjacent +512/+1024 bytes for LVM2 PV header or EXT4 superblock at partition start
+    let sec_size = dev.sector_size().max(512) as u64;
+    let byte_off = start_sector.saturating_mul(sec_size);
+    let mut probe = [0u8; 2048];
+    if let Ok(pn) = dev.read_at(byte_off, &mut probe) {
+        for off in [512usize, 1024, 1536] {
+            if off + 32 <= pn
+                && &probe[off..off + 8] == b"LABELONE"
+                && &probe[off + 24..off + 32] == b"LVM2 001"
+            {
+                return SectorTemplateKind::Lvm2Pv;
+            }
+        }
+        if pn >= 1024 + 0x3A && u16_le(&probe[1024 + 0x38..1024 + 0x3A]) == 0xEF53 {
+            return SectorTemplateKind::Ext4Superblock;
+        }
+    }
     // Check if this is an EBR sector (entries 2..3 zero, entry 0 or 1 active, 55 AA)
     if sec.len() >= 512 && sec[510] == 0x55 && sec[511] == 0xAA {
         let e2_zero = sec[478..494].iter().all(|&b| b == 0);
         let e3_zero = sec[494..510].iter().all(|&b| b == 0);
         if e2_zero && e3_zero && sec[450] != 0 {
-            let _ = dev;
             return SectorTemplateKind::Mbr;
         }
     }
@@ -1282,7 +1327,319 @@ pub fn parse_sector_template(
         SectorTemplateKind::NtfsBpb => Ok(parse_ntfs_bpb_template(&sec, start_sector, byte_offset)),
         SectorTemplateKind::FatDir => Ok(parse_fat_dir_template(&sec, start_sector, byte_offset)),
         SectorTemplateKind::MftRecord => parse_mft_record_template(dev, start_sector),
+        SectorTemplateKind::Ext4Superblock => parse_ext4_superblock_template(dev, start_sector),
+        SectorTemplateKind::Lvm2Pv => parse_lvm2_pv_template(dev, start_sector),
+        SectorTemplateKind::Esp32Pt => parse_esp32_pt_template(dev, start_sector),
     }
+}
+
+fn parse_ext4_superblock_template(
+    dev: &dyn VirtualBlockDevice,
+    start_sector: u64,
+) -> Result<ParsedSectorTemplate, String> {
+    let sec_size = dev.sector_size().max(512) as u64;
+    let base_off = start_sector.saturating_mul(sec_size);
+    let mut buf = vec![0u8; 2048.min(dev.logical_size().saturating_sub(base_off) as usize)];
+    let n = dev.read_at(base_off, &mut buf)?;
+    buf.truncate(n);
+
+    // Support both direct superblock sector (part_start + 2 -> +0x38 == 0xEF53)
+    // and partition boot sector (part_start -> +1024 + 0x38 == 0xEF53)
+    let (sb_off, sb): (u64, &[u8]) = if buf.len() >= 1024 && u16_le(&buf[0x38..0x3A]) == 0xEF53 {
+        (base_off, &buf[..1024])
+    } else if buf.len() >= 2048 && u16_le(&buf[1024 + 0x38..1024 + 0x3A]) == 0xEF53 {
+        (base_off + 1024, &buf[1024..2048])
+    } else {
+        let mut fields = Vec::new();
+        if buf.len() >= 0x3A {
+            fields.push(TemplateField {
+                offset_hex: "0x38".to_string(),
+                size_bytes: 2,
+                name: "EXT4 魔数 (s_magic)".to_string(),
+                raw_hex: format!("{:02X} {:02X}", buf[0x38], buf[0x39]),
+                value: format!("无效（0x{:04X}，期望 0xEF53）", u16_le(&buf[0x38..0x3A])),
+            });
+        }
+        return Ok(ParsedSectorTemplate {
+            template_kind: SectorTemplateKind::Ext4Superblock,
+            template_label: SectorTemplateKind::Ext4Superblock.display_label().to_string(),
+            start_sector,
+            byte_offset: base_off,
+            summary: format!("扇区 #{start_sector} (+0/+1024B) 未检测到有效 EXT4 超级块魔数 0xEF53。"),
+            fields,
+        });
+    };
+
+    let inodes_count = u32_le(&sb[0x00..0x04]);
+    let blocks_lo = u32_le(&sb[0x04..0x08]) as u64;
+    let incompat = u32_le(&sb[0x60..0x64]);
+    let is_64 = (incompat & 0x0080) != 0;
+    let blocks_hi = if is_64 && sb.len() >= 0x154 {
+        u32_le(&sb[0x150..0x154]) as u64
+    } else {
+        0
+    };
+    let total_blocks = blocks_lo | (blocks_hi << 32);
+    let log_bs = u32_le(&sb[0x18..0x1C]).min(10);
+    let block_size = 1024u64 << log_bs;
+    let bpg = u32_le(&sb[0x20..0x24]);
+    let ipg = u32_le(&sb[0x28..0x2C]);
+    let rev = u32_le(&sb[0x4C..0x50]);
+    let inode_size = if rev >= 1 { u16_le(&sb[0x58..0x5A]) } else { 128 };
+    let desc_size = if is_64 { u16_le(&sb[0xFE..0x100]).max(64) } else { 32 };
+    let u = &sb[0x68..0x78];
+    let uuid_str = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+    );
+    let vol_raw = &sb[0x78..0x88];
+    let vol_end = vol_raw.iter().position(|&b| b == 0).unwrap_or(vol_raw.len());
+    let vol_name = String::from_utf8_lossy(&vol_raw[..vol_end]).trim().to_string();
+    let mnt_raw = &sb[0x88..0xC8];
+    let mnt_end = mnt_raw.iter().position(|&b| b == 0).unwrap_or(mnt_raw.len());
+    let last_mnt = String::from_utf8_lossy(&mnt_raw[..mnt_end]).trim().to_string();
+
+    let fields = vec![
+        TemplateField {
+            offset_hex: "0x38".to_string(),
+            size_bytes: 2,
+            name: "s_magic".to_string(),
+            raw_hex: format!("{:02X} {:02X}", sb[0x38], sb[0x39]),
+            value: "0xEF53 (EXT2/3/4 有效)".to_string(),
+        },
+        TemplateField {
+            offset_hex: "0x18".to_string(),
+            size_bytes: 4,
+            name: "块大小 (block_size)".to_string(),
+            raw_hex: fmt_hex_bytes(&sb[0x18..0x1C]),
+            value: format!("{block_size} B (s_log_block_size={log_bs})"),
+        },
+        TemplateField {
+            offset_hex: "0x00".to_string(),
+            size_bytes: 4,
+            name: "总 Inode / 总块数".to_string(),
+            raw_hex: fmt_hex_bytes(&sb[0x00..0x08]),
+            value: format!(
+                "inodes={inodes_count}, blocks={total_blocks} ({})",
+                human_size(total_blocks.saturating_mul(block_size))
+            ),
+        },
+        TemplateField {
+            offset_hex: "0x20".to_string(),
+            size_bytes: 12,
+            name: "块组参数".to_string(),
+            raw_hex: fmt_hex_bytes(&sb[0x20..0x2C]),
+            value: format!("blocks_per_group={bpg}, inodes_per_group={ipg}, inode_size={inode_size}B, desc_size={desc_size}B"),
+        },
+        TemplateField {
+            offset_hex: "0x60".to_string(),
+            size_bytes: 4,
+            name: "不兼容特性 (s_feature_incompat)".to_string(),
+            raw_hex: fmt_hex_bytes(&sb[0x60..0x64]),
+            value: format!("0x{incompat:08X} (64bit={is_64})"),
+        },
+        TemplateField {
+            offset_hex: "0x68".to_string(),
+            size_bytes: 16,
+            name: "卷 UUID (s_uuid)".to_string(),
+            raw_hex: fmt_hex_bytes(u),
+            value: uuid_str.clone(),
+        },
+        TemplateField {
+            offset_hex: "0x78".to_string(),
+            size_bytes: 16,
+            name: "卷标 / 最近挂载点".to_string(),
+            raw_hex: fmt_hex_bytes(vol_raw),
+            value: format!(
+                "label='{}', last_mounted='{}'",
+                if vol_name.is_empty() { "<无>" } else { &vol_name },
+                if last_mnt.is_empty() { "<无>" } else { &last_mnt }
+            ),
+        },
+    ];
+
+    Ok(ParsedSectorTemplate {
+        template_kind: SectorTemplateKind::Ext4Superblock,
+        template_label: SectorTemplateKind::Ext4Superblock.display_label().to_string(),
+        start_sector,
+        byte_offset: sb_off,
+        summary: format!(
+            "EXT4 超级块 @0x{sb_off:X}: block_size={block_size}B, total_blocks={total_blocks} ({}), uuid={uuid_str}",
+            human_size(total_blocks.saturating_mul(block_size))
+        ),
+        fields,
+    })
+}
+
+fn parse_lvm2_pv_template(
+    dev: &dyn VirtualBlockDevice,
+    start_sector: u64,
+) -> Result<ParsedSectorTemplate, String> {
+    let sec_size = dev.sector_size().max(512) as u64;
+    let byte_offset = start_sector.saturating_mul(sec_size);
+    let pv_opt = crate::fs::lvm2::probe_lvm2_pv(dev, start_sector).or_else(|| {
+        if start_sector > 0 {
+            crate::fs::lvm2::probe_lvm2_pv(dev, start_sector - 1)
+        } else {
+            None
+        }
+    });
+    let Some(pv) = pv_opt else {
+        return Ok(ParsedSectorTemplate {
+            template_kind: SectorTemplateKind::Lvm2Pv,
+            template_label: SectorTemplateKind::Lvm2Pv.display_label().to_string(),
+            start_sector,
+            byte_offset,
+            summary: format!("扇区 #{start_sector} 未检测到有效 LVM2 PV 标签 (LABELONE / LVM2 001)。"),
+            fields: Vec::new(),
+        });
+    };
+
+    let mut fields = vec![
+        TemplateField {
+            offset_hex: "0x00".to_string(),
+            size_bytes: 8,
+            name: "LVM2 标签签名".to_string(),
+            raw_hex: "4C 41 42 45 4C 4F 4E 45".to_string(),
+            value: "LABELONE / LVM2 001".to_string(),
+        },
+        TemplateField {
+            offset_hex: "0x20".to_string(),
+            size_bytes: 32,
+            name: "PV UUID".to_string(),
+            raw_hex: String::new(),
+            value: pv.pv_uuid.clone(),
+        },
+        TemplateField {
+            offset_hex: "0x48".to_string(),
+            size_bytes: 16,
+            name: "数据区与元数据区".to_string(),
+            raw_hex: String::new(),
+            value: format!(
+                "pe_start={} B ({} sectors), mda_offset={} B, mda_size={} B",
+                pv.pe_start_bytes,
+                pv.pe_start_bytes / 512,
+                pv.mda_offset_bytes,
+                pv.mda_size_bytes
+            ),
+        },
+    ];
+
+    let mut summary = format!(
+        "LVM2 PV (UUID={}) @LBA#{start_sector}, pe_start={} B",
+        pv.pv_uuid, pv.pe_start_bytes
+    );
+    if let Ok(text) = crate::fs::lvm2::read_lvm2_vg_metadata_text(dev, &pv) {
+        if let Ok(vg) = crate::fs::lvm2::parse_lvm2_vg_metadata(&pv, &text) {
+            summary = format!(
+                "LVM2 PV -> VG '{}' (extent_size={} sectors, {} 个 LV)",
+                vg.vg_name,
+                vg.extent_size_sectors,
+                vg.logical_volumes.len()
+            );
+            for (idx, lv) in vg.logical_volumes.iter().enumerate() {
+                fields.push(TemplateField {
+                    offset_hex: format!("LV#{idx}"),
+                    size_bytes: 0,
+                    name: format!("逻辑卷 {}/{}", lv.vg_name, lv.lv_name),
+                    raw_hex: String::new(),
+                    value: format!(
+                        "{} ({} 个物理段, 首个物理偏移 0x{:X})",
+                        human_size(lv.total_bytes),
+                        lv.runs.len(),
+                        lv.runs.first().map(|r| r.disk_byte_start).unwrap_or(0)
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(ParsedSectorTemplate {
+        template_kind: SectorTemplateKind::Lvm2Pv,
+        template_label: SectorTemplateKind::Lvm2Pv.display_label().to_string(),
+        start_sector,
+        byte_offset,
+        summary,
+        fields,
+    })
+}
+
+fn parse_esp32_pt_template(
+    dev: &dyn VirtualBlockDevice,
+    start_sector: u64,
+) -> Result<ParsedSectorTemplate, String> {
+    let sec_size = dev.sector_size().max(512) as u64;
+    let byte_offset = start_sector.saturating_mul(sec_size);
+    let mut raw = vec![0u8; 3072.min(dev.logical_size().saturating_sub(byte_offset) as usize)];
+    let n = dev.read_at(byte_offset, &mut raw)?;
+    raw.truncate(n);
+
+    let mut fields = Vec::new();
+    let mut entry_count = 0usize;
+    let mut md5_marker = false;
+    for idx in 0..16 {
+        let off = idx * 32;
+        if off + 32 > raw.len() {
+            break;
+        }
+        let ent = &raw[off..off + 32];
+        if ent[0] == 0xEB && ent[1] == 0xEB {
+            md5_marker = true;
+            fields.push(TemplateField {
+                offset_hex: format!("0x{off:03X}"),
+                size_bytes: 32,
+                name: "MD5 校验区块 (0xEBEB)".to_string(),
+                raw_hex: fmt_hex_bytes(&ent[16..32]),
+                value: format!("MD5={}", hex::encode(&ent[16..32])),
+            });
+            break;
+        }
+        if ent[0] != 0xAA || ent[1] != 0x50 {
+            break;
+        }
+        entry_count += 1;
+        let ptype = ent[2];
+        let subtype = ent[3];
+        let part_off = u32_le(&ent[4..8]);
+        let part_sz = u32_le(&ent[8..12]);
+        let lbl_raw = &ent[12..28];
+        let lbl_end = lbl_raw.iter().position(|&b| b == 0).unwrap_or(lbl_raw.len());
+        let label = String::from_utf8_lossy(&lbl_raw[..lbl_end]).to_string();
+        let flags = u32_le(&ent[28..32]);
+        let type_str = match ptype {
+            0x00 => "app",
+            0x01 => "data",
+            _ => "other",
+        };
+        fields.push(TemplateField {
+            offset_hex: format!("0x{off:03X}"),
+            size_bytes: 32,
+            name: format!("分区 #{idx} '{label}'"),
+            raw_hex: fmt_hex_bytes(ent),
+            value: format!(
+                "type=0x{ptype:02X}({type_str}), subtype=0x{subtype:02X}, offset=0x{part_off:06X}, size=0x{part_sz:06X} ({}), flags=0x{flags:08X}",
+                human_size(part_sz as u64)
+            ),
+        });
+    }
+
+    let summary = if entry_count == 0 {
+        format!("扇区 #{start_sector} 未检测到有效 ESP32 分区表魔数 0xAA50。")
+    } else {
+        format!(
+            "ESP32 分区表 @0x{byte_offset:X}: 检出 {entry_count} 个分区条目{}",
+            if md5_marker { "（含 0xEBEB MD5 校验尾）" } else { "" }
+        )
+    };
+
+    Ok(ParsedSectorTemplate {
+        template_kind: SectorTemplateKind::Esp32Pt,
+        template_label: SectorTemplateKind::Esp32Pt.display_label().to_string(),
+        start_sector,
+        byte_offset,
+        summary,
+        fields,
+    })
 }
 
 // ============================================================================
@@ -1307,6 +1664,8 @@ pub struct RawSearchQuery {
     pub offset_rem: Option<u64>,
     pub start_offset: u64,
     pub max_hits: usize,
+    pub max_scan_bytes: Option<u64>,
+    pub context_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1319,10 +1678,16 @@ pub struct RawSearchHit {
     pub sector_index: u64,
     pub sector_offset: u64,
     pub matched_encoding: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub matched_query: String,
     pub matched_len: usize,
     pub hex_context: String,
     pub ascii_context: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub context_preview: String,
 }
 
@@ -1331,6 +1696,9 @@ pub struct RawSearchOutcome {
     pub hits: Vec<RawSearchHit>,
     pub total_hits: u64,
     pub truncated: bool,
+    pub scanned_end_offset: u64,
+    pub scan_limit_reached: bool,
+    pub per_query_hits: BTreeMap<String, u64>,
 }
 
 /// Parses Hex string such as `"55 AA"`, `"F8FFFF0F"`, `"0x55, 0xAA"` into raw bytes.
@@ -1399,9 +1767,11 @@ fn format_hit_contexts(
     local_pos: usize,
     pat_len: usize,
     enc_label: &str,
+    ctx_bytes: usize,
 ) -> (String, String) {
-    let ctx_start = local_pos.saturating_sub(64);
-    let ctx_end = local_pos.saturating_add(pat_len).saturating_add(64).min(buf.len());
+    let half = ctx_bytes.clamp(8, 512);
+    let ctx_start = local_pos.saturating_sub(half);
+    let ctx_end = local_pos.saturating_add(pat_len).saturating_add(half).min(buf.len());
     let slice = &buf[ctx_start..ctx_end];
     let hex_ctx = slice
         .iter()
@@ -1581,6 +1951,7 @@ where
     let all_zero = specs
         .iter()
         .any(|s| s.bytes.iter().all(|&b| b == 0));
+    let ctx_bytes = query.context_bytes.unwrap_or(64);
 
     let mod_filter = match query.offset_mod {
         Some(0) => return Err("偏移模数不能为 0。".to_string()),
@@ -1596,15 +1967,38 @@ where
 
     let logical_size = dev.logical_size();
     let sec_size = dev.sector_size().max(512) as u64;
-    if query.start_offset >= logical_size || logical_size < min_pat_len as u64 {
+    let scan_end = match query.max_scan_bytes {
+        Some(limit) if limit > 0 => query.start_offset.saturating_add(limit).min(logical_size),
+        _ => logical_size,
+    };
+    if query.start_offset >= logical_size || scan_end <= query.start_offset || logical_size < min_pat_len as u64 {
         return Ok(RawSearchOutcome {
             hits: Vec::new(),
             total_hits: 0,
             truncated: false,
+            scanned_end_offset: query.start_offset.min(logical_size),
+            scan_limit_reached: false,
+            per_query_hits: BTreeMap::new(),
         });
     }
 
     let max_hits = query.max_hits.clamp(1, MAX_RAW_SEARCH_HITS);
+    let distinct_queries: Vec<String> = {
+        let mut seen = Vec::new();
+        for s in &specs {
+            let key = s.query_tag.clone().unwrap_or_else(|| query.query.clone());
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+        seen
+    };
+    let is_multi_query = distinct_queries.len() > 1;
+    let per_query_cap = if is_multi_query {
+        ((max_hits + distinct_queries.len() - 1) / distinct_queries.len()).max(1)
+    } else {
+        max_hits
+    };
     let overlap = max_pat_len.saturating_sub(1);
     let mut first_byte_mask = [false; 256];
     for s in &specs {
@@ -1617,6 +2011,41 @@ where
         }
     }
 
+    let mut exact_pats: Vec<&[u8]> = Vec::new();
+    let mut exact_spec_idx: Vec<usize> = Vec::new();
+    let mut nocase_pats: Vec<&[u8]> = Vec::new();
+    let mut nocase_spec_idx: Vec<usize> = Vec::new();
+    for (idx, s) in specs.iter().enumerate() {
+        if s.ascii_nocase {
+            nocase_pats.push(&s.bytes);
+            nocase_spec_idx.push(idx);
+        } else {
+            exact_pats.push(&s.bytes);
+            exact_spec_idx.push(idx);
+        }
+    }
+    let ac_exact = if exact_pats.is_empty() {
+        None
+    } else {
+        Some(
+            aho_corasick::AhoCorasickBuilder::new()
+                .match_kind(aho_corasick::MatchKind::Standard)
+                .build(&exact_pats)
+                .map_err(|e| format!("构建精确字节搜索自动机失败: {e}"))?,
+        )
+    };
+    let ac_nocase = if nocase_pats.is_empty() {
+        None
+    } else {
+        Some(
+            aho_corasick::AhoCorasickBuilder::new()
+                .match_kind(aho_corasick::MatchKind::Standard)
+                .ascii_case_insensitive(true)
+                .build(&nocase_pats)
+                .map_err(|e| format!("构建大小写折叠搜索自动机失败: {e}"))?,
+        )
+    };
+
     let ranges: Vec<(u64, u64)> = if let Some(emap) = dev.extent_map() {
         let mut out = Vec::new();
         for e in &emap.entries {
@@ -1624,14 +2053,14 @@ where
                 continue;
             }
             let r_start = e.logical_offset.max(query.start_offset);
-            let r_end = e.logical_offset.saturating_add(e.len).min(logical_size);
+            let r_end = e.logical_offset.saturating_add(e.len).min(scan_end);
             if r_end > r_start {
                 out.push((r_start, r_end));
             }
         }
         out
     } else {
-        vec![(query.start_offset, logical_size)]
+        vec![(query.start_offset, scan_end)]
     };
 
     let estimated_scan_bytes: u64 = ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
@@ -1641,17 +2070,23 @@ where
     let mut hits = Vec::new();
     let mut total_hits: u64 = 0;
     let mut truncated = false;
+    let mut per_query_hits: BTreeMap<String, u64> = BTreeMap::new();
+    let mut per_query_kept: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last_scanned_pos = query.start_offset;
+    let mut stopped_by_hit_cap = false;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES + overlap];
 
     'outer: for (r_start, r_end) in ranges {
         let mut pos = r_start;
         while pos < r_end {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                last_scanned_pos = pos;
                 break 'outer;
             }
             let read_len = ((r_end - pos) as usize).min(STREAM_CHUNK_BYTES + overlap);
             let n = dev.read_at(pos, &mut buf[..read_len])?;
             if n < min_pat_len {
+                last_scanned_pos = pos.saturating_add(n as u64).min(scan_end);
                 break;
             }
             // Only emit hits starting inside `[pos, pos + step)` to guarantee zero duplicates across overlap
@@ -1670,13 +2105,20 @@ where
                             .find(|s| match_at(&buf[li..], &s.bytes, s.ascii_nocase))
                         {
                             total_hits += 1;
-                            if hits.len() < max_hits {
+                            let qkey = matched
+                                .query_tag
+                                .clone()
+                                .unwrap_or_else(|| query.query.clone());
+                            *per_query_hits.entry(qkey.clone()).or_insert(0) += 1;
+                            let kept_for_q = per_query_kept.get(&qkey).copied().unwrap_or(0);
+                            if hits.len() < max_hits && kept_for_q < per_query_cap {
                                 let abs_off = pos + local;
                                 let (ctx_hex, ctx_preview) = format_hit_contexts(
                                     &buf[..n],
                                     li,
                                     matched.bytes.len(),
                                     matched.enc_label,
+                                    ctx_bytes,
                                 );
                                 let sec = abs_off / sec_size;
                                 hits.push(RawSearchHit {
@@ -1688,15 +2130,27 @@ where
                                     sector_index: sec,
                                     sector_offset: abs_off % sec_size,
                                     matched_encoding: matched.format_matched_encoding(),
+                                    matched_query: qkey.clone(),
                                     matched_len: matched.bytes.len(),
                                     hex_context: ctx_hex.clone(),
                                     ascii_context: ctx_preview.clone(),
+                                    context_text: ctx_preview.clone(),
                                     context_hex: ctx_hex,
                                     context_preview: ctx_preview,
                                 });
+                                per_query_kept.insert(qkey, kept_for_q + 1);
                             } else {
                                 truncated = true;
-                                if !continue_counting_after_cap || total_hits >= MAX_COUNTED_TOTAL_HITS {
+                                let all_saturated = hits.len() >= max_hits
+                                    || distinct_queries.iter().all(|k| {
+                                        per_query_kept.get(k).copied().unwrap_or(0) >= per_query_cap
+                                    });
+                                if all_saturated
+                                    && (!continue_counting_after_cap
+                                        || total_hits >= MAX_COUNTED_TOTAL_HITS)
+                                {
+                                    stopped_by_hit_cap = true;
+                                    last_scanned_pos = pos + local + 1;
                                     break 'outer;
                                 }
                             }
@@ -1705,61 +2159,134 @@ where
                     local = local.saturating_add(m);
                 }
             } else {
-                let mut li = 0usize;
-                while li < scan_limit {
-                    if first_byte_mask[buf[li] as usize] {
-                        if let Some(matched) = specs
-                            .iter()
-                            .find(|s| match_at(&buf[li..], &s.bytes, s.ascii_nocase))
-                        {
-                            total_hits += 1;
-                            if hits.len() < max_hits {
-                                let abs_off = pos + li as u64;
-                                let (ctx_hex, ctx_preview) = format_hit_contexts(
-                                    &buf[..n],
-                                    li,
-                                    matched.bytes.len(),
-                                    matched.enc_label,
-                                );
-                                let sec = abs_off / sec_size;
-                                hits.push(RawSearchHit {
-                                    hit_index: hits.len() + 1,
-                                    byte_offset: abs_off,
-                                    offset_hex: format!("0x{abs_off:08X}"),
-                                    offset_dec: abs_off,
-                                    sector: sec,
-                                    sector_index: sec,
-                                    sector_offset: abs_off % sec_size,
-                                    matched_encoding: matched.format_matched_encoding(),
-                                    matched_len: matched.bytes.len(),
-                                    hex_context: ctx_hex.clone(),
-                                    ascii_context: ctx_preview.clone(),
-                                    context_hex: ctx_hex,
-                                    context_preview: ctx_preview,
-                                });
-                            } else {
-                                truncated = true;
-                                if !continue_counting_after_cap || total_hits >= MAX_COUNTED_TOTAL_HITS {
-                                    break 'outer;
-                                }
+                const ZERO_PAGE: usize = 4096;
+                const SUB_RUN_CAP: usize = 64 * 1024;
+                let mut page_pos = 0usize;
+                while page_pos < scan_limit {
+                    if !all_zero {
+                        let check_end = (page_pos + ZERO_PAGE + overlap).min(n);
+                        if is_slice_all_zero_fast(&buf[page_pos..check_end]) {
+                            page_pos += ZERO_PAGE;
+                            continue;
+                        }
+                    }
+                    let run_start = page_pos;
+                    let mut run_end = (page_pos + ZERO_PAGE).min(scan_limit);
+                    while run_end < scan_limit && (run_end - run_start) < SUB_RUN_CAP {
+                        if !all_zero {
+                            let check_end = (run_end + ZERO_PAGE + overlap).min(n);
+                            if is_slice_all_zero_fast(&buf[run_end..check_end]) {
+                                break;
+                            }
+                        }
+                        run_end = (run_end + ZERO_PAGE).min(scan_limit);
+                    }
+
+                    let search_slice_end = (run_end + overlap).min(n);
+                    let window = &buf[run_start..search_slice_end];
+                    let mut candidates: Vec<(usize, usize)> = Vec::new();
+                    if let Some(ac) = &ac_exact {
+                        for m in ac.find_overlapping_iter(window) {
+                            let abs_li = run_start + m.start();
+                            if abs_li < run_end {
+                                candidates.push((abs_li, exact_spec_idx[m.pattern().as_usize()]));
                             }
                         }
                     }
-                    li += 1;
+                    if let Some(ac) = &ac_nocase {
+                        for m in ac.find_overlapping_iter(window) {
+                            let abs_li = run_start + m.start();
+                            if abs_li < run_end {
+                                candidates.push((abs_li, nocase_spec_idx[m.pattern().as_usize()]));
+                            }
+                        }
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup_by_key(|x| x.0);
+
+                    for (li, s_idx) in candidates {
+                        let matched = &specs[s_idx];
+                        total_hits += 1;
+                        let qkey = matched
+                            .query_tag
+                            .clone()
+                            .unwrap_or_else(|| query.query.clone());
+                        *per_query_hits.entry(qkey.clone()).or_insert(0) += 1;
+                        let kept_for_q = per_query_kept.get(&qkey).copied().unwrap_or(0);
+                        if hits.len() < max_hits && kept_for_q < per_query_cap {
+                            let abs_off = pos + li as u64;
+                            let (ctx_hex, ctx_preview) = format_hit_contexts(
+                                &buf[..n],
+                                li,
+                                matched.bytes.len(),
+                                matched.enc_label,
+                                ctx_bytes,
+                            );
+                            let sec = abs_off / sec_size;
+                            hits.push(RawSearchHit {
+                                hit_index: hits.len() + 1,
+                                byte_offset: abs_off,
+                                offset_hex: format!("0x{abs_off:08X}"),
+                                offset_dec: abs_off,
+                                sector: sec,
+                                sector_index: sec,
+                                sector_offset: abs_off % sec_size,
+                                matched_encoding: matched.format_matched_encoding(),
+                                matched_query: qkey.clone(),
+                                matched_len: matched.bytes.len(),
+                                hex_context: ctx_hex.clone(),
+                                ascii_context: ctx_preview.clone(),
+                                context_text: ctx_preview.clone(),
+                                context_hex: ctx_hex,
+                                context_preview: ctx_preview,
+                            });
+                            per_query_kept.insert(qkey, kept_for_q + 1);
+                        } else {
+                            truncated = true;
+                            let all_saturated = hits.len() >= max_hits
+                                || distinct_queries.iter().all(|k| {
+                                    per_query_kept.get(k).copied().unwrap_or(0) >= per_query_cap
+                                });
+                            if all_saturated
+                                && (!continue_counting_after_cap
+                                    || total_hits >= MAX_COUNTED_TOTAL_HITS)
+                            {
+                                stopped_by_hit_cap = true;
+                                last_scanned_pos = pos + li as u64 + 1;
+                                break 'outer;
+                            }
+                        }
+                    }
+                    page_pos = run_end;
                 }
             }
 
-            pos = pos.saturating_add(step as u64);
-            on_progress(pos.min(logical_size), logical_size);
+            pos = pos.saturating_add(step as u64).min(r_end);
+            last_scanned_pos = pos;
+            on_progress(pos.min(scan_end), scan_end);
         }
     }
 
-    on_progress(logical_size, logical_size);
+    if !stopped_by_hit_cap && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        last_scanned_pos = scan_end;
+    }
+    let scan_limit_reached = scan_end < logical_size && !stopped_by_hit_cap;
+    on_progress(last_scanned_pos.min(scan_end), scan_end);
     Ok(RawSearchOutcome {
         hits,
         total_hits,
         truncated,
+        scanned_end_offset: last_scanned_pos.min(logical_size),
+        scan_limit_reached,
+        per_query_hits,
     })
+}
+
+fn is_slice_all_zero_fast(slice: &[u8]) -> bool {
+    let (prefix, middle, suffix) = unsafe { slice.align_to::<u64>() };
+    prefix.iter().all(|&b| b == 0)
+        && middle.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
 }
 
 /// Backward-compatible wrapper returning `(hits, truncated)` for desktop GUI / existing callers.
@@ -2296,6 +2823,8 @@ mod tests {
                 offset_rem: Some(510),
                 start_offset: 0,
                 max_hits: 50,
+                max_scan_bytes: None,
+                context_bytes: None,
             },
             None,
             |_, _| {},
@@ -2315,6 +2844,8 @@ mod tests {
                 offset_rem: Some(0),
                 start_offset: 0,
                 max_hits: 10,
+                max_scan_bytes: None,
+                context_bytes: None,
             },
             None,
             |_, _| {},
@@ -2335,6 +2866,8 @@ mod tests {
                 offset_rem: None,
                 start_offset: 0,
                 max_hits: 10,
+                max_scan_bytes: None,
+                context_bytes: None,
             },
             None,
             |_, _| {},
@@ -2374,5 +2907,72 @@ mod tests {
         assert_eq!(dd.verified_match, Some(true));
         assert_eq!(dd.total_bytes, 1000 * 512);
         assert_eq!(dd.target_md5.as_deref(), Some(dd.source_md5.as_str()));
+    }
+
+    #[test]
+    fn parses_ext4_esp32_templates_and_multi_query_aho_corasick_with_zero_skip() {
+        let mut disk = vec![0u8; 256 * 512];
+
+        // Sector 10: EXT4 superblock at +1024 (sector 12 overall) inside partition at LBA 10
+        let sb_off = 12 * 512;
+        disk[sb_off..sb_off + 4].copy_from_slice(&4096u32.to_le_bytes()); // inodes
+        disk[sb_off + 0x04..sb_off + 0x08].copy_from_slice(&8192u32.to_le_bytes()); // blocks
+        disk[sb_off + 0x18..sb_off + 0x1C].copy_from_slice(&2u32.to_le_bytes()); // 4096B block
+        disk[sb_off + 0x20..sb_off + 0x24].copy_from_slice(&8192u32.to_le_bytes());
+        disk[sb_off + 0x28..sb_off + 0x2C].copy_from_slice(&2048u32.to_le_bytes());
+        disk[sb_off + 0x38..sb_off + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        disk[sb_off + 0x78..sb_off + 0x82].copy_from_slice(b"lvm_ext4_v");
+
+        // Sector 20: ESP32 Partition Table (0xAA 0x50 entries + 0xEB 0xEB MD5 tail)
+        let esp_off = 20 * 512;
+        disk[esp_off] = 0xAA;
+        disk[esp_off + 1] = 0x50;
+        disk[esp_off + 2] = 0x01; // data
+        disk[esp_off + 3] = 0x02; // nvs
+        disk[esp_off + 4..esp_off + 8].copy_from_slice(&0x9000u32.to_le_bytes());
+        disk[esp_off + 8..esp_off + 12].copy_from_slice(&0x5000u32.to_le_bytes());
+        disk[esp_off + 12..esp_off + 15].copy_from_slice(b"nvs");
+        disk[esp_off + 32] = 0xEB;
+        disk[esp_off + 33] = 0xEB;
+
+        // Multi-query markers separated by large all-zero gap
+        disk[40 * 512..40 * 512 + 12].copy_from_slice(b"ALPHA_NEEDLE");
+        disk[200 * 512..200 * 512 + 11].copy_from_slice(b"beta_needle");
+
+        let ws = TempDir::new().unwrap();
+        let raw_p = ws.path().join("templates.img");
+        fs::write(&raw_p, &disk).unwrap();
+        let dev = crate::block_dev::open_image_device(&raw_p).unwrap();
+
+        let ext4_parsed = parse_sector_template(dev.as_ref(), 10, SectorTemplateKind::Auto).unwrap();
+        assert_eq!(ext4_parsed.template_kind, SectorTemplateKind::Ext4Superblock);
+        assert!(ext4_parsed.summary.contains("4096B"));
+
+        let esp_parsed = parse_sector_template(dev.as_ref(), 20, SectorTemplateKind::Auto).unwrap();
+        assert_eq!(esp_parsed.template_kind, SectorTemplateKind::Esp32Pt);
+        assert!(esp_parsed.fields.iter().any(|f| f.name.contains("nvs")));
+
+        let out = search_raw_bytes_multi_on_device(
+            dev.as_ref(),
+            &["ALPHA_NEEDLE".to_string(), "BETA_NEEDLE".to_string()],
+            &RawSearchQuery {
+                query: String::new(),
+                mode: RawSearchMode::Text,
+                encoding: TextEncoding::Ascii,
+                case_insensitive: true,
+                offset_mod: None,
+                offset_rem: None,
+                start_offset: 0,
+                max_hits: 10,
+                max_scan_bytes: None,
+                context_bytes: Some(16),
+            },
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.hits.len(), 2);
+        assert_eq!(out.hits[0].sector, 40);
+        assert_eq!(out.hits[1].sector, 200);
     }
 }

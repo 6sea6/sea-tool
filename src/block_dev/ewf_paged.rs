@@ -418,13 +418,26 @@ impl EwfPagedDevice {
         let max_chunks_in_cache = (MAX_EWF_CHUNK_CACHE_BYTES / (chunk_size as usize)).max(16);
         let chunk_cache = ShardedLruCache::new(max_chunks_in_cache);
 
+        let present_bytes = (reader.chunk_count() as u64)
+            .saturating_mul(chunk_size)
+            .min(logical_size);
         let mut extents = ExtentMap::new(logical_size);
-        extents.push(ExtentEntry {
-            logical_offset: 0,
-            disk_offset: 0,
-            len: logical_size,
-            kind: ExtentKind::Indirect,
-        });
+        if present_bytes > 0 {
+            extents.push(ExtentEntry {
+                logical_offset: 0,
+                disk_offset: 0,
+                len: present_bytes,
+                kind: ExtentKind::Indirect,
+            });
+        }
+        if present_bytes < logical_size {
+            extents.push(ExtentEntry {
+                logical_offset: present_bytes,
+                disk_offset: 0,
+                len: logical_size - present_bytes,
+                kind: ExtentKind::Zero,
+            });
+        }
 
         let info = ContainerInfo {
             format_name,

@@ -26,9 +26,35 @@ const FLAG_TAGGED: u8 = 1 << 5;
 const PARALLEL_THRESHOLD: usize = 32_768;
 const CANCEL_CHECK_STRIDE: usize = 4_096;
 
+#[derive(Clone, Copy)]
+struct ResolvedConstraints<'a> {
+    req_flag: u8,
+    req_part: Option<u16>,
+    req_dir: Option<u32>,
+    req_ext: Option<u32>,
+    req_magic: Option<u8>,
+    req_source: Option<u16>,
+    req_group: Option<&'a [u16]>,
+}
+
+impl<'a> ResolvedConstraints<'a> {
+    #[inline]
+    fn is_unfiltered(&self) -> bool {
+        self.req_flag == 0
+            && self.req_part.is_none()
+            && self.req_dir.is_none()
+            && self.req_ext.is_none()
+            && self.req_magic.is_none()
+            && self.req_source.is_none()
+            && self.req_group.is_none()
+    }
+}
+
 /// Non-query filter scope used to check whether a previous match list can be refined incrementally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BaseScopeKey {
+    source_id: Option<String>,
+    group_name: Option<String>,
     pill: FileFilterPill,
     partition_index: Option<usize>,
     parent_dir: Option<String>,
@@ -40,6 +66,18 @@ struct BaseScopeKey {
 impl BaseScopeKey {
     fn from_filter(f: &FileQueryFilter) -> Self {
         Self {
+            source_id: f
+                .source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            group_name: f
+                .group_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             pill: f.pill,
             partition_index: f.partition_index,
             parent_dir: f
@@ -96,6 +134,9 @@ pub struct HotSearchOutcome {
 pub struct HotFileIndex {
     ids: Vec<u32>,
     id_to_row: HashMap<u32, u32>,
+    source_id_idx: Vec<u16>,
+    source_lookup: HashMap<String, u16>,
+    source_group_lookup: HashMap<String, Vec<u16>>,
     partition_index: Vec<u16>,
     dir_id: Vec<u32>,
     ext_id: Vec<u32>,
@@ -147,6 +188,21 @@ impl HotFileIndex {
 
         let mut ids = Vec::with_capacity(n);
         let mut id_to_row = HashMap::with_capacity(n);
+        let mut source_id_idx = Vec::with_capacity(n);
+        let mut source_lookup: HashMap<String, u16> = HashMap::new();
+        let mut source_group_lookup: HashMap<String, Vec<u16>> = HashMap::new();
+        let mut source_to_group: HashMap<String, String> = HashMap::new();
+        if let Ok(mut estmt) =
+            conn.prepare("SELECT source_id, group_name FROM evidence_sources")
+        {
+            if let Ok(rows) =
+                estmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for item in rows.flatten() {
+                    source_to_group.insert(item.0, item.1);
+                }
+            }
+        }
         let mut partition_index = Vec::with_capacity(n);
         let mut dir_id = Vec::with_capacity(n);
         let mut ext_id = Vec::with_capacity(n);
@@ -170,7 +226,8 @@ impl HotFileIndex {
             .prepare(
                 "SELECT id, partition_index, parent_dir, name, extension, size, mtime_utc,
                         is_deleted, is_hidden, is_ads, sig_mismatch, ioc_count, tag,
-                        recycle_orig_path, header_magic_desc, has_visible_strings
+                        recycle_orig_path, header_magic_desc, has_visible_strings,
+                        source_id
                  FROM files
                  ORDER BY partition_index ASC, parent_dir ASC, name ASC, id ASC",
             )
@@ -209,10 +266,29 @@ impl HotFileIndex {
             let recycle_orig: Option<String> = r.get(13).unwrap_or(None);
             let magic_desc: String = r.get(14).unwrap_or_default();
             let has_vis = r.get::<_, i64>(15).unwrap_or(0) != 0;
+            let sid_raw: String = r.get(16).unwrap_or_else(|_| "src-001".to_string());
+            let sid_norm = if sid_raw.trim().is_empty() {
+                "src-001"
+            } else {
+                sid_raw.trim()
+            };
+            let sidx = if let Some(&existing) = source_lookup.get(sid_norm) {
+                existing
+            } else {
+                let next = u16::try_from(source_lookup.len()).unwrap_or(u16::MAX);
+                source_lookup.insert(sid_norm.to_string(), next);
+                if let Some(grp) = source_to_group.get(sid_norm) {
+                    if !grp.trim().is_empty() {
+                        source_group_lookup.entry(grp.clone()).or_default().push(next);
+                    }
+                }
+                next
+            };
 
             let r_u32 = row_idx as u32;
             ids.push(fid);
             id_to_row.insert(fid, r_u32);
+            source_id_idx.push(sidx);
             partition_index.push(pidx);
             magic_cat.push(classify_magic_category(&magic_desc, &ext, has_vis).to_u8());
 
@@ -304,6 +380,9 @@ impl HotFileIndex {
         Ok(Some(Self {
             ids,
             id_to_row,
+            source_id_idx,
+            source_lookup,
+            source_group_lookup,
             partition_index,
             dir_id,
             ext_id,
@@ -376,31 +455,38 @@ impl HotFileIndex {
     fn matches_non_query_filters(
         &self,
         row: usize,
-        req_flag: u8,
-        req_part: Option<u16>,
-        req_dir: Option<u32>,
-        req_ext: Option<u32>,
-        req_magic: Option<u8>,
+        c: ResolvedConstraints<'_>,
     ) -> bool {
-        if req_flag != 0 && (self.flags[row].load(Ordering::Relaxed) & req_flag) == 0 {
+        if c.req_flag != 0 && (self.flags[row].load(Ordering::Relaxed) & c.req_flag) == 0 {
             return false;
         }
-        if let Some(p) = req_part {
+        if let Some(s) = c.req_source {
+            if self.source_id_idx[row] != s {
+                return false;
+            }
+        }
+        if let Some(grp_ids) = c.req_group {
+            let s = self.source_id_idx[row];
+            if !grp_ids.contains(&s) {
+                return false;
+            }
+        }
+        if let Some(p) = c.req_part {
             if self.partition_index[row] != p {
                 return false;
             }
         }
-        if let Some(d) = req_dir {
+        if let Some(d) = c.req_dir {
             if self.dir_id[row] != d {
                 return false;
             }
         }
-        if let Some(e) = req_ext {
+        if let Some(e) = c.req_ext {
             if self.ext_id[row] != e {
                 return false;
             }
         }
-        if let Some(m) = req_magic {
+        if let Some(m) = c.req_magic {
             if self.magic_cat[row] != m {
                 return false;
             }
@@ -444,7 +530,7 @@ impl HotFileIndex {
     fn resolve_filter_constraints(
         &self,
         filter: &FileQueryFilter,
-    ) -> Option<(u8, Option<u16>, Option<u32>, Option<u32>, Option<u8>)> {
+    ) -> Option<ResolvedConstraints<'_>> {
         let req_flag = match filter.pill {
             FileFilterPill::All => 0,
             FileFilterPill::HasIocs => FLAG_HAS_IOCS,
@@ -476,7 +562,44 @@ impl HotFileIndex {
             None
         };
         let req_magic = filter.magic_category.map(MagicCategory::to_u8);
-        Some((req_flag, req_part, req_dir, req_ext, req_magic))
+        let req_source = if let Some(sid) = filter
+            .source_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(*self.source_lookup.get(sid)?)
+        } else {
+            None
+        };
+        let req_group = if let Some(grp) = filter
+            .group_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let slice = self.source_group_lookup.get(grp)?.as_slice();
+            if slice.is_empty() {
+                return None;
+            }
+            if let Some(s) = req_source {
+                if !slice.contains(&s) {
+                    return None;
+                }
+            }
+            Some(slice)
+        } else {
+            None
+        };
+        Some(ResolvedConstraints {
+            req_flag,
+            req_part,
+            req_dir,
+            req_ext,
+            req_magic,
+            req_source,
+            req_group,
+        })
     }
 
     /// Runs Stage-1 in-memory metadata search (with prefix narrowing & multi-core parallelism).
@@ -497,10 +620,8 @@ impl HotFileIndex {
         let cur_epoch = self.mutation_epoch.load(Ordering::Relaxed);
         let self_ptr = self as *const Self as usize;
 
-        let Some((req_flag, req_part, req_dir, req_ext, req_magic)) =
-            self.resolve_filter_constraints(filter)
-        else {
-            // Directory or extension does not exist in this case -> instant 0 hits
+        let Some(constraints) = self.resolve_filter_constraints(filter) else {
+            // Directory, extension, source, or group does not exist in this case -> instant 0 hits
             let empty = Arc::new(Vec::new());
             cache.index_ptr = self_ptr;
             cache.scope = Some(scope);
@@ -543,7 +664,7 @@ impl HotFileIndex {
                 &tokens,
                 &dir_match_bits,
                 false,
-                (req_flag, req_part, req_dir, req_ext, req_magic),
+                constraints,
                 cancel_gen,
             )?
         } else {
@@ -553,17 +674,11 @@ impl HotFileIndex {
                 FileSortBy::Id => Some(&self.order_by_id),
                 FileSortBy::SizeDesc => Some(&self.order_by_size_desc),
                 FileSortBy::MtimeDesc => Some(&self.order_by_mtime_desc),
-                FileSortBy::Path => None, // fallback sort below
+                FileSortBy::Path | FileSortBy::Relevance => None, // fallback sort below
             };
 
             let mut out = if let Some(order) = base_slice {
-                if req_flag == 0
-                    && req_part.is_none()
-                    && req_dir.is_none()
-                    && req_ext.is_none()
-                    && req_magic.is_none()
-                    && tokens.is_empty()
-                {
+                if constraints.is_unfiltered() && tokens.is_empty() {
                     order.to_vec()
                 } else {
                     self.filter_candidate_slice(
@@ -571,15 +686,11 @@ impl HotFileIndex {
                         &tokens,
                         &dir_match_bits,
                         true,
-                        (req_flag, req_part, req_dir, req_ext, req_magic),
+                        constraints,
                         cancel_gen,
                     )?
                 }
-            } else if req_flag == 0
-                && req_part.is_none()
-                && req_dir.is_none()
-                && req_ext.is_none()
-                && req_magic.is_none()
+            } else if constraints.is_unfiltered()
                 && tokens.is_empty()
                 && filter.sort_by == FileSortBy::Hierarchy
             {
@@ -588,7 +699,7 @@ impl HotFileIndex {
                 self.filter_full_hierarchy_range(
                     &tokens,
                     &dir_match_bits,
-                    (req_flag, req_part, req_dir, req_ext, req_magic),
+                    constraints,
                     cancel_gen,
                 )?
             };
@@ -600,6 +711,22 @@ impl HotFileIndex {
                     da.cmp(db)
                         .then_with(|| self.name_lower(a as usize).cmp(self.name_lower(b as usize)))
                         .then_with(|| self.ids[a as usize].cmp(&self.ids[b as usize]))
+                });
+            } else if filter.sort_by == FileSortBy::Relevance && !filter.search_query.trim().is_empty() {
+                let q = filter.search_query.trim();
+                out.sort_unstable_by_key(|&r| {
+                    let ru = r as usize;
+                    let dir = &self.dirs_exact[self.dir_id[ru] as usize];
+                    let nm = self.name_lower(ru);
+                    let path = if dir == "/" {
+                        format!("/{nm}")
+                    } else {
+                        format!("{dir}/{nm}")
+                    };
+                    (
+                        crate::case_sqlite::compute_search_relevance_score(nm, &path, q),
+                        self.ids[ru],
+                    )
                 });
             }
             out
@@ -628,10 +755,9 @@ impl HotFileIndex {
         tokens: &[String],
         dir_match_bits: &[Vec<bool>],
         check_scope: bool,
-        constraints: (u8, Option<u16>, Option<u32>, Option<u32>, Option<u8>),
+        constraints: ResolvedConstraints<'_>,
         cancel_gen: Option<(&AtomicU64, u64)>,
     ) -> Option<Vec<u32>> {
-        let (req_flag, req_part, req_dir, req_ext, req_magic) = constraints;
         let workers = std::thread::available_parallelism()
             .map(|p| p.get().min(8))
             .unwrap_or(1);
@@ -647,11 +773,7 @@ impl HotFileIndex {
                     }
                 }
                 let ru = r as usize;
-                if check_scope
-                    && !self.matches_non_query_filters(
-                        ru, req_flag, req_part, req_dir, req_ext, req_magic,
-                    )
-                {
+                if check_scope && !self.matches_non_query_filters(ru, constraints) {
                     continue;
                 }
                 if !tokens.is_empty() && !self.matches_tokens_metadata(ru, tokens, dir_match_bits) {
@@ -677,11 +799,7 @@ impl HotFileIndex {
                             }
                         }
                         let ru = r as usize;
-                        if check_scope
-                            && !self.matches_non_query_filters(
-                                ru, req_flag, req_part, req_dir, req_ext, req_magic,
-                            )
-                        {
+                        if check_scope && !self.matches_non_query_filters(ru, constraints) {
                             continue;
                         }
                         if !tokens.is_empty()
@@ -715,11 +833,10 @@ impl HotFileIndex {
         &self,
         tokens: &[String],
         dir_match_bits: &[Vec<bool>],
-        constraints: (u8, Option<u16>, Option<u32>, Option<u32>, Option<u8>),
+        constraints: ResolvedConstraints<'_>,
         cancel_gen: Option<(&AtomicU64, u64)>,
     ) -> Option<Vec<u32>> {
         let n = self.ids.len();
-        let (req_flag, req_part, req_dir, req_ext, req_magic) = constraints;
         let workers = std::thread::available_parallelism()
             .map(|p| p.get().min(8))
             .unwrap_or(1);
@@ -734,9 +851,7 @@ impl HotFileIndex {
                         }
                     }
                 }
-                if !self.matches_non_query_filters(
-                    r, req_flag, req_part, req_dir, req_ext, req_magic,
-                ) {
+                if !self.matches_non_query_filters(r, constraints) {
                     continue;
                 }
                 if !tokens.is_empty() && !self.matches_tokens_metadata(r, tokens, dir_match_bits) {
@@ -766,9 +881,7 @@ impl HotFileIndex {
                                 }
                             }
                         }
-                        if !self.matches_non_query_filters(
-                            r, req_flag, req_part, req_dir, req_ext, req_magic,
-                        ) {
+                        if !self.matches_non_query_filters(r, constraints) {
                             continue;
                         }
                         if !tokens.is_empty()
@@ -811,8 +924,7 @@ impl HotFileIndex {
         if extra_file_ids.is_empty() {
             return None;
         }
-        let (req_flag, req_part, req_dir, req_ext, req_magic) =
-            self.resolve_filter_constraints(filter)?;
+        let constraints = self.resolve_filter_constraints(filter)?;
         let existing: HashSet<u32> = base_rows.iter().copied().collect();
         let mut added_rows: Vec<u32> = Vec::new();
         let mut seen_added: HashSet<u32> = HashSet::new();
@@ -824,14 +936,7 @@ impl HotFileIndex {
             if existing.contains(&row) || !seen_added.insert(row) {
                 continue;
             }
-            if !self.matches_non_query_filters(
-                row as usize,
-                req_flag,
-                req_part,
-                req_dir,
-                req_ext,
-                req_magic,
-            ) {
+            if !self.matches_non_query_filters(row as usize, constraints) {
                 continue;
             }
             added_rows.push(row);
@@ -858,6 +963,23 @@ impl HotFileIndex {
                     da.cmp(db)
                         .then_with(|| self.name_lower(a as usize).cmp(self.name_lower(b as usize)))
                         .then_with(|| self.ids[a as usize].cmp(&self.ids[b as usize]))
+                });
+            }
+            FileSortBy::Relevance => {
+                let q = filter.search_query.trim();
+                combined.sort_unstable_by_key(|&r| {
+                    let ru = r as usize;
+                    let dir = &self.dirs_exact[self.dir_id[ru] as usize];
+                    let nm = self.name_lower(ru);
+                    let path = if dir == "/" {
+                        format!("/{nm}")
+                    } else {
+                        format!("{dir}/{nm}")
+                    };
+                    (
+                        crate::case_sqlite::compute_search_relevance_score(nm, &path, q),
+                        self.ids[ru],
+                    )
                 });
             }
         }

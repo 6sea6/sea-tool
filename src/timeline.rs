@@ -149,6 +149,7 @@ pub fn build_super_timeline(
             }
             all.push(TimelineEvent {
                 id: 0,
+                source_id: String::new(),
                 timestamp_utc: ts_str,
                 epoch_millis: ms,
                 source: TimelineSource::FilesystemMacb,
@@ -173,6 +174,7 @@ pub fn build_super_timeline(
                 if seen_recycle.insert((ms / 1000, orig.to_ascii_lowercase())) {
                     all.push(TimelineEvent {
                         id: 0,
+                        source_id: String::new(),
                         timestamp_utc: del_ts.clone(),
                         epoch_millis: ms,
                         source: TimelineSource::RecycleBin,
@@ -326,6 +328,7 @@ mod tests {
         let ms = parse_timestamp_utc_millis(ts).unwrap();
         TimelineEvent {
             id: 0,
+            source_id: String::new(),
             timestamp_utc: ts.to_string(),
             epoch_millis: ms,
             source,
@@ -459,6 +462,7 @@ mod tests {
 
         let extra = vec![TimelineEvent {
             id: 0,
+            source_id: String::new(),
             timestamp_utc: del_ts.to_string(),
             epoch_millis: del_ms + 345, // sub-second offset from ntfs_deep
             source: TimelineSource::RecycleBin,

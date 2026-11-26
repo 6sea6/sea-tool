@@ -762,6 +762,7 @@ pub fn carve_buffer_region(
 
         hits.push(CarvedHit {
             id: 0,
+            source_id: String::new(),
             signature_kind: sig.label().to_string(),
             disk_offset: disk_off,
             sector: disk_off / 512,
@@ -783,19 +784,44 @@ pub fn carve_unallocated(
     dev: &dyn VirtualBlockDevice,
     alloc_map: &DiskAllocationMap,
 ) -> Result<Vec<CarvedHit>, String> {
+    carve_unallocated_cancellable(dev, alloc_map, None, usize::MAX, None)
+}
+
+pub fn carve_unallocated_cancellable(
+    dev: &dyn VirtualBlockDevice,
+    alloc_map: &DiskAllocationMap,
+    max_scan_bytes: Option<u64>,
+    max_hits: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<CarvedHit>, String> {
     let total_bytes = dev.logical_size();
+    let scan_limit = max_scan_bytes
+        .map(|limit| limit.min(total_bytes))
+        .unwrap_or(total_bytes);
     let unit = alloc_map.unit_bytes().max(512);
     let ac = carver_automaton();
     let mut hits = Vec::new();
     let mut cursor: u64 = 0;
 
-    while cursor < total_bytes {
-        // Skip allocated units and known zero ranges in 4 MiB / unit steps
+    while cursor < scan_limit && hits.len() < max_hits {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("未分配区签名雕复已取消".to_string());
+        }
+        // Jump over any contiguous run of allocated units in O(log N) instead of unit-by-unit
         if alloc_map.is_byte_allocated(cursor) {
-            cursor = cursor.saturating_add(unit - (cursor % unit));
+            let next_unalloc = alloc_map.next_unallocated_byte_from(cursor);
+            cursor = if next_unalloc > cursor {
+                next_unalloc
+            } else {
+                cursor.saturating_add(unit - (cursor % unit))
+            };
             continue;
         }
-        let span_probe_len = (total_bytes - cursor).min(SCAN_CHUNK_BYTES as u64);
+        let span_probe_len = (scan_limit - cursor).min(SCAN_CHUNK_BYTES as u64);
+        if alloc_map.is_byte_range_all_allocated(cursor, span_probe_len) {
+            cursor = cursor.saturating_add(span_probe_len);
+            continue;
+        }
         if dev.is_zero_range(cursor, span_probe_len) {
             cursor = cursor.saturating_add(span_probe_len);
             continue;
@@ -804,11 +830,11 @@ pub fn carve_unallocated(
         // Find contiguous unallocated run up to SCAN_CHUNK_BYTES
         let span_start = cursor;
         let mut span_end = cursor;
-        while span_end < total_bytes && (span_end - span_start) < SCAN_CHUNK_BYTES as u64 {
+        while span_end < scan_limit && (span_end - span_start) < SCAN_CHUNK_BYTES as u64 {
             if alloc_map.is_byte_allocated(span_end) {
                 break;
             }
-            let step = (unit - (span_end % unit)).min(total_bytes - span_end);
+            let step = (unit - (span_end % unit)).min(scan_limit - span_end);
             span_end += step;
         }
 
@@ -827,6 +853,11 @@ pub fn carve_unallocated(
         }
 
         for m in ac.find_iter(&chunk) {
+            if hits.len() >= max_hits
+                || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                break;
+            }
             let local_start = m.start();
             let disk_off = span_start + local_start as u64;
             if alloc_map.is_byte_allocated(disk_off) {
@@ -881,6 +912,7 @@ pub fn carve_unallocated(
             let payload = &view[..avail];
             hits.push(CarvedHit {
                 id: 0,
+                source_id: String::new(),
                 signature_kind: sig.label().to_string(),
                 disk_offset: disk_off,
                 sector: disk_off / 512,
@@ -1129,6 +1161,7 @@ mod tests {
         let raw_hits = vec![
             CarvedHit {
                 id: 1,
+                source_id: String::new(),
                 signature_kind: "OLE2".to_string(),
                 disk_offset: 4096,
                 sector: 8,
@@ -1141,6 +1174,7 @@ mod tests {
             },
             CarvedHit {
                 id: 2,
+                source_id: String::new(),
                 signature_kind: "ZIP/OOXML".to_string(),
                 disk_offset: 4096 + 1024,
                 sector: 10,

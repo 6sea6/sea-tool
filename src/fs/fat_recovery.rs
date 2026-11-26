@@ -2,7 +2,8 @@
 //! paged FAT table (> 64 MiB), timezone normalization, and deleted-file integrity model.
 
 use crate::fs::{
-    coalesce_extent_runs, format_status_label, inspect_runs_streaming, split_ext_and_parent,
+    coalesce_extent_runs, format_status_label, inspect_runs_streaming_for_path,
+    split_ext_and_parent,
 };
 use crate::types::{
     encode_extents, BpbMetrics, DiskAllocationMap, EvidenceTag, ForensicFileEntry,
@@ -928,8 +929,19 @@ pub fn scan_fat_with_recovery_full(
         }
         let runs = coalesce_extent_runs(raw_runs);
         let extent_blob = encode_extents(&runs);
-        let inspect =
-            inspect_runs_streaming(dev, &runs, item.file_size, &extension, skip_hash_above_bytes)?;
+        let inspect = if skip_hash_above_bytes == Some(0) {
+            crate::fs::metadata_only_inspect(dev, item.file_size, &extension)?
+        } else {
+            inspect_runs_streaming_for_path(
+                dev,
+                &runs,
+                item.file_size,
+                &extension,
+                &item.full_path,
+                false,
+                skip_hash_above_bytes,
+            )?
+        };
 
         let first_sector = if item.first_cluster >= 2 {
             bpb.cluster_to_sector(item.first_cluster)
@@ -945,6 +957,7 @@ pub fn scan_fat_with_recovery_full(
 
         entries.push(ForensicFileEntry {
             id: 0,
+            source_id: String::new(),
             path: item.full_path,
             parent_dir,
             name: disp_name,
@@ -1107,8 +1120,19 @@ pub fn scan_fat_with_recovery_full(
 
         let runs = coalesce_extent_runs(raw_runs);
         let extent_blob = encode_extents(&runs);
-        let inspect =
-            inspect_runs_streaming(dev, &runs, item.file_size, &extension, skip_hash_above_bytes)?;
+        let inspect = if skip_hash_above_bytes == Some(0) {
+            crate::fs::metadata_only_inspect(dev, item.file_size, &extension)?
+        } else {
+            inspect_runs_streaming_for_path(
+                dev,
+                &runs,
+                item.file_size,
+                &extension,
+                &item.full_path,
+                true,
+                skip_hash_above_bytes,
+            )?
+        };
 
         let recoverability_note = if item.file_size == 0 || item.first_cluster < 2 {
             "0xE5 已删除空文件项。".to_string()
@@ -1148,6 +1172,7 @@ pub fn scan_fat_with_recovery_full(
 
         entries.push(ForensicFileEntry {
             id: 0,
+            source_id: String::new(),
             path: item.full_path,
             parent_dir,
             name: disp_name,

@@ -187,7 +187,10 @@ fn scan_zip_or_ooxml(
     }
 
     let mut is_ooxml = false;
-    for idx in 0..archive.len() {
+    let mut is_apk = false;
+    let mut manifest_lines: Vec<String> = Vec::new();
+    let total_entries = archive.len();
+    for idx in 0..total_entries {
         if let Some(name) = archive.name_for_index(idx) {
             let lower = name.to_ascii_lowercase().replace('\\', "/");
             if lower == "word/document.xml"
@@ -196,16 +199,43 @@ fn scan_zip_or_ooxml(
                 || lower == "[content_types].xml"
             {
                 is_ooxml = true;
-                break;
+            }
+            if lower == "androidmanifest.xml" || lower == "classes.dex" {
+                is_apk = true;
+            }
+            if !name.ends_with('/') && manifest_lines.len() < 200 {
+                manifest_lines.push(name.replace('\\', "/"));
             }
         }
     }
     if out.container_kind.is_empty() {
-        out.container_kind = if is_ooxml { "OOXML" } else { "ZIP" }.to_string();
+        out.container_kind = if is_ooxml {
+            "OOXML"
+        } else if is_apk {
+            "APK"
+        } else {
+            "ZIP"
+        }
+        .to_string();
+    }
+    if !is_ooxml && !manifest_lines.is_empty() {
+        let mut hdr = format!("[{} Archive Manifest: {total_entries} entries]", out.container_kind);
+        for item in &manifest_lines {
+            hdr.push('\n');
+            hdr.push_str(item);
+        }
+        if total_entries > manifest_lines.len() {
+            hdr.push_str(&format!("\n... (+{} more entries)", total_entries - manifest_lines.len()));
+        }
+        if !out.extracted_text.is_empty() {
+            out.extracted_text.push('\n');
+        }
+        out.extracted_text.push_str(&hdr);
     }
 
     let archive_budget = limits.max_member_bytes.saturating_mul(4);
     let mut total_archive_bytes = 0u64;
+    let mut extra_text_budget = 2 * 1024 * 1024usize;
 
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -263,11 +293,23 @@ fn scan_zip_or_ooxml(
                         | "sql"
                         | "html"
                         | "htm"
+                        | "properties"
+                        | "pem"
+                        | "crt"
+                        | "plist"
                 )
             );
 
+        let is_apk_or_bin_strings_entry = !is_ooxml
+            && !is_plain_text_entry
+            && decl_size <= 2 * 1024 * 1024
+            && (lower == "androidmanifest.xml"
+                || (lower.starts_with("classes") && lower.ends_with(".dex"))
+                || lower.ends_with(".so")
+                || lower.ends_with(".arsc"));
+
         // 对压缩炸弹测试：即使条目后缀未知，也要校验其压缩比与声明上限
-        if !is_ooxml_target && !is_nested_container && !is_plain_text_entry {
+        if !is_ooxml_target && !is_nested_container && !is_plain_text_entry && !is_apk_or_bin_strings_entry {
             if decl_size > limits.max_member_bytes
                 || (is_compressed
                     && decl_size > 4096
@@ -320,13 +362,25 @@ fn scan_zip_or_ooxml(
                 }
                 out.extracted_text.push_str(stripped.trim());
             }
-        } else if is_plain_text_entry {
+        } else if is_plain_text_entry || is_apk_or_bin_strings_entry {
+            if extra_text_budget == 0 {
+                continue;
+            }
             let text = extract_searchable_text(&payload);
-            if !text.trim().is_empty() {
-                if !out.extracted_text.is_empty() {
-                    out.extracted_text.push('\n');
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let take = trimmed.len().min(extra_text_budget);
+                let mut end = take;
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
                 }
-                out.extracted_text.push_str(text.trim());
+                if end > 0 {
+                    if !out.extracted_text.is_empty() {
+                        out.extracted_text.push('\n');
+                    }
+                    out.extracted_text.push_str(&format!("--- [{name}] ---\n{}", &trimmed[..end]));
+                    extra_text_budget = extra_text_budget.saturating_sub(end);
+                }
             }
         }
     }

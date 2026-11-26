@@ -1138,7 +1138,7 @@ pub fn classify_mcp_request(method: &str, params: Option<&Value>) -> Option<Pars
         }
         "tools/list" | "resources/list" | "resources/templates/list" | "prompts/list" => {
             let desc = match method {
-                "tools/list" => "发现可用取证工具集 (30 个工具)",
+                "tools/list" => "发现可用取证工具集 (35 个工具)",
                 "resources/list" => "浏览静态取证资源目录",
                 "resources/templates/list" => "获取案件资源 URI 模板",
                 _ => "获取取证研判提示词模板",
@@ -1295,7 +1295,28 @@ fn classify_tool_call(tool_name: &str, args: Option<&Value>) -> IntentDraft {
     let sector = args
         .and_then(|a| a.get("target_sector").or_else(|| a.get("start_sector")))
         .and_then(Value::as_u64);
-    let args_raw = args.map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string());
+    let args_raw = if let Some(Value::Object(obj)) = args {
+        if obj.contains_key("bitlocker_recovery_key") || obj.contains_key("bitlocker_fvek") {
+            let mut scrubbed = obj.clone();
+            if scrubbed.contains_key("bitlocker_recovery_key") {
+                scrubbed.insert(
+                    "bitlocker_recovery_key".to_string(),
+                    Value::String("[REDACTED_RECOVERY_KEY]".to_string()),
+                );
+            }
+            if scrubbed.contains_key("bitlocker_fvek") {
+                scrubbed.insert(
+                    "bitlocker_fvek".to_string(),
+                    Value::String("[REDACTED_FVEK]".to_string()),
+                );
+            }
+            Value::Object(scrubbed).to_string()
+        } else {
+            Value::Object(obj.clone()).to_string()
+        }
+    } else {
+        args.map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string())
+    };
     let args_summary = sanitize_and_cap(&args_raw, 400);
     let pg = page_suffix(args);
 
@@ -1886,6 +1907,90 @@ fn classify_tool_call(tool_name: &str, args: Option<&Value>) -> IntentDraft {
             args_summary,
             is_mutating: false,
         },
+        "seatool_list_sources" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::Discovery,
+            direction_title: format!("枚举{}的多源异构检材清单{pg}", case_ref(case_id.as_deref())),
+            phase_caption: "枚举检材源".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: false,
+        },
+        "seatool_get_source_detail" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::Structure,
+            direction_title: format!("查看{}单个检材详情与卷摘要", case_ref(case_id.as_deref())),
+            phase_caption: "检材详情".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: false,
+        },
+        "seatool_correlate_iocs" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::IocVerify,
+            direction_title: format!("检索{}跨源敏感线索 (IOC) 碰撞{pg}", case_ref(case_id.as_deref())),
+            phase_caption: "跨源 IOC 关联".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: false,
+        },
+        "seatool_correlate_hashes" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::IocVerify,
+            direction_title: format!("检索{}跨源同源物理文件 SHA-256 碰撞{pg}", case_ref(case_id.as_deref())),
+            phase_caption: "跨源哈希碰撞".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: false,
+        },
+        "seatool_create_case" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::Discovery,
+            direction_title: "在只读工作区创建新的独立取证案件目录".to_string(),
+            phase_caption: "创建独立案件".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: true,
+        },
+        "seatool_ingest_source" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::Discovery,
+            direction_title: format!("对{}内已登记检材执行只读分级入库与索引构建", case_ref(case_id.as_deref())),
+            phase_caption: "检材分级入库".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: true,
+        },
+        "seatool_register_evidence_source" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_string(),
+            phase: ForensicPhase::Discovery,
+            direction_title: format!("登记并分级入库外部只读检材到{}", case_ref(case_id.as_deref())),
+            phase_caption: "登记外部检材".to_string(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: true,
+        },
         other => IntentDraft {
             rpc_method: "tools/call".to_string(),
             target_name: other.to_string(),
@@ -2298,6 +2403,38 @@ pub fn summarize_mcp_result(method: &str, target_name: &str, result: &Value) -> 
                     let pending = sc.get("counts").and_then(|c| c.get("pending")).and_then(Value::as_u64).unwrap_or(0);
                     let excluded = sc.get("counts").and_then(|c| c.get("excluded")).and_then(Value::as_u64).unwrap_or(0);
                     format!("证据篮共 {total} 条（已验真 {verified} / 待核验 {pending} / 已排除 {excluded}）")
+                }
+                "seatool_list_sources" => {
+                    let ret = sc.get("returned_count").and_then(Value::as_u64).unwrap_or(0);
+                    let total = sc.get("total_matching").and_then(Value::as_u64).unwrap_or(ret);
+                    format!("返回 {ret}/{total} 个检材源")
+                }
+                "seatool_get_source_detail" => {
+                    let sid = sc.get("source").and_then(|s| s.get("source_id")).and_then(Value::as_str).unwrap_or("");
+                    let files = sc.get("source").and_then(|s| s.get("file_count")).and_then(Value::as_u64).unwrap_or(0);
+                    format!("检材 {sid} 详情（{files} 个文件/条目）")
+                }
+                "seatool_correlate_iocs" => {
+                    let total = sc.get("total_matching").and_then(Value::as_u64).unwrap_or(0);
+                    format!("检出 {total} 组跨源 IOC 碰撞")
+                }
+                "seatool_correlate_hashes" => {
+                    let total = sc.get("total_matching").and_then(Value::as_u64).unwrap_or(0);
+                    format!("检出 {total} 组跨源 SHA-256 文件碰撞")
+                }
+                "seatool_create_case" => {
+                    let cid = sc.get("case_id").and_then(Value::as_str).unwrap_or("");
+                    format!("已创建案件 {cid}")
+                }
+                "seatool_ingest_source" => {
+                    let sid = sc.get("source_id").and_then(Value::as_str).unwrap_or("");
+                    let files = sc.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+                    let iocs = sc.get("ioc_count").and_then(Value::as_u64).unwrap_or(0);
+                    format!("检材 {sid} 入库完成（{files} 文件，{iocs} IOC）")
+                }
+                "seatool_register_evidence_source" => {
+                    let n = sc.get("registered_sources").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                    format!("已登记 {n} 份外部只读检材")
                 }
                 _ => "工具执行完成".to_string(),
             }

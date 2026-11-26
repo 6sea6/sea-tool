@@ -208,7 +208,7 @@ impl Default for ContainerInfo {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VolumeAnalysis {
     pub container: ContainerInfo,
     pub sector0_sig_wiped: bool,
@@ -227,6 +227,8 @@ pub struct VolumeAnalysis {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ForensicFileEntry {
     pub id: usize,
+    #[serde(default)]
+    pub source_id: String,
     pub path: String,
     pub parent_dir: String,
     pub name: String,
@@ -595,6 +597,45 @@ impl DiskAllocationMap {
         }
     }
 
+    /// Returns `true` if every unit covering `[start_byte, start_byte + len_bytes)` is allocated.
+    pub fn is_byte_range_all_allocated(&self, start_byte: u64, len_bytes: u64) -> bool {
+        if len_bytes == 0 {
+            return false;
+        }
+        let start_unit = start_byte / self.unit_bytes;
+        let end_unit = start_byte.saturating_add(len_bytes - 1) / self.unit_bytes;
+        let expected = end_unit - start_unit + 1;
+        let mut count = 0u64;
+        let mut iter = self.allocated.iter();
+        iter.advance_to(start_unit);
+        for u in iter {
+            if u > end_unit {
+                break;
+            }
+            count += 1;
+        }
+        count == expected
+    }
+
+    /// Advances `start_byte` past any contiguous run of allocated units starting at `start_byte`.
+    /// If `start_byte` itself is unallocated, returns `start_byte` unchanged.
+    pub fn next_unallocated_byte_from(&self, start_byte: u64) -> u64 {
+        let mut unit = start_byte / self.unit_bytes;
+        if !self.allocated.contains(unit) {
+            return start_byte;
+        }
+        let mut iter = self.allocated.iter();
+        iter.advance_to(unit);
+        for u in iter {
+            if u == unit {
+                unit = unit.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        unit.saturating_mul(self.unit_bytes)
+    }
+
     /// Number of allocated units recorded.
     pub fn allocated_units(&self) -> u64 {
         self.allocated.len()
@@ -664,6 +705,8 @@ impl TimezoneConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CarvedHit {
     pub id: u64,
+    #[serde(default)]
+    pub source_id: String,
     pub signature_kind: String,
     pub disk_offset: u64,
     pub sector: u64,
@@ -695,6 +738,8 @@ pub enum TimelineSource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostArtifactRecord {
     pub id: u64,
+    #[serde(default)]
+    pub source_id: String,
     pub os_family: String,
     pub category: String,
     pub subject: String,
@@ -708,6 +753,8 @@ pub struct HostArtifactRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TimelineEvent {
     pub id: u64,
+    #[serde(default)]
+    pub source_id: String,
     pub timestamp_utc: String,
     pub epoch_millis: i64,
     pub source: TimelineSource,
@@ -734,6 +781,8 @@ pub enum IocScope {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IocHitRecord {
     pub id: u64,
+    #[serde(default)]
+    pub source_id: String,
     pub file_id: Option<usize>,
     pub category: String,
     pub value: String,
@@ -759,6 +808,8 @@ pub struct ByteSectorAnchor {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvidenceBookmark {
     pub id: u64,
+    #[serde(default)]
+    pub source_id: String,
     pub file_id: Option<usize>,
     pub carved_hit_id: Option<u64>,
     pub tag: EvidenceTag,
@@ -845,12 +896,13 @@ impl FindingCategory {
             _ => {}
         }
         match trimmed.to_ascii_lowercase().as_str() {
-            "volume_anomaly" | "volumeanomaly" => Ok(Self::VolumeAnomaly),
-            "offset_hit" | "offsethit" => Ok(Self::OffsetHit),
-            "evidence_file" | "evidencefile" => Ok(Self::EvidenceFile),
-            "correlated_clue" | "correlatedclue" => Ok(Self::CorrelatedClue),
+            "volume_anomaly" | "volumeanomaly" | "volume" => Ok(Self::VolumeAnomaly),
+            "offset_hit" | "offsethit" | "offset" => Ok(Self::OffsetHit),
+            "evidence_file" | "evidencefile" | "file" => Ok(Self::EvidenceFile),
+            "correlated_clue" | "correlatedclue" | "clue" | "ioc" | "host_artifact"
+            | "hostartifact" | "artifact" | "finding" | "indicator" => Ok(Self::CorrelatedClue),
             _ => Err(format!(
-                "Invalid finding category '{trimmed}': expected '卷结构异常', '关键偏移命中', '涉案文件', or '关联线索'."
+                "Invalid finding category '{trimmed}': expected 'volume_anomaly'|'offset_hit'|'evidence_file'|'correlated_clue' (or Chinese '卷结构异常'|'关键偏移命中'|'涉案文件'|'关联线索')."
             )),
         }
     }
@@ -915,6 +967,8 @@ pub struct FindingCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRecord {
     pub id: u64,
+    #[serde(default)]
+    pub source_id: String,
     pub case_id: String,
     pub title: String,
     pub category: FindingCategory,
@@ -956,6 +1010,451 @@ pub const ERR_HUMAN_APPROVAL_REQUIRED: i32 = -32014;
 pub const ERR_HTML_EXPORT_FORBIDDEN: i32 = -32015;
 pub const ERR_PATH_TRAVERSAL_BLOCKED: i32 = -32016;
 pub const ERR_EVIDENCE_HALLUCINATION_BLOCKED: i32 = -32017;
+pub const ERR_SOURCE_NOT_FOUND: i32 = -32018;
+
+// ============================================================================
+// Multi-Source Heterogeneous Evidence Domain Types
+// ============================================================================
+
+/// Heterogeneous digital evidence source kind within a unified forensic case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum EvidenceKind {
+    #[default]
+    DiskImage,
+    CompositeDisk,
+    LogicalArchive,
+    MemoryDump,
+    StandaloneArtifact,
+}
+
+impl EvidenceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DiskImage => "disk_image",
+            Self::CompositeDisk => "composite_disk",
+            Self::LogicalArchive => "logical_archive",
+            Self::MemoryDump => "memory_dump",
+            Self::StandaloneArtifact => "standalone_artifact",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::DiskImage => "磁盘镜像",
+            Self::CompositeDisk => "多盘阵列",
+            Self::LogicalArchive => "逻辑包/目录",
+            Self::MemoryDump => "内存镜像",
+            Self::StandaloneArtifact => "固件/单件",
+        }
+    }
+
+    pub fn kind_code(self) -> i32 {
+        match self {
+            Self::DiskImage => 0,
+            Self::CompositeDisk => 1,
+            Self::LogicalArchive => 2,
+            Self::MemoryDump => 3,
+            Self::StandaloneArtifact => 4,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disk_image" | "disk" | "diskimage" | "磁盘镜像" => Ok(Self::DiskImage),
+            "composite_disk" | "composite" | "compositedisk" | "raid" | "多盘阵列" => {
+                Ok(Self::CompositeDisk)
+            }
+            "logical_archive" | "logical" | "logicalarchive" | "archive" | "zip" | "逻辑包/目录" => {
+                Ok(Self::LogicalArchive)
+            }
+            "memory_dump" | "memory" | "memorydump" | "ram" | "内存镜像" => Ok(Self::MemoryDump),
+            "standalone_artifact" | "standalone" | "standaloneartifact" | "artifact" | "firmware"
+            | "固件/单件" => Ok(Self::StandaloneArtifact),
+            other => Err(format!(
+                "Invalid evidence kind '{other}': expected 'disk_image', 'composite_disk', 'logical_archive', 'memory_dump', or 'standalone_artifact'."
+            )),
+        }
+    }
+
+    /// Sniffs file magic bytes (header/trailer) and extension in read-only mode to classify evidence.
+    pub fn detect_from_path(path: &std::path::Path) -> Self {
+        use std::io::{Read, Seek, SeekFrom};
+        if path.is_dir() {
+            return Self::LogicalArchive;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(false).open(path) else {
+            return match ext.as_str() {
+                "e01" | "ex01" | "l01" | "lx01" | "vhd" | "vhdx" | "dd" | "raw" | "img"
+                | "001" => Self::DiskImage,
+                "zip" => Self::LogicalArchive,
+                "lime" | "dmp" | "mem" | "vmem" => Self::MemoryDump,
+                _ => Self::StandaloneArtifact,
+            };
+        };
+
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut head = [0u8; 16];
+        let head_n = f.read(&mut head).unwrap_or(0);
+
+        // EWF / E01 / Ex01 / L01
+        if head_n >= 8
+            && (&head[..8] == b"EVF\x09\x0d\x0a\xff\x00"
+                || &head[..8] == b"LVF\x09\x0d\x0a\xff\x00"
+                || &head[..8] == b"EVF2\x0d\x0a\x81\x00"
+                || &head[..8] == b"LEF2\x0d\x0a\x81\x00")
+        {
+            return Self::DiskImage;
+        }
+        // VHDX
+        if head_n >= 8 && &head[..8] == b"vhdxfile" {
+            return Self::DiskImage;
+        }
+        // VHD footer
+        if file_len >= 512 && f.seek(SeekFrom::End(-512)).is_ok() {
+            let mut tail = [0u8; 8];
+            if f.read_exact(&mut tail).is_ok() && &tail == b"conectix" {
+                return Self::DiskImage;
+            }
+        }
+        // Memory dumps: LiME ("EMiL" little-endian 0x4C694D45 or big-endian "LiME"), Windows PAGEDUMP/PAGEDU64/MDMP
+        if head_n >= 4 {
+            let magic_le = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+            if magic_le == 0x4C69_4D45
+                || &head[..4] == b"LiME"
+                || &head[..4] == b"MDMP"
+                || (head_n >= 8 && (&head[..8] == b"PAGEDUMP" || &head[..8] == b"PAGEDU64"))
+            {
+                return Self::MemoryDump;
+            }
+        }
+        if matches!(ext.as_str(), "lime" | "dmp" | "mem" | "vmem") {
+            return Self::MemoryDump;
+        }
+        // ZIP logical archive vs APK standalone artifact
+        if head_n >= 4 && &head[..4] == b"PK\x03\x04" {
+            return match ext.as_str() {
+                "apk" | "ipa" | "jar" | "docx" | "xlsx" | "pptx" => Self::StandaloneArtifact,
+                _ => Self::LogicalArchive,
+            };
+        }
+        if ext == "zip" {
+            return Self::LogicalArchive;
+        }
+        // BitLocker (-FVE-FS-), SquashFS (hsqs), CramFS (0x28CD3D45), RomFS (-rom1fs-)
+        if (head_n >= 11 && &head[3..11] == b"-FVE-FS-")
+            || (head_n >= 4 && &head[..4] == b"hsqs")
+            || (head_n >= 4 && u32::from_le_bytes([head[0], head[1], head[2], head[3]]) == 0x28CD_3D45)
+            || (head_n >= 8 && &head[..8] == b"-rom1fs-")
+        {
+            return Self::DiskImage;
+        }
+        if file_len >= 576 && f.seek(SeekFrom::Start(512)).is_ok() {
+            let mut sb512 = [0u8; 32];
+            if f.read_exact(&mut sb512).is_ok()
+                && u32::from_le_bytes([sb512[0], sb512[1], sb512[2], sb512[3]]) == 0x28CD_3D45
+                && &sb512[16..30] == b"Compressed ROM"
+            {
+                return Self::DiskImage;
+            }
+        }
+        if matches!(
+            ext.as_str(),
+            "e01"
+                | "ex01"
+                | "l01"
+                | "lx01"
+                | "vhd"
+                | "vhdx"
+                | "dd"
+                | "raw"
+                | "img"
+                | "001"
+                | "sqsh"
+                | "squashfs"
+                | "cramfs"
+                | "romfs"
+        ) && file_len >= 512
+        {
+            return Self::DiskImage;
+        }
+        Self::StandaloneArtifact
+    }
+}
+
+/// Non-secret BitLocker partition unlock metadata persisted alongside `SourceEvidenceMeta`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BitLockerUnlockSpec {
+    #[serde(default)]
+    pub partition_index: Option<usize>,
+    #[serde(default)]
+    pub partition_start_sector: Option<u64>,
+    #[serde(default)]
+    pub encryption_method: Option<String>,
+    #[serde(default)]
+    pub volume_guid: Option<String>,
+    #[serde(default)]
+    pub unlock_mode: Option<String>,
+}
+
+/// Runtime-only in-memory BitLocker credential (never serialized to disk or audit logs).
+#[derive(Clone, Default)]
+pub struct BitLockerCredential {
+    pub partition_index: Option<usize>,
+    pub partition_start_sector: Option<u64>,
+    pub recovery_password: Option<String>,
+    pub fvek_hex: Option<String>,
+    pub cipher_override: Option<String>,
+}
+
+impl std::fmt::Debug for BitLockerCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitLockerCredential")
+            .field("partition_index", &self.partition_index)
+            .field("partition_start_sector", &self.partition_start_sector)
+            .field("has_recovery_password", &self.recovery_password.is_some())
+            .field("has_fvek", &self.fvek_hex.is_some())
+            .field("cipher_override", &self.cipher_override)
+            .finish()
+    }
+}
+
+/// Progressive ingestion depth tier for asynchronous multi-source processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+pub enum IngestTier {
+    #[default]
+    L0Registered,
+    L1FastStructure,
+    L2Artifacts,
+    L3DeepFull,
+}
+
+impl IngestTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Registered => "l0_registered",
+            Self::L1FastStructure => "l1_fast",
+            Self::L2Artifacts => "l2_artifacts",
+            Self::L3DeepFull => "l3_full",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::L0Registered => "L0 已登记",
+            Self::L1FastStructure => "L1 极速结构",
+            Self::L2Artifacts => "L2 深度工件",
+            Self::L3DeepFull => "L3 全盘精扫",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::L0Registered => 0,
+            Self::L1FastStructure => 1,
+            Self::L2Artifacts => 2,
+            Self::L3DeepFull => 3,
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "l0" | "l0_registered" | "registered" => Ok(Self::L0Registered),
+            "l1" | "l1_fast" | "l1_fast_structure" | "fast" => Ok(Self::L1FastStructure),
+            "l2" | "l2_artifacts" | "artifacts" => Ok(Self::L2Artifacts),
+            "l3" | "l3_full" | "l3_deep_full" | "full" | "deep" => Ok(Self::L3DeepFull),
+            other => Err(format!(
+                "Invalid parse_tier '{other}': expected 'l0_registered', 'l1_fast', 'l2_artifacts', or 'l3_full'."
+            )),
+        }
+    }
+}
+
+/// Lifecycle state of an evidence source inside a multi-source case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SourceParseStatus {
+    #[default]
+    Registered,
+    Queued,
+    Parsing,
+    ReadyL1,
+    ReadyL2,
+    ReadyL3,
+    Error,
+    Detached,
+}
+
+impl SourceParseStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Queued => "queued",
+            Self::Parsing => "parsing",
+            Self::ReadyL1 => "ready_l1",
+            Self::ReadyL2 => "ready_l2",
+            Self::ReadyL3 => "ready_l3",
+            Self::Error => "error",
+            Self::Detached => "detached",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Registered => "已登记",
+            Self::Queued => "排队中",
+            Self::Parsing => "解析中",
+            Self::ReadyL1 => "L1 就绪",
+            Self::ReadyL2 => "L2 就绪",
+            Self::ReadyL3 => "L3 完成",
+            Self::Error => "异常",
+            Self::Detached => "已卸载",
+        }
+    }
+
+    pub fn status_code(self) -> i32 {
+        match self {
+            Self::Registered => 0,
+            Self::Queued => 1,
+            Self::Parsing => 2,
+            Self::ReadyL1 => 3,
+            Self::ReadyL2 => 4,
+            Self::ReadyL3 => 5,
+            Self::Error => 6,
+            Self::Detached => 7,
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::ReadyL1 | Self::ReadyL2 | Self::ReadyL3)
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "registered" => Ok(Self::Registered),
+            "queued" => Ok(Self::Queued),
+            "parsing" => Ok(Self::Parsing),
+            "ready_l1" | "l1" => Ok(Self::ReadyL1),
+            "ready_l2" | "l2" => Ok(Self::ReadyL2),
+            "ready_l3" | "l3" => Ok(Self::ReadyL3),
+            "error" => Ok(Self::Error),
+            "detached" => Ok(Self::Detached),
+            other => Err(format!("Invalid parse_status '{other}'.")),
+        }
+    }
+}
+
+/// Virtual multi-disk RAID/JBOD reassembly layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CompositeLayout {
+    #[default]
+    Jbod,
+    Raid0,
+    Raid5LeftSymmetric,
+    Raid5RightSymmetric,
+    Raid5LeftAsync,
+    Raid5RightAsync,
+}
+
+impl CompositeLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jbod => "jbod",
+            Self::Raid0 => "raid0",
+            Self::Raid5LeftSymmetric => "raid5_left_symmetric",
+            Self::Raid5RightSymmetric => "raid5_right_symmetric",
+            Self::Raid5LeftAsync => "raid5_left_async",
+            Self::Raid5RightAsync => "raid5_right_async",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Jbod => "JBOD 线性串联",
+            Self::Raid0 => "RAID 0 条带",
+            Self::Raid5LeftSymmetric => "RAID 5 (左对称)",
+            Self::Raid5RightSymmetric => "RAID 5 (右对称)",
+            Self::Raid5LeftAsync => "RAID 5 (左异步)",
+            Self::Raid5RightAsync => "RAID 5 (右异步)",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "jbod" | "linear" => Ok(Self::Jbod),
+            "raid0" | "raid-0" => Ok(Self::Raid0),
+            "raid5" | "raid5_ls" | "raid5_left_symmetric" => Ok(Self::Raid5LeftSymmetric),
+            "raid5_rs" | "raid5_right_symmetric" => Ok(Self::Raid5RightSymmetric),
+            "raid5_la" | "raid5_left_async" => Ok(Self::Raid5LeftAsync),
+            "raid5_ra" | "raid5_right_async" => Ok(Self::Raid5RightAsync),
+            other => Err(format!("Invalid composite layout '{other}'.")),
+        }
+    }
+}
+
+/// Configuration for a virtual multi-disk composite source (`CompositeBlockDevice`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CompositeDiskConfig {
+    pub layout: CompositeLayout,
+    pub stripe_size_bytes: u64,
+    pub data_offset_bytes: u64,
+    #[serde(default)]
+    pub member_paths: Vec<String>,
+    #[serde(default)]
+    pub member_source_ids: Vec<String>,
+}
+
+/// Cross-source IOC hit reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSourceIocHitRef {
+    pub source_id: String,
+    pub group_name: String,
+    pub file_id: Option<usize>,
+    pub file_path: Option<String>,
+    pub file_offset: u64,
+    pub disk_offset: Option<u64>,
+}
+
+/// Aggregated cross-source IOC collision across >= 2 evidence sources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSourceIocCollision {
+    pub category: String,
+    pub value: String,
+    pub value_sha256: String,
+    pub scope: IocScope,
+    pub source_count: usize,
+    pub hit_count: usize,
+    pub source_ids: Vec<String>,
+    pub group_names: Vec<String>,
+    pub sample_hits: Vec<CrossSourceIocHitRef>,
+}
+
+/// Cross-source file reference sharing identical SHA-256 content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSourceFileRef {
+    pub source_id: String,
+    pub group_name: String,
+    pub file_id: usize,
+    pub path: String,
+    pub name: String,
+    pub mtime_utc: String,
+}
+
+/// Aggregated cross-source SHA-256 collision across >= 2 evidence sources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSourceHashCollision {
+    pub sha256: String,
+    pub file_size: u64,
+    pub source_count: usize,
+    pub entry_count: usize,
+    pub source_ids: Vec<String>,
+    pub group_names: Vec<String>,
+    pub entries: Vec<CrossSourceFileRef>,
+}
 
 #[cfg(test)]
 mod tests {

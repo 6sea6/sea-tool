@@ -371,6 +371,7 @@ pub fn scan_i30_indx_buffer_slack(
 
         out.push(ForensicFileEntry {
             id: 0,
+            source_id: String::new(),
             path: full_path,
             parent_dir,
             name: disp_name,
@@ -495,6 +496,7 @@ pub fn parse_usn_journal_chunk(
                 let reason_str = format_usn_reason(reason);
                 events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: ts_utc,
                     epoch_millis: epoch_ms,
                     source: TimelineSource::NtfsUsnJournal,
@@ -529,6 +531,7 @@ pub fn parse_usn_journal_chunk(
                 let name = String::from_utf16_lossy(&units);
                 events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: ntfs_ticks_to_utc(ts),
                     epoch_millis: ntfs_ticks_to_epoch_millis(ts).unwrap_or(0),
                     source: TimelineSource::NtfsUsnJournal,
@@ -1044,6 +1047,7 @@ fn analyze_ntfs_deep_with_partition(
                 report.notes.push(format!("NTFS $LogFile 解析: {detail}"));
                 report.timeline_events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: "-".to_string(),
                     epoch_millis: 0,
                     source: TimelineSource::NtfsLogFile,
@@ -1205,6 +1209,7 @@ pub fn analyze_and_enrich_ntfs(
 
                 report.timeline_events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: info.deleted_at_utc.clone(),
                     epoch_millis: info.deleted_epoch_millis,
                     source: TimelineSource::RecycleBin,

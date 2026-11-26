@@ -5,9 +5,13 @@
 
 use crate::audit_logger::{append_log, AuditStatus};
 use crate::case_sqlite::{CaseSqliteStore, FileQueryFilter};
-use crate::types::{EvidenceTag, ForensicFileEntry, VolumeAnalysis};
+use crate::types::{
+    BitLockerUnlockSpec, CausalEdgeKind, CompositeDiskConfig, EvidenceKind, EvidenceTag,
+    ForensicFileEntry, IngestTier, SourceParseStatus, TimezoneConfig, VolumeAnalysis,
+};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -58,8 +62,16 @@ pub struct EvidencePart {
     pub sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceEvidenceMeta {
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub group_name: String,
+    #[serde(default)]
+    pub kind: EvidenceKind,
     pub path: String,
     pub container_format: String,
     pub total_bytes: u64,
@@ -76,6 +88,34 @@ pub struct SourceEvidenceMeta {
     pub expected_hash: Option<String>,
     #[serde(default)]
     pub expected_hash_match: Option<bool>,
+    #[serde(default)]
+    pub parse_status: SourceParseStatus,
+    #[serde(default)]
+    pub parse_tier: IngestTier,
+    #[serde(default)]
+    pub parse_error: Option<String>,
+    #[serde(default)]
+    pub parent_source_id: Option<String>,
+    #[serde(default)]
+    pub parent_file_id: Option<usize>,
+    #[serde(default)]
+    pub timezone_offset_secs: Option<i32>,
+    #[serde(default)]
+    pub timezone_label: Option<String>,
+    #[serde(default)]
+    pub active_dbr_sector: Option<u64>,
+    #[serde(default)]
+    pub dbr_override: bool,
+    #[serde(default)]
+    pub composite_config: Option<CompositeDiskConfig>,
+    #[serde(default)]
+    pub bitlocker_info: Option<BitLockerUnlockSpec>,
+    #[serde(default)]
+    pub added_at_utc: String,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub ioc_count: usize,
 }
 
 /// Auto-detects 32-char MD5 or 64-char SHA-256 hex digest and compares against observed source digests.
@@ -105,7 +145,13 @@ pub fn check_expected_hash(
 
 impl SourceEvidenceMeta {
     pub fn matches(&self, other: &Self) -> bool {
-        self.path == other.path && self.initial_sha256 == other.initial_sha256
+        if !self.source_id.is_empty() && !other.source_id.is_empty() {
+            self.source_id == other.source_id
+                && self.path == other.path
+                && self.initial_sha256 == other.initial_sha256
+        } else {
+            self.path == other.path && self.initial_sha256 == other.initial_sha256
+        }
     }
 }
 
@@ -131,7 +177,180 @@ pub struct CaseMeta {
     pub source_image: Option<SourceEvidenceMeta>,
     pub active_dbr_sector: Option<u64>,
     #[serde(default)]
+    pub sources: Vec<SourceEvidenceMeta>,
+    #[serde(default)]
+    pub active_source_id: Option<String>,
+    #[serde(default)]
     pub exported_files: Vec<ExportRecord>,
+}
+
+fn display_name_from_path(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(raw)
+        .to_string()
+}
+
+impl CaseMeta {
+    /// Ensures legacy single-source `source_image` is migrated into `sources` and keeps
+    /// `source_image` + `active_dbr_sector` synchronized with `active_source_id`.
+    pub fn normalize_sources(&mut self) {
+        if self.sources.is_empty() {
+            if let Some(mut legacy) = self.source_image.take() {
+                if legacy.source_id.is_empty() {
+                    legacy.source_id = "src-001".to_string();
+                }
+                if legacy.display_name.is_empty() {
+                    legacy.display_name = display_name_from_path(&legacy.path);
+                }
+                if legacy.group_name.is_empty() {
+                    legacy.group_name = "默认分组".to_string();
+                }
+                if legacy.active_dbr_sector.is_none() {
+                    legacy.active_dbr_sector = self.active_dbr_sector;
+                }
+                if legacy.parse_status == SourceParseStatus::Registered
+                    && !legacy.initial_sha256.is_empty()
+                {
+                    legacy.parse_status = SourceParseStatus::ReadyL3;
+                    legacy.parse_tier = IngestTier::L3DeepFull;
+                }
+                if legacy.added_at_utc.is_empty() {
+                    legacy.added_at_utc = self.created_at_utc.clone();
+                }
+                self.active_source_id = Some(legacy.source_id.clone());
+                self.sources.push(legacy);
+            }
+        }
+
+        let mut max_num = 0u32;
+        for src in &self.sources {
+            if let Some(num) = src
+                .source_id
+                .strip_prefix("src-")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                max_num = max_num.max(num);
+            }
+        }
+
+        for src in &mut self.sources {
+            if src.source_id.is_empty() {
+                max_num += 1;
+                src.source_id = format!("src-{max_num:03}");
+            }
+            if src.display_name.is_empty() {
+                src.display_name = display_name_from_path(&src.path);
+            }
+            if src.group_name.is_empty() {
+                src.group_name = "默认分组".to_string();
+            }
+            if src.added_at_utc.is_empty() {
+                src.added_at_utc = self.created_at_utc.clone();
+            }
+        }
+
+        if self.sources.is_empty() {
+            self.active_source_id = None;
+            self.source_image = None;
+            return;
+        }
+
+        let valid_active = self
+            .active_source_id
+            .as_deref()
+            .is_some_and(|aid| self.sources.iter().any(|s| s.source_id == aid));
+        if !valid_active {
+            self.active_source_id = Some(self.sources[0].source_id.clone());
+        }
+
+        if let Some(aid) = self.active_source_id.clone() {
+            if let Some(active) = self.sources.iter_mut().find(|s| s.source_id == aid) {
+                if active.active_dbr_sector.is_none() && self.active_dbr_sector.is_some() {
+                    active.active_dbr_sector = self.active_dbr_sector;
+                }
+                self.active_dbr_sector = active.active_dbr_sector;
+                self.source_image = Some(active.clone());
+            }
+        }
+    }
+
+    /// Computes the next monotonically increasing `src-NNN` identifier.
+    pub fn next_source_id(&self) -> String {
+        let mut max_num = 0u32;
+        for s in &self.sources {
+            if let Some(num) = s
+                .source_id
+                .strip_prefix("src-")
+                .and_then(|tail| tail.parse::<u32>().ok())
+            {
+                max_num = max_num.max(num);
+            }
+        }
+        format!("src-{:03}", max_num + 1)
+    }
+
+    pub fn active_source(&self) -> Option<&SourceEvidenceMeta> {
+        if let Some(aid) = self.active_source_id.as_deref() {
+            if let Some(found) = self.sources.iter().find(|s| s.source_id == aid) {
+                return Some(found);
+            }
+        }
+        self.sources.first().or(self.source_image.as_ref())
+    }
+
+    pub fn find_source(&self, key: &str) -> Option<&SourceEvidenceMeta> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self
+            .sources
+            .iter()
+            .find(|s| s.source_id.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(hit);
+        }
+        if let Some(hit) = self
+            .sources
+            .iter()
+            .find(|s| s.display_name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(hit);
+        }
+        let norm_key = trimmed.replace('\\', "/");
+        self.sources
+            .iter()
+            .find(|s| s.path.replace('\\', "/").eq_ignore_ascii_case(&norm_key))
+    }
+
+    pub fn find_source_mut(&mut self, key: &str) -> Option<&mut SourceEvidenceMeta> {
+        let sid = self.find_source(key).map(|s| s.source_id.clone())?;
+        self.sources.iter_mut().find(|s| s.source_id == sid)
+    }
+
+    pub fn set_active_source(&mut self, source_id: &str) -> Result<(), String> {
+        let found = self
+            .find_source(source_id)
+            .ok_or_else(|| format!("未找到检材标识 '{source_id}'。"))?
+            .clone();
+        self.active_source_id = Some(found.source_id.clone());
+        self.active_dbr_sector = found.active_dbr_sector;
+        self.source_image = Some(found);
+        Ok(())
+    }
+
+    pub fn groups(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for s in &self.sources {
+            if !s.group_name.trim().is_empty() {
+                set.insert(s.group_name.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +370,8 @@ pub struct CaseSummary {
     pub created_at_utc: String,
     pub is_fixed: bool,
     pub has_manifest: bool,
+    pub source_count: usize,
+    pub ready_source_count: usize,
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -304,6 +525,8 @@ pub fn create_case_with_code(
         case_dir: canon_case_dir.to_string_lossy().replace('\\', "/"),
         source_image: None,
         active_dbr_sector: None,
+        sources: Vec::new(),
+        active_source_id: None,
         exported_files: Vec::new(),
     };
 
@@ -341,7 +564,7 @@ pub(crate) fn write_meta_mirror(case_dir: &Path, meta: &CaseMeta) -> Result<(), 
     Ok(())
 }
 
-fn save_meta_locked(case_dir: &Path, meta: &CaseMeta) -> Result<(), String> {
+pub(crate) fn save_meta_locked(case_dir: &Path, meta: &CaseMeta) -> Result<(), String> {
     let db = case_dir.join("case_index.db");
     if db.exists() {
         let store = CaseSqliteStore::open_or_create(case_dir)?;
@@ -367,6 +590,13 @@ pub fn unload_source(case_dir: &Path, expected: &SourceEvidenceMeta) -> Result<C
     }
     meta.source_image = None;
     meta.active_dbr_sector = None;
+    if !expected.source_id.is_empty() {
+        meta.sources.retain(|s| s.source_id != expected.source_id);
+    } else {
+        meta.sources.retain(|s| !s.matches(expected));
+    }
+    meta.active_source_id = meta.sources.first().map(|s| s.source_id.clone());
+    meta.normalize_sources();
     CaseSqliteStore::open_or_create(case_dir)?.detach_source(&expected.initial_sha256, &meta)?;
     write_meta_mirror(case_dir, &meta)?;
     append_log(
@@ -386,14 +616,34 @@ pub fn update_source_meta(
 ) -> Result<CaseMeta, String> {
     let _guard = lock_case(case_dir)?;
     let mut meta = load_case_meta(case_dir)?;
-    if !meta
+    let matched_in_sources = !expected.source_id.is_empty()
+        && meta
+            .sources
+            .iter()
+            .any(|src| src.matches(expected));
+    let matched_active = meta
         .source_image
         .as_ref()
-        .is_some_and(|src| src.matches(expected))
-    {
+        .is_some_and(|src| src.matches(expected));
+    if !matched_in_sources && !matched_active {
         return Err("案件绑定的镜像已改变，旧任务结果已丢弃".into());
     }
+    let before_sources = serde_json::to_string(&meta.sources).ok();
+    let before_legacy = serde_json::to_string(&meta.source_image).ok();
     edit(&mut meta);
+    if serde_json::to_string(&meta.sources).ok() == before_sources
+        && serde_json::to_string(&meta.source_image).ok() != before_legacy
+    {
+        if let Some(updated) = meta.source_image.clone() {
+            if let Some(slot) = meta.sources.iter_mut().find(|s| {
+                (!updated.source_id.is_empty() && s.source_id == updated.source_id)
+                    || s.matches(expected)
+            }) {
+                *slot = updated;
+            }
+        }
+    }
+    meta.normalize_sources();
     save_meta_locked(case_dir, &meta)?;
     Ok(meta)
 }
@@ -423,7 +673,8 @@ pub fn load_case_meta(case_dir: &Path) -> Result<CaseMeta, String> {
     };
     let mut meta: CaseMeta =
         serde_json::from_str(&raw).map_err(|e| format!("解析案件元数据失败: {e}"))?;
-    if let Some(src) = meta.source_image.as_mut() {
+    meta.normalize_sources();
+    for src in &mut meta.sources {
         if src.parts.is_empty()
             && (src.container_format.starts_with("EWF")
                 || src.container_format == "Differencing VHD")
@@ -432,10 +683,731 @@ pub fn load_case_meta(case_dir: &Path) -> Result<CaseMeta, String> {
             src.verification_error = Some("旧案件缺少完整证据清单，请重新固定后复核。".into());
         }
     }
+    if let Some(active) = meta.active_source().cloned() {
+        meta.source_image = Some(active);
+    }
     // 始终使用当前真实目录作为规范化案件目录，避免工作区移动后路径陈旧
     meta.case_dir = normalize_existing_path(case_dir)
         .to_string_lossy()
         .replace('\\', "/");
+    Ok(meta)
+}
+
+/// Candidate discovered when scanning a case evidence directory (e.g., Z:\).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredSourceCandidate {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub display_name: String,
+    pub group_name: String,
+    pub kind: EvidenceKind,
+    pub size_bytes: u64,
+    pub skipped_segment: bool,
+}
+
+fn is_secondary_ewf_segment(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext.len() == 3 && (ext.starts_with('e') || ext.starts_with('l')) {
+        let digits = &ext[1..];
+        if digits.chars().all(|c| c.is_ascii_digit()) && digits != "01" {
+            return true;
+        }
+    }
+    if ext.len() == 4 && (ext.starts_with("ex") || ext.starts_with("lx")) {
+        let digits = &ext[2..];
+        if digits.chars().all(|c| c.is_ascii_digit()) && digits != "01" {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ignored_discovery_dir(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "$recycle.bin"
+            | "system volume information"
+            | ".git"
+            | ".svn"
+            | "__macosx"
+            | "$extend"
+    )
+}
+
+fn is_ignored_discovery_file(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "thumbs.db" | "desktop.ini" | ".ds_store" | "pagefile.sys" | "hiberfil.sys"
+    )
+}
+
+/// Recursively discovers evidence candidates under `root_dir`, automatically mapping the
+/// top-level subdirectory name as `group_name` and skipping secondary EWF segments (`.E02`..).
+pub fn discover_directory_sources(root_dir: &Path) -> Result<Vec<DiscoveredSourceCandidate>, String> {
+    discover_directory_sources_with_group(root_dir, None)
+}
+
+/// Discovers supported forensic evidence sources under `root_dir`, preserving an optional caller
+/// supplied `base_group` prefix (`"<base>/<subdir>"` or `"<base>"` for root-level files).
+pub fn discover_directory_sources_with_group(
+    root_dir: &Path,
+    base_group: Option<&str>,
+) -> Result<Vec<DiscoveredSourceCandidate>, String> {
+    if !root_dir.is_dir() {
+        return Err(format!("所选目录不存在或不可访问: {}", root_dir.display()));
+    }
+    let canon_root = normalize_existing_path(root_dir);
+    let base_prefix = base_group
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string());
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, Option<String>)> = vec![(canon_root.clone(), None)];
+
+    while let Some((dir, top_group)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<fs::DirEntry> = entries.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if ft.is_dir() {
+                if is_ignored_discovery_dir(&name) {
+                    continue;
+                }
+                let next_group = top_group.clone().or_else(|| Some(name));
+                stack.push((path, next_group));
+            } else if ft.is_file() {
+                if is_ignored_discovery_file(&name) {
+                    continue;
+                }
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if size_bytes == 0 {
+                    continue;
+                }
+                let skipped_segment = is_secondary_ewf_segment(&path);
+                let rel_path = path
+                    .strip_prefix(&canon_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let group_name = match (&base_prefix, &top_group) {
+                    (Some(bp), Some(sub)) => format!("{bp}/{sub}"),
+                    (Some(bp), None) => bp.clone(),
+                    (None, Some(sub)) => sub.clone(),
+                    (None, None) => "根目录".to_string(),
+                };
+                let kind = if skipped_segment {
+                    EvidenceKind::DiskImage
+                } else {
+                    EvidenceKind::detect_from_path(&path)
+                };
+                out.push(DiscoveredSourceCandidate {
+                    path,
+                    rel_path,
+                    display_name: name,
+                    group_name,
+                    kind,
+                    size_bytes,
+                    skipped_segment,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.group_name
+            .cmp(&b.group_name)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    Ok(out)
+}
+
+fn build_registered_source_meta(
+    source_id: String,
+    evidence_path: &Path,
+    group_name: Option<&str>,
+    kind_override: Option<EvidenceKind>,
+    parent_source_id: Option<String>,
+    parent_file_id: Option<usize>,
+) -> Result<SourceEvidenceMeta, String> {
+    let canon = normalize_existing_path(evidence_path);
+    if !canon.exists() {
+        return Err(format!("原始证据路径不存在: {}", canon.display()));
+    }
+    let kind = kind_override.unwrap_or_else(|| EvidenceKind::detect_from_path(&canon));
+    let total_bytes = if canon.is_file() {
+        fs::metadata(&canon).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let display_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("evidence")
+        .to_string();
+    let group = group_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("默认分组")
+        .to_string();
+    let container_format = match kind {
+        EvidenceKind::LogicalArchive => {
+            if canon.is_dir() {
+                "Logical Directory".to_string()
+            } else {
+                "ZIP Logical Archive".to_string()
+            }
+        }
+        EvidenceKind::MemoryDump => "Memory Dump".to_string(),
+        EvidenceKind::StandaloneArtifact => "Standalone Artifact".to_string(),
+        EvidenceKind::CompositeDisk => "Composite Virtual Disk".to_string(),
+        EvidenceKind::DiskImage => {
+            let ext = canon
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if ext.is_empty() {
+                "Disk Image".to_string()
+            } else {
+                format!("Disk Image (.{ext})")
+            }
+        }
+    };
+    let now_utc = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    Ok(SourceEvidenceMeta {
+        source_id,
+        display_name,
+        group_name: group,
+        kind,
+        path: canon.to_string_lossy().replace('\\', "/"),
+        container_format,
+        total_bytes,
+        parts: if canon.is_file() {
+            vec![EvidencePart {
+                path: canon,
+                size: total_bytes,
+                sha256: "Pending".to_string(),
+            }]
+        } else {
+            Vec::new()
+        },
+        verification_error: None,
+        initial_sha256: "Pending".to_string(),
+        initial_md5: "Pending".to_string(),
+        verified_sha256: None,
+        verified_at_utc: None,
+        verify_passed: None,
+        expected_hash: None,
+        expected_hash_match: None,
+        parse_status: SourceParseStatus::Registered,
+        parse_tier: IngestTier::L0Registered,
+        parse_error: None,
+        parent_source_id,
+        parent_file_id,
+        timezone_offset_secs: None,
+        timezone_label: None,
+        active_dbr_sector: None,
+        dbr_override: false,
+        composite_config: None,
+        bitlocker_info: None,
+        added_at_utc: now_utc,
+        file_count: 0,
+        ioc_count: 0,
+    })
+}
+
+/// Registers a single evidence source into an existing case in O(1) time (`L0Registered`).
+pub fn register_source(
+    case_dir: &Path,
+    evidence_path: &Path,
+    group_name: Option<&str>,
+    kind_override: Option<EvidenceKind>,
+    parent_source_id: Option<String>,
+    parent_file_id: Option<usize>,
+) -> Result<(CaseMeta, SourceEvidenceMeta), String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    if let Err(err_msg) = check_physical_isolation(case_dir, evidence_path) {
+        let _ = append_log(
+            case_dir,
+            &meta.actor,
+            "ISOLATION_BLOCK",
+            &evidence_path.to_string_lossy().replace('\\', "/"),
+            AuditStatus::Blocked,
+        );
+        return Err(err_msg);
+    }
+    let canon_norm = normalize_existing_path(evidence_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Some(existing) = meta
+        .sources
+        .iter()
+        .find(|s| s.path.replace('\\', "/").eq_ignore_ascii_case(&canon_norm))
+    {
+        return Err(format!(
+            "该检材路径已登记在本案中 ({} · {})。",
+            existing.source_id, existing.display_name
+        ));
+    }
+
+    let source_id = meta.next_source_id();
+    let src_meta = build_registered_source_meta(
+        source_id,
+        evidence_path,
+        group_name,
+        kind_override,
+        parent_source_id,
+        parent_file_id,
+    )?;
+    meta.sources.push(src_meta.clone());
+    if meta.active_source_id.is_none() {
+        meta.active_source_id = Some(src_meta.source_id.clone());
+    }
+    meta.normalize_sources();
+
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    store.upsert_evidence_source(&src_meta, None)?;
+    store.save_published_meta(&meta)?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    append_log(
+        case_dir,
+        &meta.actor,
+        "SOURCE_REGISTER",
+        &format!(
+            "{} [{} / {}]: {}",
+            src_meta.source_id,
+            src_meta.group_name,
+            src_meta.kind.as_str(),
+            src_meta.path
+        ),
+        AuditStatus::Success,
+    )?;
+    Ok((meta, src_meta))
+}
+
+/// Registers an exported isolated copy under `case_dir/exports/` as a derived child evidence source
+/// bound to `parent_source_id` (and optional `parent_file_id`), recording provenance & a `DerivedFrom` edge.
+pub fn register_derived_source(
+    case_dir: &Path,
+    export_path: &Path,
+    parent_source_id: &str,
+    parent_file_id: Option<usize>,
+    group_name: Option<&str>,
+    kind_override: Option<EvidenceKind>,
+    display_name: Option<&str>,
+) -> Result<(CaseMeta, SourceEvidenceMeta), String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    let parent_sid = parent_source_id.trim();
+    if parent_sid.is_empty() {
+        return Err("衍生子检材注册失败：必须指定 parent_source_id。".to_string());
+    }
+    let parent_group = meta
+        .find_source(parent_sid)
+        .map(|s| s.group_name.clone())
+        .ok_or_else(|| format!("衍生子检材注册失败：未找到父检材 '{parent_sid}'。"))?;
+
+    let valid_path = match check_derived_export_isolation(case_dir, export_path, parent_sid) {
+        Ok(p) => p,
+        Err(err_msg) => {
+            let _ = append_log(
+                case_dir,
+                &meta.actor,
+                "ISOLATION_BLOCK",
+                &export_path.to_string_lossy().replace('\\', "/"),
+                AuditStatus::Blocked,
+            );
+            return Err(err_msg);
+        }
+    };
+
+    let canon_norm = valid_path.to_string_lossy().replace('\\', "/");
+    if let Some(existing) = meta
+        .sources
+        .iter()
+        .find(|s| s.path.replace('\\', "/").eq_ignore_ascii_case(&canon_norm))
+    {
+        return Err(format!(
+            "该导出副本路径已登记在本案中 ({} · {})。",
+            existing.source_id, existing.display_name
+        ));
+    }
+
+    let source_id = meta.next_source_id();
+    let eff_group = group_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if parent_group.trim().is_empty() {
+                None
+            } else {
+                Some(parent_group.as_str())
+            }
+        });
+    let mut src_meta = build_registered_source_meta(
+        source_id,
+        &valid_path,
+        eff_group,
+        kind_override,
+        Some(parent_sid.to_string()),
+        parent_file_id,
+    )?;
+    if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        src_meta.display_name = dn.to_string();
+    }
+
+    meta.sources.push(src_meta.clone());
+    if meta.active_source_id.is_none() {
+        meta.active_source_id = Some(src_meta.source_id.clone());
+    }
+    meta.normalize_sources();
+
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    store.upsert_evidence_source(&src_meta, None)?;
+    store.save_published_meta(&meta)?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    let from_node = format!("source:{}", src_meta.source_id);
+    let to_node = match parent_file_id {
+        Some(fid) => format!("file:{fid}"),
+        None => format!("source:{parent_sid}"),
+    };
+    let parent_detail = parent_file_id
+        .map(|fid| format!(" file#{fid}"))
+        .unwrap_or_default();
+    let rationale = format!(
+        "从父检材 {parent_sid}{parent_detail} 导出的隔离副本 '{}' 二次注册为子检材 {}",
+        src_meta.display_name, src_meta.source_id
+    );
+    store.insert_edge(&from_node, &to_node, CausalEdgeKind::DerivedFrom, &rationale)?;
+
+    append_log(
+        case_dir,
+        &meta.actor,
+        "SOURCE_REGISTER_DERIVED",
+        &format!(
+            "{} <- {}{} [{} / {}]: {}",
+            src_meta.source_id,
+            parent_sid,
+            parent_detail,
+            src_meta.group_name,
+            src_meta.kind.as_str(),
+            src_meta.path
+        ),
+        AuditStatus::Success,
+    )?;
+    Ok((meta, src_meta))
+}
+
+/// Batch-registers discovered directory candidates inside one atomic lock/transaction.
+pub fn register_sources_batch(
+    case_dir: &Path,
+    candidates: &[DiscoveredSourceCandidate],
+) -> Result<(CaseMeta, Vec<SourceEvidenceMeta>), String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    let mut registered = Vec::new();
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+
+    for cand in candidates {
+        if cand.skipped_segment {
+            continue;
+        }
+        if let Err(err_msg) = check_physical_isolation(case_dir, &cand.path) {
+            let _ = append_log(
+                case_dir,
+                &meta.actor,
+                "ISOLATION_BLOCK",
+                &cand.path.to_string_lossy().replace('\\', "/"),
+                AuditStatus::Blocked,
+            );
+            return Err(err_msg);
+        }
+        let canon_norm = normalize_existing_path(&cand.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta
+            .sources
+            .iter()
+            .any(|s| s.path.replace('\\', "/").eq_ignore_ascii_case(&canon_norm))
+        {
+            continue;
+        }
+        let source_id = meta.next_source_id();
+        let src_meta = build_registered_source_meta(
+            source_id,
+            &cand.path,
+            Some(&cand.group_name),
+            Some(cand.kind),
+            None,
+            None,
+        )?;
+        meta.sources.push(src_meta.clone());
+        store.upsert_evidence_source(&src_meta, None)?;
+        registered.push(src_meta);
+    }
+
+    if meta.active_source_id.is_none() {
+        meta.active_source_id = meta.sources.first().map(|s| s.source_id.clone());
+    }
+    meta.normalize_sources();
+    store.save_published_meta(&meta)?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    if !registered.is_empty() {
+        append_log(
+            case_dir,
+            &meta.actor,
+            "SOURCE_REGISTER_BATCH",
+            &format!("批量登记 {} 个异构检材", registered.len()),
+            AuditStatus::Success,
+        )?;
+    }
+
+    Ok((meta, registered))
+}
+
+/// Registers a virtual composite multi-disk array (JBOD / RAID0 / RAID5) into the case.
+pub fn register_composite_source(
+    case_dir: &Path,
+    display_name: &str,
+    group_name: Option<&str>,
+    mut config: CompositeDiskConfig,
+) -> Result<(CaseMeta, SourceEvidenceMeta), String> {
+    if config.member_paths.len() < 2 {
+        return Err("组合多盘/RAID 至少需要 2 个成员镜像。".to_string());
+    }
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+
+    let mut norm_paths = Vec::with_capacity(config.member_paths.len());
+    let mut total_bytes = 0u64;
+    let mut parts = Vec::with_capacity(config.member_paths.len());
+    for raw in &config.member_paths {
+        let p = Path::new(raw);
+        if let Err(err_msg) = check_physical_isolation(case_dir, p) {
+            let _ = append_log(
+                case_dir,
+                &meta.actor,
+                "ISOLATION_BLOCK",
+                raw,
+                AuditStatus::Blocked,
+            );
+            return Err(err_msg);
+        }
+        let canon = normalize_existing_path(p);
+        if !canon.is_file() {
+            return Err(format!("阵列成员镜像不存在: {}", canon.display()));
+        }
+        let sz = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(sz);
+        norm_paths.push(canon.to_string_lossy().replace('\\', "/"));
+        parts.push(EvidencePart {
+            path: canon,
+            size: sz,
+            sha256: "Pending".to_string(),
+        });
+    }
+    config.member_paths = norm_paths;
+
+    let source_id = meta.next_source_id();
+    let clean_name = if display_name.trim().is_empty() {
+        format!("Composite-{}", config.layout.display_label())
+    } else {
+        display_name.trim().to_string()
+    };
+    let group = group_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("默认分组")
+        .to_string();
+    let now_utc = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let primary_path = format!(
+        "composite://{}/{}",
+        config.layout.as_str(),
+        config.member_paths.join("+")
+    );
+    let src_meta = SourceEvidenceMeta {
+        source_id,
+        display_name: clean_name,
+        group_name: group,
+        kind: EvidenceKind::CompositeDisk,
+        path: primary_path,
+        container_format: config.layout.display_label().to_string(),
+        total_bytes,
+        parts,
+        verification_error: None,
+        initial_sha256: "Pending".to_string(),
+        initial_md5: "Pending".to_string(),
+        verified_sha256: None,
+        verified_at_utc: None,
+        verify_passed: None,
+        expected_hash: None,
+        expected_hash_match: None,
+        parse_status: SourceParseStatus::Registered,
+        parse_tier: IngestTier::L0Registered,
+        parse_error: None,
+        parent_source_id: None,
+        parent_file_id: None,
+        timezone_offset_secs: None,
+        timezone_label: None,
+        active_dbr_sector: None,
+        dbr_override: false,
+        composite_config: Some(config),
+        bitlocker_info: None,
+        added_at_utc: now_utc,
+        file_count: 0,
+        ioc_count: 0,
+    };
+
+    meta.sources.push(src_meta.clone());
+    if meta.active_source_id.is_none() {
+        meta.active_source_id = Some(src_meta.source_id.clone());
+    }
+    meta.normalize_sources();
+
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    store.upsert_evidence_source(&src_meta, None)?;
+    store.save_published_meta(&meta)?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    append_log(
+        case_dir,
+        &meta.actor,
+        "SOURCE_REGISTER_COMPOSITE",
+        &format!(
+            "{} [{}]: {}",
+            src_meta.source_id, src_meta.container_format, src_meta.display_name
+        ),
+        AuditStatus::Success,
+    )?;
+
+    Ok((meta, src_meta))
+}
+
+/// Removes a registered source and deletes only its indexed records from `case_index.db`.
+pub fn remove_source(case_dir: &Path, source_id: &str) -> Result<CaseMeta, String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    let idx = meta
+        .sources
+        .iter()
+        .position(|s| s.source_id.eq_ignore_ascii_case(source_id.trim()))
+        .ok_or_else(|| format!("未找到待移除检材 '{source_id}'。"))?;
+    let removed = meta.sources.remove(idx);
+    if meta.active_source_id.as_deref() == Some(removed.source_id.as_str()) {
+        meta.active_source_id = meta.sources.first().map(|s| s.source_id.clone());
+    }
+    meta.normalize_sources();
+
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    store.delete_source_data(&removed.source_id, &meta)?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    append_log(
+        case_dir,
+        &meta.actor,
+        "SOURCE_REMOVE",
+        &format!("{} ({})", removed.source_id, removed.path),
+        AuditStatus::Success,
+    )?;
+    Ok(meta)
+}
+
+/// Updates a single source's timezone override (in seconds) and shifts its persisted timeline events.
+pub fn set_source_timezone(
+    case_dir: &Path,
+    source_id: &str,
+    offset_secs: Option<i32>,
+) -> Result<CaseMeta, String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    let (prev_secs, canonical_sid) = {
+        let src = meta
+            .find_source_mut(source_id)
+            .ok_or_else(|| format!("未找到检材 '{source_id}'。"))?;
+        let prev = src.timezone_offset_secs;
+        src.timezone_offset_secs = offset_secs;
+        src.timezone_label = offset_secs.map(TimezoneConfig::format_offset_label);
+        (prev, src.source_id.clone())
+    };
+    meta.normalize_sources();
+
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    if let Some(src) = meta.find_source(&canonical_sid) {
+        store.upsert_evidence_source(src, None)?;
+    }
+    if let (Some(old_s), Some(new_s)) = (prev_secs, offset_secs) {
+        let delta = new_s - old_s;
+        if delta != 0 {
+            store.shift_source_timestamps(&canonical_sid, delta)?;
+        }
+    } else if prev_secs.is_none() {
+        if let Some(new_s) = offset_secs {
+            // Default prior assumption was UTC+08:00 (28800) if unspecified for FAT/ZIP
+            let delta = new_s - 28_800;
+            if delta != 0 {
+                store.shift_source_timestamps(&canonical_sid, delta)?;
+            }
+        }
+    }
+    store.save_published_meta(&meta)?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    append_log(
+        case_dir,
+        &meta.actor,
+        "SOURCE_TZ_UPDATE",
+        &format!(
+            "{} -> {}",
+            canonical_sid,
+            offset_secs
+                .map(TimezoneConfig::format_offset_label)
+                .unwrap_or_else(|| "自动检测".to_string())
+        ),
+        AuditStatus::Success,
+    )?;
+    Ok(meta)
+}
+
+/// Atomically updates one source entry in `CaseMeta` and persists to both SQLite and JSON mirror.
+pub fn update_case_source_entry(
+    case_dir: &Path,
+    source_id: &str,
+    edit: impl FnOnce(&mut SourceEvidenceMeta),
+) -> Result<CaseMeta, String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    let sid = {
+        let src = meta
+            .find_source_mut(source_id)
+            .ok_or_else(|| format!("未找到检材 '{source_id}'。"))?;
+        edit(src);
+        src.source_id.clone()
+    };
+    meta.normalize_sources();
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    if let Some(src) = meta.find_source(&sid) {
+        store.upsert_evidence_source(src, None)?;
+    }
+    store.save_published_meta(&meta)?;
+    write_meta_mirror(case_dir, &meta)?;
     Ok(meta)
 }
 
@@ -788,6 +1760,132 @@ pub fn check_physical_isolation_with_allow_roots(
     Ok(())
 }
 
+/// Checks whether `candidate` (absolute, or relative to `case_dir`) safely resolves strictly inside
+/// `case_dir/exports/` without symlinks/reparse points.
+pub fn is_path_inside_case_exports(case_dir: &Path, candidate: &Path) -> bool {
+    let raw = candidate.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_raw_windows_device_path(trimmed) || has_host_ads_or_invalid_colon(trimmed) {
+        return false;
+    }
+    let abs = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        case_dir.join(candidate)
+    };
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    let exports_dir = case_dir.join("exports");
+    let canon_exports = normalize_existing_path(&exports_dir);
+    let canon_ev = normalize_existing_path(&abs);
+    let exp_parts = path_components_normalized(&canon_exports);
+    let ev_parts = path_components_normalized(&canon_ev);
+    !exp_parts.is_empty()
+        && ev_parts.len() > exp_parts.len()
+        && ev_parts[..exp_parts.len()] == exp_parts[..]
+}
+
+/// Validates a derived exported copy strictly inside `case_dir/exports/` linked to `parent_source_id`.
+/// Keeps `check_physical_isolation` strict for external sources while allowing read-only child mounts
+/// of exported files (`case_dir/exports/...`).
+pub fn check_derived_export_isolation(
+    case_dir: &Path,
+    derived_path: &Path,
+    parent_source_id: &str,
+) -> Result<PathBuf, String> {
+    if parent_source_id.trim().is_empty() {
+        return Err("衍生子检材隔离校验失败：缺少 parent_source_id。".to_string());
+    }
+    let raw_str = derived_path.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err("物理隔离阻断：衍生子检材路径为空。".to_string());
+    }
+    if is_raw_windows_device_path(trimmed) {
+        return Err(format!(
+            "物理隔离阻断：禁止打开裸物理设备路径 ({})！",
+            derived_path.display()
+        ));
+    }
+    if has_host_ads_or_invalid_colon(trimmed) {
+        return Err(format!(
+            "物理隔离阻断：禁止加载含宿主机 NTFS ADS 流或非法冒号的路径 ({})！",
+            derived_path.display()
+        ));
+    }
+    let abs = if derived_path.is_absolute() {
+        derived_path.to_path_buf()
+    } else {
+        case_dir.join(derived_path)
+    };
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "物理隔离阻断：禁止通过符号链接加载衍生子检材 ({})！",
+                abs.display()
+            ));
+        }
+    }
+    let exports_dir = case_dir.join("exports");
+    let canon_exports = normalize_existing_path(&exports_dir);
+    let canon_ev = normalize_existing_path(&abs);
+    let ev_norm_str = canon_ev.to_string_lossy();
+    if is_raw_windows_device_path(&ev_norm_str) || has_host_ads_or_invalid_colon(&ev_norm_str) {
+        return Err(format!(
+            "物理隔离阻断：规范化路径 ({}) 存在非法设备或 ADS 冒号。",
+            canon_ev.display()
+        ));
+    }
+    let exp_parts = path_components_normalized(&canon_exports);
+    let ev_parts = path_components_normalized(&canon_ev);
+    if exp_parts.is_empty()
+        || ev_parts.len() <= exp_parts.len()
+        || ev_parts[..exp_parts.len()] != exp_parts[..]
+    {
+        return Err(format!(
+            "物理隔离阻断：衍生子检材 ({}) 必须严格位于当前案件导出隔离目录 ({}) 内！",
+            canon_ev.display(),
+            canon_exports.display()
+        ));
+    }
+    if !canon_ev.is_file() {
+        return Err(format!(
+            "衍生子检材目标不是有效文件或不存在: {}",
+            canon_ev.display()
+        ));
+    }
+    Ok(canon_ev)
+}
+
+/// Validates isolation for a registered `SourceEvidenceMeta` (supporting derived child exports under `case_dir/exports/`).
+pub fn check_source_isolation(case_dir: &Path, source: &SourceEvidenceMeta) -> Result<(), String> {
+    if source.kind == EvidenceKind::CompositeDisk {
+        if let Some(cfg) = source.composite_config.as_ref() {
+            for mp in &cfg.member_paths {
+                if !mp.trim().is_empty() {
+                    check_physical_isolation(case_dir, Path::new(mp))?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let trimmed = source.path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let ev_path = Path::new(trimmed);
+    if let Some(parent_sid) = source.parent_source_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if is_path_inside_case_exports(case_dir, ev_path) {
+            let _ = check_derived_export_isolation(case_dir, ev_path, parent_sid)?;
+            return Ok(());
+        }
+    }
+    check_physical_isolation(case_dir, ev_path)
+}
+
 /// 在内存中按时间范围与关键字过滤已扫描的案件列表（避免每次输入重复遍历磁盘与打开 SQLite）。
 pub fn filter_case_summaries(
     cases: &[CaseSummary],
@@ -885,6 +1983,12 @@ pub fn list_cases(
 
         let has_manifest =
             dir_path.join("case_index.db").is_file() || dir_path.join("manifest.json").is_file();
+        let source_count = meta.sources.len();
+        let ready_source_count = meta
+            .sources
+            .iter()
+            .filter(|s| s.parse_status.is_ready())
+            .count();
         list.push((
             meta.case_seq,
             CaseSummary {
@@ -894,8 +1998,10 @@ pub fn list_cases(
                 target_object: meta.target_object,
                 actor: meta.actor,
                 created_at_utc: meta.created_at_utc,
-                is_fixed: meta.source_image.is_some(),
+                is_fixed: meta.source_image.is_some() || !meta.sources.is_empty(),
                 has_manifest,
+                source_count,
+                ready_source_count,
             },
         ));
     }

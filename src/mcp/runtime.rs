@@ -563,6 +563,35 @@ fn localize_tool_catalog_zh(name: &str) -> Option<(&'static str, &'static str)> 
             "转换证据容器或分区为 RAW (.dd)",
             "将 E01/VHD/VHDX 全盘或指定分区流式只读还原为标准 .dd 原始镜像（需人工批准）。",
         )),
+        // 多源异构证据池与跨源关联
+        "seatool_list_sources" => Some((
+            "列出案件多源异构检材清单",
+            "分页列出案件证据池中的全部磁盘、复合磁盘、逻辑备份包、内存转储与独立工件（支持按分组/类型过滤）。",
+        )),
+        "seatool_get_source_detail" => Some((
+            "获取单个检材详情与卷摘要",
+            "返回指定 source_id 检材的只读元数据、时区校准、容器格式、解析层级、哈希状态与卷结构摘要。",
+        )),
+        "seatool_correlate_iocs" => Some((
+            "跨源关联共享敏感线索 (IOC)",
+            "跨多个检材（与主体分组）关联同一 IP/邮箱/URL/域名等 IOC 碰撞命中，支撑同伙与通联研判。",
+        )),
+        "seatool_correlate_hashes" => Some((
+            "跨源关联相同 SHA-256 文件碰撞",
+            "跨多个异构检材检索具有完全相同 SHA-256 指纹的文件样本，定位跨设备传播的载荷或共享文件。",
+        )),
+        "seatool_create_case" => Some((
+            "创建独立取证案件目录",
+            "在工作区下创建新的物理隔离案件目录，初始化 case_meta.json 与防篡改审计链。",
+        )),
+        "seatool_ingest_source" => Some((
+            "执行已登记检材只读分级入库",
+            "将 L0 已登记检材按 L1/L2/L3 深度只读解析并原子发布到 case_index.db（支持按需升级）。",
+        )),
+        "seatool_register_evidence_source" => Some((
+            "向案件证据池注册新只读检材",
+            "经人工确认后执行物理隔离检查并将新外部检材注册进案件证据池（严格只读，不修改源介质）。",
+        )),
         _ => None,
     }
 }
@@ -717,7 +746,7 @@ pub fn build_stdio_bridge_config_json(bridge_exe: &Path, port: u16, token: &str)
     serde_json::to_string_pretty(&cfg).unwrap_or_default()
 }
 
-/// Builds a compact catalog summary of all 30 tools, 12 resources (1 static + 11 templates), and 4 forensic prompts.
+/// Builds a compact catalog summary of all 35 tools, 16 resources (1 static + 15 templates), and 5 forensic prompts.
 pub fn build_tool_catalog_summary() -> String {
     let mut lines = Vec::new();
     let tools = tool_definitions();
@@ -1021,7 +1050,7 @@ mod tests {
         assert_eq!(mgr.bound_port(), Some(addr.port()));
 
         let res1 = run_loopback_self_check(addr.port(), &tok, None).unwrap();
-        assert!(res1.contains("30 个取证工具就绪"));
+        assert!(res1.contains("37 个取证工具就绪"));
         assert!(res1.contains("0 个案件"));
 
         // Dynamic workspace + active case switch
@@ -1054,7 +1083,7 @@ mod tests {
     #[test]
     fn structured_tool_catalog_covers_all_phases_permissions_and_sample_args() {
         let catalog = build_structured_tool_catalog(Some("002-DiskCase"));
-        assert_eq!(catalog.len(), 30);
+        assert_eq!(catalog.len(), 37);
 
         let mut phase_seen = [false; 5];
         let mut saw_readonly = false;
@@ -1116,7 +1145,7 @@ mod tests {
                 e.title.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
                     && e.description.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
             }),
-            "all 30 catalog tools must expose Chinese title and description"
+            "all 35 catalog tools must expose Chinese title and description"
         );
     }
 

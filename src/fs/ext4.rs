@@ -6,8 +6,8 @@
 //! - Directory `rec_len` slack recovery with deleted-block reallocation protection
 
 use crate::fs::{
-    coalesce_extent_runs, format_status_label, inspect_runs_streaming, split_ext_and_parent,
-    u16_le, u32_le, unix_ns_to_utc,
+    coalesce_extent_runs, format_status_label, inspect_runs_streaming_for_path,
+    split_ext_and_parent, u16_le, u32_le, unix_ns_to_utc,
 };
 use crate::types::{
     encode_extents, DiskAllocationMap, EvidenceTag, ForensicFileEntry, VirtualBlockDevice,
@@ -36,12 +36,15 @@ pub struct Ext4Superblock {
     pub desc_size: usize,
     pub incompat_flags: u32,
     pub volume_name: String,
+    pub fs_uuid: String,
 }
 
 #[derive(Debug, Clone)]
 struct BlockGroupDesc {
     block_bitmap: u64,
     inode_table: u64,
+    free_inodes_count: u32,
+    used_dirs_count: u32,
 }
 
 /// Probes `part_start_sector` (in 512B LBAs) for a valid EXT4/EXT3/EXT2 superblock (`0xEF53`).
@@ -98,6 +101,11 @@ pub fn probe_ext4_superblock(
     let raw_name = &sb[0x78..0x88];
     let nul_pos = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
     let volume_name = String::from_utf8_lossy(&raw_name[..nul_pos]).trim().to_string();
+    let u = &sb[0x68..0x78];
+    let fs_uuid = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+    );
 
     Some(Ext4Superblock {
         part_start_sector,
@@ -112,6 +120,7 @@ pub fn probe_ext4_superblock(
         desc_size,
         incompat_flags,
         volume_name,
+        fs_uuid,
     })
 }
 
@@ -136,17 +145,23 @@ fn read_block_groups(
     for chunk in raw.chunks_exact(sb.desc_size) {
         let bb_lo = u32_le(&chunk[0..4]) as u64;
         let it_lo = u32_le(&chunk[8..12]) as u64;
-        let (bb_hi, it_hi) = if is_64 {
+        let fi_lo = u16_le(&chunk[0x0E..0x10]) as u32;
+        let ud_lo = u16_le(&chunk[0x10..0x12]) as u32;
+        let (bb_hi, it_hi, fi_hi, ud_hi) = if is_64 {
             (
                 u32_le(&chunk[0x20..0x24]) as u64,
                 u32_le(&chunk[0x28..0x2C]) as u64,
+                u16_le(&chunk[0x2E..0x30]) as u32,
+                u16_le(&chunk[0x30..0x32]) as u32,
             )
         } else {
-            (0, 0)
+            (0, 0, 0, 0)
         };
         groups.push(BlockGroupDesc {
             block_bitmap: bb_lo | (bb_hi << 32),
             inode_table: it_lo | (it_hi << 32),
+            free_inodes_count: fi_lo | (fi_hi << 16),
+            used_dirs_count: ud_lo | (ud_hi << 16),
         });
     }
     Ok(groups)
@@ -405,7 +420,7 @@ fn inode_block_extents(
         return Ok(out);
     }
 
-    // Legacy direct blocks (0..12) + single-indirect (12)
+    // Legacy direct blocks (0..12) + single-indirect (12) + double-indirect (13)
     for i in 0..12 {
         let blk = u32_le(&inode.i_block[i * 4..(i + 1) * 4]) as u64;
         if blk != 0 && blk < sb.blocks_count {
@@ -416,18 +431,57 @@ fn inode_block_extents(
             });
         }
     }
+    let ptrs_per_block = (sb.block_size / 4).max(1);
+    let max_logical_blocks = ((inode.size.saturating_add(sb.block_size - 1)) / sb.block_size)
+        .max(12)
+        .min(1_048_576);
     let ind_blk = u32_le(&inode.i_block[48..52]) as u64;
     if ind_blk != 0 && ind_blk < sb.blocks_count {
         let mut buf = vec![0u8; sb.block_size as usize];
         let n = dev.read_at(sb.part_base_byte + ind_blk * sb.block_size, &mut buf)?;
         for (idx, chunk) in buf[..n].chunks_exact(4).enumerate() {
+            let lblk = 12 + idx as u64;
+            if lblk >= max_logical_blocks {
+                break;
+            }
             let blk = u32_le(chunk) as u64;
             if blk != 0 && blk < sb.blocks_count {
                 out.push(BlockExtent {
-                    logical_block: 12 + idx as u64,
+                    logical_block: lblk,
                     phys_block: Some(blk),
                     block_count: 1,
                 });
+            }
+        }
+    }
+    let dind_blk = u32_le(&inode.i_block[52..56]) as u64;
+    if dind_blk != 0 && dind_blk < sb.blocks_count && max_logical_blocks > 12 + ptrs_per_block {
+        let mut l1_buf = vec![0u8; sb.block_size as usize];
+        let mut l2_buf = vec![0u8; sb.block_size as usize];
+        let n1 = dev.read_at(sb.part_base_byte + dind_blk * sb.block_size, &mut l1_buf)?;
+        for (i1, c1) in l1_buf[..n1].chunks_exact(4).enumerate() {
+            let base_lblk = 12 + ptrs_per_block + (i1 as u64) * ptrs_per_block;
+            if base_lblk >= max_logical_blocks {
+                break;
+            }
+            let sub_blk = u32_le(c1) as u64;
+            if sub_blk == 0 || sub_blk >= sb.blocks_count {
+                continue;
+            }
+            let n2 = dev.read_at(sb.part_base_byte + sub_blk * sb.block_size, &mut l2_buf)?;
+            for (i2, c2) in l2_buf[..n2].chunks_exact(4).enumerate() {
+                let lblk = base_lblk + i2 as u64;
+                if lblk >= max_logical_blocks {
+                    break;
+                }
+                let blk = u32_le(c2) as u64;
+                if blk != 0 && blk < sb.blocks_count {
+                    out.push(BlockExtent {
+                        logical_block: lblk,
+                        phys_block: Some(blk),
+                        block_count: 1,
+                    });
+                }
             }
         }
     }
@@ -546,7 +600,12 @@ fn parse_ext4_dir_block(block: &[u8], inodes_count: u32) -> Vec<Ext4DirEntry> {
     let mut pos = 0usize;
     while pos + 8 <= block.len() {
         let ino = u32_le(&block[pos..pos + 4]);
-        let rec_len = u16_le(&block[pos + 4..pos + 6]) as usize;
+        let raw_rec_len = u16_le(&block[pos + 4..pos + 6]);
+        let rec_len = if raw_rec_len == 0xFFFF && block.len() >= 65536 {
+            65536usize
+        } else {
+            raw_rec_len as usize
+        };
         let name_len = block[pos + 6] as usize;
         let ftype = block[pos + 7];
         if rec_len < 8 || (rec_len % 4) != 0 || pos + rec_len > block.len() {
@@ -620,12 +679,33 @@ pub fn scan_ext4_volume_full(
 
     let mut discovered: Vec<(Ext4DirEntry, String, ParsedInode, bool)> = Vec::new();
     let mut seen_entries: HashSet<(u32, String, bool)> = HashSet::new();
+    let mut unreadable_dirs: Vec<String> = Vec::new();
+    let mut unreadable_dir_count: usize = 0;
 
     while let Some((dir_ino, dir_path, parent_hidden)) = dir_queue.pop_front() {
         let Some(dir_inode) = read_inode(dev, &sb, &groups, dir_ino)? else {
+            unreadable_dir_count += 1;
             continue;
         };
         if (dir_inode.mode & 0xF000) != 0x4000 {
+            unreadable_dir_count += 1;
+            if unreadable_dirs.len() < 8 {
+                let g_idx =
+                    ((dir_ino.saturating_sub(1)) as u64 / sb.inodes_per_group as u64) as usize;
+                let desc = if let Some(gd) = groups.get(g_idx) {
+                    let it_off = sb.part_base_byte + gd.inode_table * sb.block_size;
+                    let used_inos = sb.inodes_per_group.saturating_sub(gd.free_inodes_count);
+                    format!(
+                        "{dir_path} (ino #{dir_ino}, group {g_idx}, it_off=0x{it_off:X}/{:.2} GiB, mode=0o{:o}, BGDT used_inodes={used_inos}/used_dirs={})",
+                        (it_off as f64) / (1024.0 * 1024.0 * 1024.0),
+                        dir_inode.mode,
+                        gd.used_dirs_count
+                    )
+                } else {
+                    format!("{dir_path} (ino #{dir_ino}, mode=0o{:o})", dir_inode.mode)
+                };
+                unreadable_dirs.push(desc);
+            }
             continue;
         }
         let exts = inode_block_extents(dev, &sb, &dir_inode)?;
@@ -665,6 +745,7 @@ pub fn scan_ext4_volume_full(
         }
     }
 
+    let fast_metadata_only = skip_hash_above_bytes == Some(0);
     let mut entries = Vec::with_capacity(discovered.len());
     for (idx, (de, full_path, inode, is_hidden)) in discovered.into_iter().enumerate() {
         let is_deleted = de.is_deleted_slack || inode.links_count == 0 || inode.dtime != 0;
@@ -683,8 +764,19 @@ pub fn scan_ext4_volume_full(
             }
         }
 
-        let inspect =
-            inspect_runs_streaming(dev, &runs, inode.size, &extension, skip_hash_above_bytes)?;
+        let inspect = if fast_metadata_only {
+            crate::fs::metadata_only_inspect(dev, inode.size, &extension)?
+        } else {
+            inspect_runs_streaming_for_path(
+                dev,
+                &runs,
+                inode.size,
+                &extension,
+                &full_path,
+                is_deleted,
+                skip_hash_above_bytes,
+            )?
+        };
 
         let (recoverability_state, integrity_pct) = if !is_deleted || inode.size == 0 {
             ("Intact".to_string(), 100u8)
@@ -716,6 +808,7 @@ pub fn scan_ext4_volume_full(
 
         entries.push(ForensicFileEntry {
             id: idx + 1,
+            source_id: String::new(),
             path: full_path,
             parent_dir,
             name: disp_name,
@@ -765,6 +858,15 @@ pub fn scan_ext4_volume_full(
     let mut notes = Vec::new();
     if !sb.volume_name.is_empty() {
         notes.push(format!("EXT4 卷标: {}", sb.volume_name));
+    }
+    if !sb.fs_uuid.is_empty() && sb.fs_uuid != "00000000-0000-0000-0000-000000000000" {
+        notes.push(format!("EXT4 UUID: {}", sb.fs_uuid));
+    }
+    if unreadable_dir_count > 0 {
+        notes.push(format!(
+            "EXT4 检出 {unreadable_dir_count} 个活跃目录指向全零/无效 Inode（可能存在镜像截断、稀疏空洞或区域擦除）: {}",
+            unreadable_dirs.join("; ")
+        ));
     }
     Ok((entries, alloc_map, notes))
 }
@@ -923,5 +1025,127 @@ mod tests {
         assert_eq!(ghost.recoverability_state, "Intact");
         assert!(ghost.strings_preview.contains("ext4_slack_hit"));
         crate::assert_pure_volume_import(&dev.data, "EXT4", 2);
+    }
+
+    #[test]
+    fn ext4_reports_zeroed_active_directory_inode_diagnostics() {
+        let bs = 4096usize;
+        let mut disk = vec![0u8; 64 * bs];
+
+        let sb = &mut disk[1024..2048];
+        sb[0x00..0x04].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        sb[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x28..0x2C].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes());
+        sb[0x58..0x5A].copy_from_slice(&256u16.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&(0x0040u32 | 0x0002u32).to_le_bytes());
+
+        let bgdt = &mut disk[bs..bs + 32];
+        bgdt[0..4].copy_from_slice(&2u32.to_le_bytes());
+        bgdt[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bgdt[8..12].copy_from_slice(&4u32.to_le_bytes());
+        bgdt[0x0E..0x10].copy_from_slice(&44u16.to_le_bytes()); // free_inodes=44 => used_inodes=20
+        bgdt[0x10..0x12].copy_from_slice(&5u16.to_le_bytes()); // used_dirs=5
+
+        let inode_off = |ino: usize| 4 * bs + (ino - 1) * 256;
+        {
+            let i2 = &mut disk[inode_off(2)..inode_off(2) + 256];
+            i2[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+            i2[4..8].copy_from_slice(&(bs as u32).to_le_bytes());
+            i2[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+            i2[0x20..0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            write_extent_leaf(&mut i2[0x28..0x64], 0, 10, 1);
+        }
+
+        // Root dir entry pointing to ino #15 ("etc", file_type=2 dir), whose inode stays all-zero!
+        let dir = &mut disk[10 * bs..11 * bs];
+        dir[0..4].copy_from_slice(&15u32.to_le_bytes());
+        dir[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+        dir[6] = 3;
+        dir[7] = 2; // directory
+        dir[8..11].copy_from_slice(b"etc");
+
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+
+        let (files, _, notes) = scan_ext4_volume_full(&dev, 0, 0, None).unwrap();
+        assert!(files.is_empty());
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("/etc") && n.contains("ino #15") && n.contains("used_inodes=20/used_dirs=5")),
+            "expected zeroed active dir diagnostic note, got {notes:?}"
+        );
+    }
+
+    #[test]
+    fn ext4_fast_metadata_only_skips_payload_reads() {
+        let bs = 4096usize;
+        let mut disk = vec![0u8; 64 * bs];
+        let sb = &mut disk[1024..2048];
+        sb[0x00..0x04].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        sb[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x28..0x2C].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes());
+        sb[0x58..0x5A].copy_from_slice(&256u16.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&(0x0040u32 | 0x0002u32).to_le_bytes());
+
+        let bgdt = &mut disk[bs..bs + 32];
+        bgdt[0..4].copy_from_slice(&2u32.to_le_bytes());
+        bgdt[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bgdt[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let inode_off = |ino: usize| 4 * bs + (ino - 1) * 256;
+        {
+            let i2 = &mut disk[inode_off(2)..inode_off(2) + 256];
+            i2[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+            i2[4..8].copy_from_slice(&(bs as u32).to_le_bytes());
+            i2[0x1A..0x1C].copy_from_slice(&2u16.to_le_bytes());
+            i2[0x20..0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            write_extent_leaf(&mut i2[0x28..0x64], 0, 10, 1);
+        }
+        let payload = b"SECRET_PAYLOAD_SHOULD_NOT_BE_PREINDEXED_IN_L1";
+        disk[11 * bs..11 * bs + payload.len()].copy_from_slice(payload);
+        {
+            let i12 = &mut disk[inode_off(12)..inode_off(12) + 256];
+            i12[0..2].copy_from_slice(&0x8000u16.to_le_bytes());
+            i12[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            i12[0x1A..0x1C].copy_from_slice(&1u16.to_le_bytes());
+            i12[0x20..0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            write_extent_leaf(&mut i12[0x28..0x64], 0, 11, 1);
+        }
+        let dir = &mut disk[10 * bs..11 * bs];
+        dir[0..4].copy_from_slice(&12u32.to_le_bytes());
+        dir[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+        dir[6] = 8;
+        dir[7] = 1;
+        dir[8..16].copy_from_slice(b"note.txt");
+
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+        let (files, _, _) = scan_ext4_volume_full(&dev, 0, 0, Some(0)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].header_magic_desc.starts_with("待按需解析"));
+        assert!(files[0].searchable_text.is_empty());
+        assert_eq!(files[0].sha256, "Pending");
     }
 }

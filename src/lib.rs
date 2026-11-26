@@ -9,6 +9,7 @@ pub mod fs;
 pub mod fs_scanner;
 pub mod hasher;
 pub mod hot_index;
+pub mod ingest_queue;
 pub mod mcp;
 pub mod md_reporter;
 pub mod parsers;
@@ -20,13 +21,20 @@ pub mod strings_ioc;
 pub mod timeline;
 pub mod types;
 
+pub use crate::block_dev::{read_source_entry_window, DevicePool};
 pub use crate::fs::{
     classify_magic_category, compute_entry_md5_streaming, inspect_entry_on_demand, MagicCategory,
 };
+pub use crate::ingest_queue::{
+    ingest_source_tiered, IngestJobState, IngestQueueEvent, IngestQueueManager,
+    IngestQueueSnapshot, SourceIngestOptions, SourceIngestSummary,
+};
+pub use crate::md_reporter::ReportScope;
 pub use crate::strings_ioc::TextEncoding;
 pub use crate::types::{
-    FindingCategory, FindingCounts, FindingRecord, FindingStatus,
-    ERR_EVIDENCE_HALLUCINATION_BLOCKED,
+    CompositeDiskConfig, CompositeLayout, EvidenceKind, FindingCategory, FindingCounts,
+    FindingRecord, FindingStatus, IngestTier, SourceParseStatus,
+    ERR_EVIDENCE_HALLUCINATION_BLOCKED, ERR_SOURCE_NOT_FOUND,
 };
 
 use crate::audit_logger::{append_log, AuditStatus};
@@ -55,7 +63,8 @@ use crate::pipeline::{run_single_pass_pipeline_cancellable, ChunkFrame, Pipeline
 use crate::rules_engine::RulesEngine;
 use crate::sector_probe::probe_volume_with_candidates;
 use crate::strings_ioc::{
-    extract_ioc_clues, extract_searchable_text, is_noise_namespace_url,
+    extract_ioc_clues, extract_searchable_text, extract_searchable_text_deep,
+    is_noise_namespace_url,
 };
 use crate::timeline::{
     build_super_timeline, detect_timeline_bursts, parse_timestamp_utc_millis,
@@ -77,8 +86,8 @@ const CACHE_PAGE_SIZE: usize = 4096;
 const MAX_CACHED_NONZERO_PAGES: usize = 8192; // 32 MiB bounded cap
 const MAX_RAW_STREAM_IOCS: usize = 50_000;
 const MAX_DEEP_INSPECT_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const LARGE_DISK_HASH_DEFER_THRESHOLD: u64 = 2 * 1024 * 1024 * 1024;
-const LARGE_FILE_HASH_DEFER_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const LARGE_DISK_HASH_DEFER_THRESHOLD: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const LARGE_FILE_HASH_DEFER_BYTES: u64 = 128 * 1024 * 1024;
 
 pub const UI_PAGE_ROWS: usize = 128;
 pub const UI_PAGE_LRU_CAP: usize = 24;
@@ -408,7 +417,7 @@ fn merge_ioc_clue(clues: &mut Vec<IocClue>, category: String, value: String) {
     }
 }
 
-fn has_fat_or_exfat_files(files: &[ForensicFileEntry]) -> bool {
+pub(crate) fn has_fat_or_exfat_files(files: &[ForensicFileEntry]) -> bool {
     files.iter().any(|f| {
         let upper = f.fs_kind.to_ascii_uppercase();
         upper.starts_with("FAT") || upper == "EXFAT"
@@ -427,7 +436,7 @@ fn is_priority_evtx_name(lower_name: &str) -> bool {
     )
 }
 
-fn build_prioritized_super_timeline(
+pub(crate) fn build_prioritized_super_timeline(
     files: &[ForensicFileEntry],
     extra_timeline: &[TimelineEvent],
     tz: &TimezoneConfig,
@@ -468,7 +477,19 @@ fn build_prioritized_super_timeline(
     build_super_timeline(&subset, extra_timeline, tz)
 }
 
-fn inspect_os_artifacts(
+fn path_matches_os_root(lower_path: &str, prefix: &str) -> bool {
+    if lower_path.starts_with(prefix) {
+        return true;
+    }
+    if let Some(rest) = lower_path.strip_prefix('/') {
+        if let Some(slash) = rest.find('/') {
+            return rest[slash..].starts_with(prefix);
+        }
+    }
+    false
+}
+
+pub(crate) fn inspect_os_artifacts(
     dev: &dyn VirtualBlockDevice,
     files: &[ForensicFileEntry],
 ) -> (
@@ -504,14 +525,16 @@ fn inspect_os_artifacts(
         );
         let is_evtx_name = entry.extension == "evtx";
 
-        if (lower_path.starts_with("/users/") || lower_path.starts_with("/home/"))
+        if (path_matches_os_root(&lower_path, "/users/")
+            || path_matches_os_root(&lower_path, "/home/"))
             && (lower_name == "history" || lower_name == "places.sqlite")
             && entry.size >= 1024
         {
             browser_sqlite_candidates.push(idx);
             continue;
         }
-        if (lower_path.starts_with("/users/") || lower_path.starts_with("/home/"))
+        if (path_matches_os_root(&lower_path, "/users/")
+            || path_matches_os_root(&lower_path, "/home/"))
             && lower_name == "bookmarks"
         {
             browser_bookmark_candidates.push(idx);
@@ -546,6 +569,7 @@ fn inspect_os_artifacts(
                 if let Some(tz) = summary.detected_timezone {
                     artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "WindowsHost".to_string(),
                         subject: format!("{}:TimeZone", entry.name),
@@ -561,6 +585,7 @@ fn inspect_os_artifacts(
                 for usb in summary.usbstor_devices {
                     artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "WindowsUsb".to_string(),
                         subject: format!("{} / {}", usb.device_class, usb.friendly_name),
@@ -577,6 +602,7 @@ fn inspect_os_artifacts(
                 for acct in summary.sam_accounts {
                     artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "WindowsUser".to_string(),
                         subject: acct.username,
@@ -593,6 +619,7 @@ fn inspect_os_artifacts(
                 for ua in summary.userassist_entries {
                     artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "UserAssist".to_string(),
                         subject: ua.decoded_name,
@@ -827,7 +854,20 @@ fn is_container_candidate(entry: &ForensicFileEntry) -> bool {
         || entry.header_hex_16.starts_with("50 4B 03 04")
         || matches!(
             entry.extension.as_str(),
-            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "tmp"
+            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "zip" | "apk" | "jar" | "ipa"
+                | "tmp"
+        )
+}
+
+fn is_structured_binary_candidate(entry: &ForensicFileEntry) -> bool {
+    entry.header_hex_16.starts_with("53 51 4C 69")
+        || entry.header_hex_16.starts_with("4D 5A")
+        || entry.header_hex_16.starts_with("D4 C3 B2 A1")
+        || entry.header_hex_16.starts_with("A1 B2 C3 D4")
+        || entry.name.eq_ignore_ascii_case("db")
+        || matches!(
+            entry.extension.as_str(),
+            "sqlite" | "sqlite3" | "db" | "db3" | "bbolt" | "bolt" | "exe" | "dll" | "sys" | "pcap" | "cap" | "bin"
         )
 }
 
@@ -840,66 +880,93 @@ pub fn is_placeholder_preview(s: &str) -> bool {
 }
 
 /// Resolves human-readable extracted text for `entry` (`searchable_text` -> live container/text
-/// extraction from block device -> clean `strings_preview`), suppressing placeholder strings.
-pub fn resolve_entry_extracted_text(
+/// extraction from block device or `preloaded_bytes` -> clean `strings_preview`), suppressing placeholder strings.
+pub fn resolve_entry_extracted_text_with_bytes(
     dev: Option<&dyn VirtualBlockDevice>,
     entry: &ForensicFileEntry,
+    preloaded_bytes: Option<&[u8]>,
 ) -> (String, bool) {
-    if !entry.searchable_text.trim().is_empty() && !is_placeholder_preview(&entry.searchable_text) {
+    let is_container_ext = is_container_candidate(entry);
+    let is_structured_bin = is_structured_binary_candidate(entry);
+    if !is_container_ext
+        && !is_structured_bin
+        && !entry.searchable_text.trim().is_empty()
+        && !is_placeholder_preview(&entry.searchable_text)
+    {
         return (entry.searchable_text.clone(), true);
     }
 
-    let can_read = entry.size > 0
+    let can_read_dev = entry.size > 0
         && entry.size <= MAX_DEEP_INSPECT_FILE_BYTES
         && !entry.extent_blob.is_empty()
         && entry.recoverability_state != "IndexSlack"
         && entry.recoverability_state != "Overwritten";
-    let is_container_ext = is_container_candidate(entry);
-    if can_read && (is_container_ext || !is_compressed_media_or_binary(entry)) {
-        if let Some(d) = dev {
-            if let Ok(bytes) = read_entry_bytes_via_device(d, entry, 0, entry.size as usize) {
-                if is_container_ext {
-                    if let Ok(res) = scan_container_bytes(
-                        &bytes,
-                        &entry.name,
-                        &ZipBombLimits::default(),
-                        None,
-                    ) {
-                        let mut text = res.extracted_text;
-                        if !res.metadata.is_empty() {
-                            let meta_summary = res
-                                .metadata
-                                .iter()
-                                .map(|(k, v)| format!("{k}: {v}"))
-                                .collect::<Vec<_>>()
-                                .join(" | ");
-                            if !meta_summary.is_empty() {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(&meta_summary);
-                            }
+    let owned_bytes = if preloaded_bytes.is_none()
+        && can_read_dev
+        && (is_container_ext || is_structured_bin || !is_compressed_media_or_binary(entry))
+    {
+        dev.and_then(|d| read_entry_bytes_via_device(d, entry, 0, entry.size as usize).ok())
+    } else {
+        None
+    };
+
+    if let Some(bytes) = preloaded_bytes.or(owned_bytes.as_deref()) {
+        if is_container_ext {
+            if let Ok(res) =
+                scan_container_bytes(bytes, &entry.name, &ZipBombLimits::default(), None)
+            {
+                let mut text = res.extracted_text;
+                if !res.metadata.is_empty() {
+                    let meta_summary = res
+                        .metadata
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    if !meta_summary.is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
                         }
-                        if !text.trim().is_empty() {
-                            return (text, true);
-                        }
+                        text.push_str(&meta_summary);
                     }
                 }
-                let text = extract_searchable_text(&bytes);
-                if !text.trim().is_empty() && !is_placeholder_preview(&text) {
+                if !text.trim().is_empty() {
                     return (text, true);
                 }
             }
         }
+        if let Some(structured) =
+            crate::parsers::binary_inspect::try_extract_structured_binary(bytes, &entry.name)
+        {
+            if !structured.trim().is_empty() {
+                return (structured, true);
+            }
+        }
+        let text = extract_searchable_text_deep(bytes, MAX_DEEP_INSPECT_FILE_BYTES as usize, 1024 * 1024);
+        if !text.trim().is_empty() && !is_placeholder_preview(&text) {
+            return (text, true);
+        }
     }
 
+    if !entry.searchable_text.trim().is_empty() && !is_placeholder_preview(&entry.searchable_text) {
+        return (entry.searchable_text.clone(), true);
+    }
     if !entry.strings_preview.trim().is_empty() && !is_placeholder_preview(&entry.strings_preview) {
         return (entry.strings_preview.clone(), true);
     }
     (String::new(), false)
 }
 
-fn enrich_documents_and_collect_iocs(
+/// Resolves human-readable extracted text for `entry` (`searchable_text` -> live container/text
+/// extraction from block device -> clean `strings_preview`), suppressing placeholder strings.
+pub fn resolve_entry_extracted_text(
+    dev: Option<&dyn VirtualBlockDevice>,
+    entry: &ForensicFileEntry,
+) -> (String, bool) {
+    resolve_entry_extracted_text_with_bytes(dev, entry, None)
+}
+
+pub(crate) fn enrich_documents_and_collect_iocs(
     dev: &dyn VirtualBlockDevice,
     files: &mut [ForensicFileEntry],
     rules_engine: &RulesEngine,
@@ -1094,6 +1161,7 @@ fn enrich_documents_and_collect_iocs(
                     .unwrap_or(0);
                 all_iocs.push(IocHitRecord {
                     id: 0,
+                    source_id: String::new(),
                     file_id: Some(entry.id),
                     category: clue.category.clone(),
                     value: clue.value.clone(),
@@ -1136,13 +1204,14 @@ fn enrich_documents_and_collect_iocs(
     all_iocs
 }
 
-fn collect_exif_timeline_events(files: &[ForensicFileEntry]) -> Vec<TimelineEvent> {
+pub(crate) fn collect_exif_timeline_events(files: &[ForensicFileEntry]) -> Vec<TimelineEvent> {
     let mut out = Vec::new();
     for entry in files {
         if let Some(gps) = &entry.exif_gps {
             if let Some(ms) = parse_timestamp_utc_millis(&entry.mtime_utc) {
                 out.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: entry.mtime_utc.clone(),
                     epoch_millis: ms,
                     source: TimelineSource::ExifMetadata,
@@ -1161,7 +1230,7 @@ fn collect_exif_timeline_events(files: &[ForensicFileEntry]) -> Vec<TimelineEven
     out
 }
 
-fn append_volume_analysis_notes(
+pub(crate) fn append_volume_analysis_notes(
     volume: &mut VolumeAnalysis,
     tz: &TimezoneConfig,
     carved_count: usize,
@@ -1201,7 +1270,7 @@ fn append_volume_analysis_notes(
     }
 }
 
-fn collect_fast_mode_user_iocs(
+pub(crate) fn collect_fast_mode_user_iocs(
     dev: &dyn VirtualBlockDevice,
     files: &mut [ForensicFileEntry],
     rules_engine: &RulesEngine,
@@ -1222,12 +1291,24 @@ fn collect_fast_mode_user_iocs(
         let lower_name = entry.name.to_ascii_lowercase();
         let lower_path = entry.path.to_ascii_lowercase();
         let is_zone_ads = entry.is_ads && lower_name.ends_with(":zone.identifier");
-        let is_user_or_recycle =
-            lower_path.starts_with("/users/") || lower_path.contains("/$recycle.bin/");
+        let is_user_or_recycle = path_matches_os_root(&lower_path, "/users/")
+            || lower_path.contains("/$recycle.bin/")
+            || path_matches_os_root(&lower_path, "/home/")
+            || path_matches_os_root(&lower_path, "/root/")
+            || path_matches_os_root(&lower_path, "/etc/")
+            || path_matches_os_root(&lower_path, "/var/log/")
+            || path_matches_os_root(&lower_path, "/opt/")
+            || path_matches_os_root(&lower_path, "/tmp/")
+            || path_matches_os_root(&lower_path, "/srv/")
+            || path_matches_os_root(&lower_path, "/var/www/");
         let is_text_ext = matches!(
             entry.extension.as_str(),
             "txt" | "log" | "ps1" | "bat" | "cmd" | "url" | "ini" | "json" | "html" | "htm"
-                | "csv" | "reg"
+                | "csv" | "reg" | "conf" | "cfg" | "sh" | "py" | "yaml" | "yml" | "env"
+                | "service" | "cron" | "hosts" | "passwd"
+        ) || matches!(
+            lower_name.as_str(),
+            "hosts" | "passwd" | "shadow" | "sudoers" | "authorized_keys" | ".bash_history"
         );
         if !is_zone_ads && !(is_user_or_recycle && is_text_ext) {
             continue;
@@ -1238,6 +1319,9 @@ fn collect_fast_mode_user_iocs(
             || lower_path.contains("/desktop/")
             || lower_path.contains("/documents/")
             || lower_path.contains("/downloads/")
+            || path_matches_os_root(&lower_path, "/home/")
+            || path_matches_os_root(&lower_path, "/root/")
+            || path_matches_os_root(&lower_path, "/etc/")
         {
             0u8
         } else {
@@ -1698,20 +1782,31 @@ where
     check_snapshot_binding(&initial_meta, &previous)?;
     let mut meta = previous.clone();
     meta.source_image = Some(SourceEvidenceMeta {
+        source_id: "src-001".to_string(),
+        display_name: evidence_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("evidence")
+            .to_string(),
+        group_name: "默认分组".to_string(),
+        kind: crate::types::EvidenceKind::DiskImage,
         path: norm_ev_path.clone(),
         container_format: volume.container.format_name.clone(),
         total_bytes: hash_res.total_bytes,
         initial_sha256: hash_res.sha256.clone(),
         initial_md5: hash_res.md5,
         parts,
-        verification_error: None,
-        verified_sha256: None,
-        verified_at_utc: None,
-        verify_passed: None,
-        expected_hash: None,
-        expected_hash_match: None,
+        parse_status: crate::types::SourceParseStatus::ReadyL3,
+        parse_tier: crate::types::IngestTier::L3DeepFull,
+        active_dbr_sector: Some(volume.active_dbr_sector),
+        added_at_utc: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        file_count: fs_out.files.len(),
+        ioc_count: all_iocs.len(),
+        ..Default::default()
     });
     meta.active_dbr_sector = Some(volume.active_dbr_sector);
+    meta.sources.clear();
+    meta.normalize_sources();
 
     let store = CaseSqliteStore::open_or_create(case_dir)?;
     store.publish_index(
@@ -1918,6 +2013,16 @@ pub fn relocate_virtual_dbr(
     check_snapshot_binding(&initial_meta, &previous)?;
     let mut meta = previous.clone();
     meta.active_dbr_sector = Some(new_dbr_sector);
+    if let Some(aid) = meta.active_source_id.clone() {
+        if let Some(s) = meta.sources.iter_mut().find(|s| s.source_id == aid) {
+            s.active_dbr_sector = Some(new_dbr_sector);
+            s.dbr_override = true;
+        }
+    } else if let Some(s) = meta.sources.first_mut() {
+        s.active_dbr_sector = Some(new_dbr_sector);
+        s.dbr_override = true;
+    }
+    meta.normalize_sources();
     store.publish_index(
         new_dbr_sector,
         &volume,
@@ -1937,6 +2042,173 @@ pub fn relocate_virtual_dbr(
         "VIRTUAL_DBR_RELOCATE",
         &format!(
             "重定位至引导扇区 #{new_dbr_sector} (检出 {} 个文件)",
+            fs_out.files.len()
+        ),
+        AuditStatus::Success,
+    )?;
+
+    Ok((volume, fs_out.files))
+}
+
+/// Multi-source DBR virtual relocation scoped to a specific `source_id`.
+/// Commits via `publish_source_index` so other sources in the case remain intact.
+pub fn relocate_source_virtual_dbr(
+    case_dir: &Path,
+    source_id: &str,
+    new_dbr_sector: u64,
+) -> Result<(VolumeAnalysis, Vec<ForensicFileEntry>), String> {
+    let initial_meta = load_case_meta(case_dir)?;
+    if initial_meta.sources.len() <= 1
+        && initial_meta.active_source_id.as_deref().unwrap_or("src-001") == source_id
+    {
+        return relocate_virtual_dbr(case_dir, new_dbr_sector);
+    }
+    let src = initial_meta
+        .find_source(source_id)
+        .cloned()
+        .ok_or_else(|| format!("未找到检材 '{source_id}'。"))?;
+    if !matches!(
+        src.kind,
+        crate::types::EvidenceKind::DiskImage | crate::types::EvidenceKind::CompositeDisk
+    ) {
+        return Err(format!(
+            "检材 '{}' ({}) 不支持引导扇区重定位。",
+            src.source_id,
+            src.kind.display_label()
+        ));
+    }
+    let pool = DevicePool::new(2);
+    let dev = pool.get_or_open(case_dir, &src)?;
+    let store = CaseSqliteStore::open_or_create(case_dir)?;
+    let cached_cands = store
+        .load_source_volume(source_id)?
+        .map(|(_, v)| v.candidate_dbrs);
+
+    let stream = DeviceAsImageStream(Arc::clone(&dev));
+    let tsk_status = probe_tsk_status();
+    let mut volume = probe_volume_with_candidates(
+        &stream,
+        Some(new_dbr_sector),
+        cached_cands,
+        tsk_status,
+    )?;
+    let bpb = volume
+        .bpb
+        .as_ref()
+        .ok_or_else(|| "重定位目标扇区未包含有效 BPB。".to_string())?
+        .clone();
+    let vol_start = if bpb.volume_start_sector > 0 {
+        bpb.volume_start_sector
+    } else {
+        bpb.dbr_sector
+    };
+    let part_idx = volume
+        .partitions
+        .iter()
+        .find(|p| p.start_sector == vol_start || p.start_sector == bpb.dbr_sector)
+        .map(|p| p.index)
+        .unwrap_or(0);
+
+    let mut tz = src
+        .timezone_offset_secs
+        .map(|off| TimezoneConfig {
+            utc_offset_seconds: off,
+            label: src.timezone_label.clone().unwrap_or_default(),
+            source: "SourceOverride".to_string(),
+        })
+        .unwrap_or_default();
+    let is_large_disk = dev.logical_size() >= LARGE_DISK_HASH_DEFER_THRESHOLD;
+    let skip_hash_above = if is_large_disk { Some(0u64) } else { None };
+    let mut fs_out = scan_partition_with_tz(&stream, &bpb, part_idx, &tz, skip_hash_above)?;
+    let (detected_reg_tz, mut parser_events, mut host_artifacts) =
+        inspect_os_artifacts(dev.as_ref(), &fs_out.files);
+    if src.timezone_offset_secs.is_none() {
+        if let Some(reg_tz) = detected_reg_tz {
+            if reg_tz.utc_offset_seconds != tz.utc_offset_seconds
+                && has_fat_or_exfat_files(&fs_out.files)
+            {
+                tz = reg_tz;
+                fs_out = scan_partition_with_tz(&stream, &bpb, part_idx, &tz, skip_hash_above)?;
+                let (_, r_ev, r_ha) = inspect_os_artifacts(dev.as_ref(), &fs_out.files);
+                parser_events = r_ev;
+                host_artifacts = r_ha;
+            } else {
+                tz = reg_tz;
+            }
+        }
+    }
+
+    let mut all_iocs = if is_large_disk {
+        Vec::new()
+    } else {
+        let rules_engine = RulesEngine::new_default();
+        enrich_documents_and_collect_iocs(dev.as_ref(), &mut fs_out.files, &rules_engine, &[])
+    };
+    let mut extra_timeline = std::mem::take(&mut fs_out.deep_timeline);
+    extra_timeline.extend(parser_events);
+    extra_timeline.extend(collect_exif_timeline_events(&fs_out.files));
+    let mut super_timeline = build_prioritized_super_timeline(&fs_out.files, &extra_timeline, &tz);
+    let bursts = detect_timeline_bursts(&super_timeline, 60);
+    let anomaly_bursts = bursts.iter().filter(|b| b.is_burst_anomaly).count();
+    append_volume_analysis_notes(
+        &mut volume,
+        &tz,
+        0,
+        super_timeline.len(),
+        anomaly_bursts,
+        &fs_out.extra_notes,
+    );
+
+    for f in &mut fs_out.files {
+        f.source_id = source_id.to_string();
+    }
+    for h in &mut all_iocs {
+        h.source_id = source_id.to_string();
+    }
+    for t in &mut super_timeline {
+        t.source_id = source_id.to_string();
+    }
+    for ha in &mut host_artifacts {
+        ha.source_id = source_id.to_string();
+    }
+
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    if let Some(s) = meta.find_source_mut(source_id) {
+        s.active_dbr_sector = Some(new_dbr_sector);
+        s.dbr_override = true;
+        s.file_count = fs_out.files.len();
+        s.ioc_count = all_iocs.len();
+    }
+    if meta.active_source_id.as_deref() == Some(source_id) {
+        meta.active_dbr_sector = Some(new_dbr_sector);
+        meta.source_image = meta.find_source(source_id).cloned();
+    }
+    meta.normalize_sources();
+    crate::case_store::save_meta_locked(case_dir, &meta)?;
+
+    let mut existing_carved = store
+        .query_carved_hits_scoped(None, None, Some(source_id), None, 0, usize::MAX)
+        .unwrap_or_default();
+    store.publish_source_index(
+        source_id,
+        new_dbr_sector,
+        &volume,
+        &mut fs_out.files,
+        &mut all_iocs,
+        &mut existing_carved,
+        &mut super_timeline,
+        &mut host_artifacts,
+        &meta,
+    )?;
+    write_meta_mirror(case_dir, &meta)?;
+
+    append_log(
+        case_dir,
+        &meta.actor,
+        "VIRTUAL_DBR_RELOCATE",
+        &format!(
+            "source_id={source_id} 重定位至引导扇区 #{new_dbr_sector} (检出 {} 个文件)",
             fs_out.files.len()
         ),
         AuditStatus::Success,
@@ -2040,20 +2312,70 @@ pub fn scan_case_files_with_rules_cancellable<F>(
     max_files: Option<usize>,
     max_matches: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: F,
+) -> Result<(usize, Vec<IocHitRecord>), String>
+where
+    F: FnMut(usize, usize),
+{
+    scan_case_files_with_rules_filtered(
+        case_dir,
+        engine,
+        dev,
+        &FileQueryFilter::default(),
+        None,
+        custom_only,
+        has_yara_rules,
+        max_files,
+        max_matches,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Scoped, filter-aware custom rule scan supporting `source_id`, `group_name`,
+/// `parent_dir`, `path_prefix`, `extension`, `pill`, and explicit `file_ids`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_case_files_with_rules_filtered<F>(
+    case_dir: &Path,
+    engine: &RulesEngine,
+    dev: Option<&dyn VirtualBlockDevice>,
+    filter: &FileQueryFilter,
+    explicit_file_ids: Option<&[usize]>,
+    custom_only: bool,
+    has_yara_rules: bool,
+    max_files: Option<usize>,
+    max_matches: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> Result<(usize, Vec<IocHitRecord>), String>
 where
     F: FnMut(usize, usize),
 {
     let conn = crate::case_sqlite::open_read_connection_at(case_dir)?;
-    let total_files = query_files_count_on_conn(&conn, &FileQueryFilter::default()).unwrap_or(0);
+    let explicit_rows = if let Some(ids) = explicit_file_ids.filter(|s| !s.is_empty()) {
+        let store = CaseSqliteStore::open_or_create(case_dir)?;
+        Some(store.query_files_by_ids(
+            ids,
+            filter.source_id.as_deref(),
+            filter.group_name.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let total_files = match &explicit_rows {
+        Some(rows) => rows.len(),
+        None => query_files_count_on_conn(&conn, filter).unwrap_or(0),
+    };
     let target_total = max_files.map(|m| m.min(total_files)).unwrap_or(total_files);
     let bundle = engine.snapshot();
+    let case_meta_opt = load_case_meta(case_dir).ok();
+    let pool = crate::block_dev::DevicePool::default();
     let workers = std::thread::available_parallelism()
         .map(|p| p.get().min(8))
         .unwrap_or(1);
 
     let mut after_id: Option<usize> = None;
+    let mut explicit_offset = 0usize;
     let mut scanned = 0usize;
     let mut matched: Vec<IocHitRecord> = Vec::new();
     const SCAN_BATCH_ROWS: usize = 512;
@@ -2074,17 +2396,29 @@ where
             }
             None => SCAN_BATCH_ROWS,
         };
-        let (batch, has_more) = crate::case_sqlite::query_files_cursor_on_conn(
-            &conn,
-            &FileQueryFilter::default(),
-            after_id,
-            None,
-            remaining,
-        )?;
+        let (batch, has_more) = if let Some(rows) = &explicit_rows {
+            if explicit_offset >= rows.len() {
+                (Vec::new(), false)
+            } else {
+                let end = (explicit_offset + remaining).min(rows.len());
+                let slice = rows[explicit_offset..end].to_vec();
+                explicit_offset = end;
+                (slice, explicit_offset < rows.len())
+            }
+        } else {
+            let (b, more) = crate::case_sqlite::query_files_cursor_on_conn(
+                &conn,
+                filter,
+                after_id,
+                None,
+                remaining,
+            )?;
+            after_id = b.last().map(|f| f.id);
+            (b, more)
+        };
         if batch.is_empty() {
             break;
         }
-        after_id = batch.last().map(|f| f.id);
         let batch_len = batch.len();
 
         let scan_one = |entry: &ForensicFileEntry| -> Vec<IocHitRecord> {
@@ -2102,15 +2436,34 @@ where
                 && entry.size <= 256 * 1024
                 && !entry.extent_blob.is_empty()
             {
-                if let Some(d) = dev {
-                    if let Ok(raw) = crate::case_sqlite::read_entry_window(
-                        d,
+                let raw_opt = if let Some(src) = case_meta_opt
+                    .as_ref()
+                    .and_then(|m| m.find_source(&entry.source_id))
+                    .filter(|s| {
+                        dev.is_none()
+                            || s.kind == crate::types::EvidenceKind::LogicalArchive
+                            || entry
+                                .extent_blob
+                                .starts_with(crate::block_dev::BLKR_EXTENT_MAGIC)
+                            || case_meta_opt.as_ref().is_some_and(|m| m.sources.len() > 1)
+                    })
+                {
+                    crate::block_dev::read_source_entry_window(
+                        case_dir,
+                        &pool,
+                        src,
                         entry,
                         0,
                         entry.size as usize,
-                    ) {
-                        file_hits = bundle.scan_bytes_with_context(&raw, Some(entry.id), base_off);
-                    }
+                    )
+                    .ok()
+                } else if let Some(d) = dev {
+                    crate::case_sqlite::read_entry_window(d, entry, 0, entry.size as usize).ok()
+                } else {
+                    None
+                };
+                if let Some(raw) = raw_opt {
+                    file_hits = bundle.scan_bytes_with_context(&raw, Some(entry.id), base_off);
                 }
             }
             if custom_only {
@@ -2454,5 +2807,38 @@ mod ioc_filter_tests {
             files[1].iocs
         );
         assert!(all_iocs.iter().all(|h| h.file_id != Some(1)));
+    }
+
+    #[test]
+    fn lvm2_prefixed_paths_match_os_roots_and_fast_iocs() {
+        assert!(path_matches_os_root("/ubuntu-lv/etc/tor/torrc", "/etc/"));
+        assert!(path_matches_os_root("/etc/tor/torrc", "/etc/"));
+        assert!(path_matches_os_root("/vg0-root/home/admin/.bash_history", "/home/"));
+        assert!(!path_matches_os_root("/ubuntu-lv/var/cache/apt/pkg.bin", "/etc/"));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = b"c2_url=http://198.51.100.42:8080/beacon\nadmin_ip=203.0.113.99\n";
+        let mut raw = vec![0u8; 512];
+        raw[..cfg.len()].copy_from_slice(cfg);
+        let img_path = tmp.path().join("lvm2_fast_ioc.img");
+        std::fs::write(&img_path, &raw).unwrap();
+        let dev = crate::block_dev::open_image_device(&img_path).unwrap();
+
+        let mut e = ForensicFileEntry::default();
+        e.id = 1;
+        e.name = "c2.conf".to_string();
+        e.path = "/ubuntu-lv/etc/c2.conf".to_string();
+        e.extension = "conf".to_string();
+        e.size = cfg.len() as u64;
+        e.extent_blob = crate::types::encode_extents(&[(0, 0, cfg.len() as u64)]);
+        e.first_sector = Some(0);
+
+        let mut files = vec![e];
+        let engine = RulesEngine::new_default();
+        let hits = collect_fast_mode_user_iocs(dev.as_ref(), &mut files, &engine);
+        assert!(
+            hits.iter().any(|h| h.value.contains("198.51.100.42")),
+            "expected LVM2-prefixed /ubuntu-lv/etc/ file to yield IOCs: {hits:?}"
+        );
     }
 }

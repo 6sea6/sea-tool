@@ -3,8 +3,9 @@
 //! extent blobs, `$Bitmap` (`#6`) allocation masking, and streaming SHA-256 / BLAKE3.
 
 use crate::fs::{
-    coalesce_extent_runs, format_status_label, inspect_runs_streaming, ntfs_ticks_to_utc,
-    split_ext_and_parent, u16_le, u32_le, u64_le, ContentInspect,
+    coalesce_extent_runs, format_status_label, inspect_runs_streaming,
+    inspect_runs_streaming_for_path, metadata_only_inspect, ntfs_ticks_to_utc,
+    split_ext_and_parent, u16_le, u32_le, u64_le,
 };
 use crate::types::{
     encode_extents, BpbMetrics, DiskAllocationMap, EvidenceTag, ForensicFileEntry,
@@ -619,37 +620,6 @@ pub fn scan_ntfs_streaming(
     Ok(scan_ntfs_streaming_full(dev, bpb, partition_index, None)?.files)
 }
 
-fn metadata_only_inspect(
-    dev: &dyn VirtualBlockDevice,
-    size: u64,
-    ext: &str,
-) -> Result<ContentInspect, String> {
-    if size == 0 {
-        return inspect_runs_streaming(dev, &[], 0, ext, None);
-    }
-    let desc = if ext.is_empty() {
-        "待按需解析".to_string()
-    } else {
-        format!("待按需解析 (.{ext})")
-    };
-    Ok(ContentInspect {
-        sha256: "Pending".to_string(),
-        md5: None,
-        blake3: None,
-        header_hex_16: String::new(),
-        header_magic_desc: desc,
-        sig_mismatch: false,
-        sig_mismatch_detail: String::new(),
-        strings_preview: String::new(),
-        hex_preview: String::new(),
-        has_visible_strings: false,
-        searchable_text: String::new(),
-        iocs: Vec::new(),
-        exif_gps: None,
-    })
-}
-
-/// Full NTFS streaming scan returning entries, `$Bitmap` `DiskAllocationMap`, timing snapshots, and notes.
 pub fn scan_ntfs_streaming_full(
     dev: &dyn VirtualBlockDevice,
     bpb: &BpbMetrics,
@@ -979,6 +949,7 @@ pub fn scan_ntfs_streaming_full(
             };
             entries.push(ForensicFileEntry {
                 id: 0,
+                source_id: String::new(),
                 path: base_path,
                 parent_dir,
                 name,
@@ -1083,11 +1054,13 @@ pub fn scan_ntfs_streaming_full(
             let inspect = if fast_metadata_only {
                 metadata_only_inspect(dev, val_len, &extension)?
             } else {
-                match inspect_runs_streaming(
+                match inspect_runs_streaming_for_path(
                     dev,
                     &extent_runs,
                     val_len,
                     &extension,
+                    &full_path,
+                    is_deleted,
                     skip_hash_above_bytes,
                 ) {
                     Ok(ok) => ok,
@@ -1138,6 +1111,7 @@ pub fn scan_ntfs_streaming_full(
 
             entries.push(ForensicFileEntry {
                 id: 0,
+                source_id: String::new(),
                 path: full_path,
                 parent_dir,
                 name,

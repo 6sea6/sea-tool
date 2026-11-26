@@ -3,7 +3,12 @@
 //! exFAT 与 EXT4 解析，支持任意偏移 `extent_blob` 读取与 64 KiB 流式安全导出。
 
 use crate::audit_logger::{append_log, AuditStatus};
+use crate::block_dev::{encode_bitlocker_extent, probe_bitlocker_header, BitLockerBlockDevice};
 use crate::case_store::ExportRecord;
+use crate::fs::embedded_ro::{
+    probe_embedded_ro_bpb, read_embedded_ro_window, scan_embedded_ro_volume_full,
+    CRAM_EXTENT_MAGIC, SQFS_EXTENT_MAGIC,
+};
 use crate::fs::exfat::{probe_exfat_bpb, scan_exfat_volume_full};
 use crate::fs::ext4::{probe_ext4_superblock, scan_ext4_volume_full};
 use crate::fs::fat_recovery::scan_fat_with_recovery_full;
@@ -15,8 +20,9 @@ use crate::fs::{
 };
 use crate::sector_probe::{parse_bpb_at_sector, ImageStream, PartitionSlice, SECTOR_SIZE};
 use crate::types::{
-    decode_extents, BpbMetrics, ContainerInfo, DiskAllocationMap, ForensicFileEntry,
-    TimelineEvent, TimezoneConfig, VirtualBlockDevice, VolumeAnalysis,
+    decode_extents, encode_extents, BitLockerCredential, BitLockerUnlockSpec, BpbMetrics,
+    ContainerInfo, DiskAllocationMap, ForensicFileEntry, TimelineEvent, TimezoneConfig,
+    VirtualBlockDevice, VolumeAnalysis,
 };
 use chrono::Utc;
 use ntfs::{Ntfs, NtfsAttributeType};
@@ -24,6 +30,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const EXPORT_STREAM_CHUNK: usize = 64 * 1024;
 
@@ -36,9 +43,15 @@ pub struct FsScanOutput {
     pub extra_notes: Vec<String>,
 }
 
+/// Unified output produced by multi-partition scanning with optional unlocked BitLocker metadata.
+pub struct PartitionScanBundle {
+    pub fs_out: FsScanOutput,
+    pub bitlocker_spec: Option<BitLockerUnlockSpec>,
+}
+
 /// Reports built-in pure-Rust parser status without spawning external shell commands (Zero-Shell invariant).
 pub fn probe_tsk_status() -> String {
-    "内置纯 Rust 多分区流式解析引擎 (NTFS/FAT/exFAT/EXT4 · Zero-Shell 只读模式)".to_string()
+    "内置纯 Rust 多分区流式解析引擎 (NTFS/FAT/exFAT/EXT4/SquashFS/CramFS/RomFS/BitLocker · Zero-Shell 只读模式)".to_string()
 }
 
 /// 比对文件起始 16 字节魔数与文件扩展名，检出后缀伪装（例如 OLE2 文档伪装为 .jpg）
@@ -184,6 +197,25 @@ pub fn scan_partition_via_device(
         });
     }
 
+    if matches!(kind_upper.as_str(), "SQUASHFS" | "CRAMFS" | "ROMFS") {
+        let start_sec = if bpb.volume_start_sector > 0 {
+            bpb.volume_start_sector
+        } else {
+            bpb.dbr_sector
+        };
+        let (mut files, alloc_map, extra_notes) =
+            scan_embedded_ro_volume_full(dev, start_sec, partition_index, skip_hash_above_bytes)?;
+        for (idx, f) in files.iter_mut().enumerate() {
+            f.id = idx + 1;
+        }
+        return Ok(FsScanOutput {
+            files,
+            alloc_map,
+            deep_timeline: Vec::new(),
+            extra_notes,
+        });
+    }
+
     let mut fat_res =
         scan_fat_with_recovery_full(dev, bpb, partition_index, tz, skip_hash_above_bytes)?;
     for (idx, f) in fat_res.files.iter_mut().enumerate() {
@@ -211,6 +243,333 @@ pub fn scan_all_partitions_with_tz(
 /// Scans all partitions in `volume` with configurable `skip_hash_above_bytes` (pass `Some(0)` for
 /// metadata-only fast mounting on large disks). In multi-partition disks, a single failing partition
 /// records a warning note and allows remaining partitions to finish instead of aborting the whole disk.
+/// Scans an LVM2 Physical Volume partition (`part_start_sector`) by resolving linear VG/LV maps
+/// and running native filesystem scanners (EXT4 / FAT / exFAT) inside each Logical Volume,
+/// remapping file extents, sectors, and allocation bitmaps back to physical disk offsets.
+fn scan_lvm2_pv_partition(
+    dev: &dyn VirtualBlockDevice,
+    part_start_sector: u64,
+    partition_index: usize,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+) -> Option<Result<FsScanOutput, String>> {
+    let vg_opt = match crate::fs::lvm2::probe_lvm2_volume_group(dev, part_start_sector) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let vg = vg_opt?;
+
+    let mut out_files: Vec<ForensicFileEntry> = Vec::new();
+    let mut out_alloc = DiskAllocationMap::new(512);
+    let mut out_timeline: Vec<TimelineEvent> = Vec::new();
+    let mut out_notes: Vec<String> = Vec::new();
+
+    out_notes.push(format!(
+        "LVM2 PV (UUID={}) -> VG '{}' (extent_size={} 扇区, 检出 {} 个逻辑卷)",
+        vg.pv_uuid,
+        vg.vg_name,
+        vg.extent_size_sectors,
+        vg.logical_volumes.len()
+    ));
+    out_notes.extend(vg.notes.clone());
+
+    for lv in &vg.logical_volumes {
+        let lv_dev = crate::fs::lvm2::Lvm2LogicalVolumeDevice::new(dev, lv.clone());
+        let lv_res: Option<Result<FsScanOutput, String>> =
+            if crate::fs::ext4::probe_ext4_superblock(&lv_dev, 0).is_some() {
+                Some(
+                    crate::fs::ext4::scan_ext4_volume_full(
+                        &lv_dev,
+                        0,
+                        partition_index,
+                        skip_hash_above_bytes,
+                    )
+                    .map(|(files, alloc_map, extra_notes)| FsScanOutput {
+                        files,
+                        alloc_map,
+                        deep_timeline: Vec::new(),
+                        extra_notes,
+                    }),
+                )
+            } else {
+                let lv_stream = LvStreamAdapter { dev: &lv_dev };
+                if let Some(bpb) = parse_bpb_at_sector(&lv_stream, 0)
+                    .or_else(|| probe_exfat_bpb(&lv_dev, 0))
+                    .or_else(|| probe_embedded_ro_bpb(&lv_dev, 0))
+                {
+                    Some(scan_partition_via_device(
+                        &lv_dev,
+                        &bpb,
+                        partition_index,
+                        tz,
+                        skip_hash_above_bytes,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+        match lv_res {
+            Some(Ok(mut sub)) => {
+                crate::fs::lvm2::remap_lv_file_entries_to_disk(lv, &mut sub.files);
+                crate::fs::lvm2::remap_lv_alloc_map_to_disk(lv, &sub.alloc_map, &mut out_alloc);
+                let lv_prefix = format!("/{}", lv.lv_name);
+                for f in &mut sub.files {
+                    if !f.path.starts_with(&lv_prefix) {
+                        f.path = if f.path == "/" {
+                            lv_prefix.clone()
+                        } else {
+                            format!("{lv_prefix}{}", f.path)
+                        };
+                    }
+                    if f.parent_dir == "/" {
+                        f.parent_dir = lv_prefix.clone();
+                    } else if !f.parent_dir.starts_with(&lv_prefix) {
+                        f.parent_dir = format!("{lv_prefix}{}", f.parent_dir);
+                    }
+                }
+                for ev in &mut sub.deep_timeline {
+                    ev.file_id = ev.file_id.map(|id| out_files.len() + id);
+                }
+                out_notes.push(format!(
+                    "LVM2 LV {}/{}: 检出 {} 个文件",
+                    lv.vg_name,
+                    lv.lv_name,
+                    sub.files.len()
+                ));
+                out_files.extend(sub.files);
+                out_timeline.extend(sub.deep_timeline);
+                out_notes.extend(sub.extra_notes);
+            }
+            Some(Err(e)) => {
+                out_notes.push(format!(
+                    "LVM2 LV {}/{} 文件系统解析失败: {e}",
+                    lv.vg_name, lv.lv_name
+                ));
+            }
+            None => {
+                out_notes.push(format!(
+                    "LVM2 LV {}/{} 未检测到 EXT4/FAT/NTFS/exFAT 卷头（可能为 Swap 或加密卷）。",
+                    lv.vg_name, lv.lv_name
+                ));
+            }
+        }
+    }
+
+    if out_files.is_empty() && vg.logical_volumes.is_empty() {
+        return None;
+    }
+    for (idx, f) in out_files.iter_mut().enumerate() {
+        f.id = idx + 1;
+    }
+    Some(Ok(FsScanOutput {
+        files: out_files,
+        alloc_map: out_alloc,
+        deep_timeline: out_timeline,
+        extra_notes: out_notes,
+    }))
+}
+
+struct LvStreamAdapter<'a> {
+    dev: &'a dyn VirtualBlockDevice,
+}
+
+impl<'a> ImageStream for LvStreamAdapter<'a> {
+    fn logical_size(&self) -> u64 {
+        self.dev.logical_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.dev.read_at(offset, buf).map_err(std::io::Error::other)
+    }
+    fn container_info(&self) -> &crate::types::ContainerInfo {
+        self.dev.container_info()
+    }
+}
+
+fn select_matching_bitlocker_cred<'a>(
+    creds: &'a [BitLockerCredential],
+    partition_index: usize,
+    start_sector: u64,
+) -> Option<&'a BitLockerCredential> {
+    creds
+        .iter()
+        .find(|c| c.partition_start_sector == Some(start_sector))
+        .or_else(|| creds.iter().find(|c| c.partition_index == Some(partition_index)))
+        .or_else(|| {
+            creds
+                .iter()
+                .find(|c| c.partition_index.is_none() && c.partition_start_sector.is_none())
+        })
+        .or_else(|| if creds.len() == 1 { creds.first() } else { None })
+}
+
+fn scan_bitlocker_partition(
+    parent_dev: &Arc<dyn VirtualBlockDevice>,
+    part_start_sector: u64,
+    part_sector_count: u64,
+    partition_index: usize,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+    creds: &[BitLockerCredential],
+) -> Option<Result<(FsScanOutput, BitLockerUnlockSpec), String>> {
+    let part_start_byte = part_start_sector.saturating_mul(SECTOR_SIZE);
+    let _hdr = probe_bitlocker_header(parent_dev.as_ref(), part_start_byte)?;
+    let cred = select_matching_bitlocker_cred(creds, partition_index, part_start_sector)?;
+    let part_bytes = part_sector_count.saturating_mul(SECTOR_SIZE);
+
+    let bl_dev = match BitLockerBlockDevice::open(
+        Arc::clone(parent_dev),
+        part_start_byte,
+        part_bytes,
+        Some(partition_index),
+        cred,
+    ) {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let unlock_spec = bl_dev.unlock_spec.clone();
+    let bl_stream = LvStreamAdapter { dev: &bl_dev };
+
+    let inner_res = if let Some(bpb) = parse_bpb_at_sector(&bl_stream, 0)
+        .or_else(|| probe_exfat_bpb(&bl_dev, 0))
+        .or_else(|| probe_embedded_ro_bpb(&bl_dev, 0))
+    {
+        scan_partition_via_device(&bl_dev, &bpb, partition_index, tz, skip_hash_above_bytes)
+    } else if probe_ext4_superblock(&bl_dev, 0).is_some() {
+        scan_ext4_volume_full(&bl_dev, 0, partition_index, skip_hash_above_bytes).map(
+            |(files, alloc_map, extra_notes)| FsScanOutput {
+                files,
+                alloc_map,
+                deep_timeline: Vec::new(),
+                extra_notes,
+            },
+        )
+    } else {
+        Err("BitLocker 卷已成功解密，但内部未识别出 NTFS/FAT/exFAT/EXT4/SquashFS/CramFS/RomFS 文件系统。".to_string())
+    };
+
+    Some(inner_res.map(|mut out| {
+        let sec_sz = bl_dev.sector_size().max(512) as u64;
+        for f in &mut out.files {
+            if f.extent_blob.is_empty() && f.size > 0 {
+                if let Some(sec) = f.first_sector {
+                    f.extent_blob = encode_extents(&[(0, sec.saturating_mul(sec_sz), f.size)]);
+                }
+            }
+            if !f.extent_blob.is_empty() {
+                f.extent_blob = encode_bitlocker_extent(part_start_byte, &f.extent_blob);
+            }
+            f.part_start_sector = part_start_sector;
+            f.physical_location = format!("BitLocker@{} | {}", part_start_sector, f.physical_location);
+        }
+        out.extra_notes.insert(
+            0,
+            format!(
+                "BitLocker 分区 #{} (LBA #{}) 已只读解密挂载: {} (方式={})",
+                partition_index,
+                part_start_sector,
+                unlock_spec.encryption_method.as_deref().unwrap_or("BitLocker"),
+                unlock_spec.unlock_mode.as_deref().unwrap_or("key")
+            ),
+        );
+        (out, unlock_spec)
+    }))
+}
+
+fn scan_partition_generic(
+    dev: &dyn VirtualBlockDevice,
+    stream: &dyn ImageStream,
+    bitlocker_parent: Option<&Arc<dyn VirtualBlockDevice>>,
+    part: &crate::types::PartitionInfo,
+    active_bpb: Option<&BpbMetrics>,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+    bitlocker_creds: &[BitLockerCredential],
+) -> (Option<Result<FsScanOutput, String>>, Option<BitLockerUnlockSpec>) {
+    if let Some(bpb) = active_bpb {
+        return (
+            Some(scan_partition_via_device(dev, bpb, part.index, tz, skip_hash_above_bytes)),
+            None,
+        );
+    }
+    if let Some(bpb) = parse_bpb_at_sector(stream, part.start_sector) {
+        return (
+            Some(scan_partition_via_device(dev, &bpb, part.index, tz, skip_hash_above_bytes)),
+            None,
+        );
+    }
+    if let Some(exfat_bpb) = probe_exfat_bpb(dev, part.start_sector) {
+        return (
+            Some(scan_partition_via_device(dev, &exfat_bpb, part.index, tz, skip_hash_above_bytes)),
+            None,
+        );
+    }
+    if probe_ext4_superblock(dev, part.start_sector).is_some() {
+        let res = scan_ext4_volume_full(dev, part.start_sector, part.index, skip_hash_above_bytes)
+            .map(|(files, alloc_map, extra_notes)| FsScanOutput {
+                files,
+                alloc_map,
+                deep_timeline: Vec::new(),
+                extra_notes,
+            });
+        return (Some(res), None);
+    }
+    if let Some(ro_bpb) = probe_embedded_ro_bpb(dev, part.start_sector) {
+        return (
+            Some(scan_partition_via_device(dev, &ro_bpb, part.index, tz, skip_hash_above_bytes)),
+            None,
+        );
+    }
+    if let Some(parent_arc) = bitlocker_parent {
+        if let Some(bl_res) = scan_bitlocker_partition(
+            parent_arc,
+            part.start_sector,
+            part.sector_count,
+            part.index,
+            tz,
+            skip_hash_above_bytes,
+            bitlocker_creds,
+        ) {
+            return match bl_res {
+                Ok((out, spec)) => (Some(Ok(out)), Some(spec)),
+                Err(e) => (Some(Err(e)), None),
+            };
+        }
+    }
+    if let Some(res) = scan_lvm2_pv_partition(
+        dev,
+        part.start_sector,
+        part.index,
+        tz,
+        skip_hash_above_bytes,
+    ) {
+        return (Some(res), None);
+    }
+    (None, None)
+}
+
+/// Device-native partition scanner supporting multi-partition disks, Embedded RO filesystems,
+/// LVM2 PVs, and BitLocker partitions when runtime credentials are provided.
+pub fn scan_all_partitions_with_context(
+    dev: &Arc<dyn VirtualBlockDevice>,
+    volume: &VolumeAnalysis,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+    bitlocker_creds: &[BitLockerCredential],
+) -> Result<PartitionScanBundle, String> {
+    let stream = LvStreamAdapter { dev: dev.as_ref() };
+    scan_all_partitions_inner(
+        dev.as_ref(),
+        &stream,
+        Some(dev),
+        volume,
+        tz,
+        skip_hash_above_bytes,
+        bitlocker_creds,
+    )
+}
+
+/// Scans **all** recognized MBR/GPT partitions on a multi-partition image and merges their files,
 pub fn scan_all_partitions_with_options(
     stream: &dyn ImageStream,
     volume: &VolumeAnalysis,
@@ -218,10 +577,32 @@ pub fn scan_all_partitions_with_options(
     skip_hash_above_bytes: Option<u64>,
 ) -> Result<FsScanOutput, String> {
     let dev = ImageStreamDeviceAdapter { stream };
+    Ok(scan_all_partitions_inner(
+        &dev,
+        stream,
+        None,
+        volume,
+        tz,
+        skip_hash_above_bytes,
+        &[],
+    )?
+    .fs_out)
+}
+
+fn scan_all_partitions_inner(
+    dev: &dyn VirtualBlockDevice,
+    stream: &dyn ImageStream,
+    bitlocker_parent: Option<&Arc<dyn VirtualBlockDevice>>,
+    volume: &VolumeAnalysis,
+    tz: &TimezoneConfig,
+    skip_hash_above_bytes: Option<u64>,
+    bitlocker_creds: &[BitLockerCredential],
+) -> Result<PartitionScanBundle, String> {
     let mut merged_files: Vec<ForensicFileEntry> = Vec::new();
     let mut merged_alloc = DiskAllocationMap::new(512);
     let mut merged_timeline: Vec<TimelineEvent> = Vec::new();
     let mut merged_notes: Vec<String> = Vec::new();
+    let mut bitlocker_spec_out: Option<BitLockerUnlockSpec> = None;
 
     // Mark MBR/GPT sector 0 metadata
     merged_alloc.mark_byte_range(0, 512);
@@ -229,36 +610,73 @@ pub fn scan_all_partitions_with_options(
     if volume.partitions.len() <= 1 {
         let part_idx = volume.partitions.first().map(|p| p.index).unwrap_or(0);
         if let Some(bpb) = volume.bpb.as_ref() {
-            let out = scan_partition_via_device(&dev, bpb, part_idx, tz, skip_hash_above_bytes)?;
-            return Ok(out);
+            let out = scan_partition_via_device(dev, bpb, part_idx, tz, skip_hash_above_bytes)?;
+            return Ok(PartitionScanBundle {
+                fs_out: out,
+                bitlocker_spec: None,
+            });
         }
-        if let Some(part) = volume.partitions.first() {
-            if let Some(exfat_bpb) = probe_exfat_bpb(&dev, part.start_sector) {
-                return scan_partition_via_device(
-                    &dev,
-                    &exfat_bpb,
-                    part.index,
-                    tz,
-                    skip_hash_above_bytes,
-                );
-            }
-            if probe_ext4_superblock(&dev, part.start_sector).is_some() {
-                let (mut files, alloc_map, notes) = scan_ext4_volume_full(
-                    &dev,
-                    part.start_sector,
-                    part.index,
-                    skip_hash_above_bytes,
-                )?;
-                for (idx, f) in files.iter_mut().enumerate() {
-                    f.id = idx + 1;
-                }
-                return Ok(FsScanOutput {
-                    files,
-                    alloc_map,
+        let fallback_part = volume.partitions.first().cloned().unwrap_or(crate::types::PartitionInfo {
+            index: 0,
+            start_sector: 0,
+            sector_count: dev.logical_size() / SECTOR_SIZE,
+            type_desc: "Volume".to_string(),
+            bootable: false,
+        });
+        let (part_res, bl_spec) = scan_partition_generic(
+            dev,
+            stream,
+            bitlocker_parent,
+            &fallback_part,
+            None,
+            tz,
+            skip_hash_above_bytes,
+            bitlocker_creds,
+        );
+        if let Some(res) = part_res {
+            let out = res?;
+            return Ok(PartitionScanBundle {
+                fs_out: out,
+                bitlocker_spec: bl_spec,
+            });
+        }
+        if probe_bitlocker_header(dev, fallback_part.start_sector.saturating_mul(SECTOR_SIZE)).is_some() {
+            merged_notes.push(format!(
+                "分区 #{} (LBA #{}) 检测到 BitLocker (-FVE-FS-) 加密卷；请提供 48 位恢复密钥或 FVEK 后重新入库以只读解密挂载。",
+                fallback_part.index, fallback_part.start_sector
+            ));
+            return Ok(PartitionScanBundle {
+                fs_out: FsScanOutput {
+                    files: Vec::new(),
+                    alloc_map: merged_alloc,
                     deep_timeline: Vec::new(),
-                    extra_notes: notes,
-                });
+                    extra_notes: merged_notes,
+                },
+                bitlocker_spec: None,
+            });
+        }
+        if fallback_part.type_desc.contains("ZFS")
+            || fallback_part.type_desc.contains("LUKS")
+            || volume.anomaly_message.contains("ZFS")
+            || volume.anomaly_message.contains("LUKS")
+        {
+            if !volume.anomaly_message.trim().is_empty() {
+                merged_notes.push(volume.anomaly_message.clone());
+            } else {
+                merged_notes.push(format!(
+                    "分区 #{} (LBA #{}, 类型 {}) 检测到 {}，当前版本暂不支持自动挂载文件树。",
+                    fallback_part.index, fallback_part.start_sector, fallback_part.type_desc, fallback_part.type_desc
+                ));
             }
+            return Ok(PartitionScanBundle {
+                fs_out: FsScanOutput {
+                    files: Vec::new(),
+                    alloc_map: merged_alloc,
+                    deep_timeline: Vec::new(),
+                    extra_notes: merged_notes,
+                },
+                bitlocker_spec: None,
+            });
         }
         return Err("未获得有效 BPB 参数。".to_string());
     }
@@ -276,48 +694,19 @@ pub fn scan_all_partitions_with_options(
             vol_s == part.start_sector || b.dbr_sector == part.start_sector
         });
 
-        let part_res: Option<Result<FsScanOutput, String>> = if let Some(bpb) = active_matches_part
-        {
-            Some(scan_partition_via_device(
-                &dev,
-                bpb,
-                part.index,
-                tz,
-                skip_hash_above_bytes,
-            ))
-        } else if let Some(bpb) = parse_bpb_at_sector(stream, part.start_sector) {
-            Some(scan_partition_via_device(
-                &dev,
-                &bpb,
-                part.index,
-                tz,
-                skip_hash_above_bytes,
-            ))
-        } else if let Some(exfat_bpb) = probe_exfat_bpb(&dev, part.start_sector) {
-            Some(scan_partition_via_device(
-                &dev,
-                &exfat_bpb,
-                part.index,
-                tz,
-                skip_hash_above_bytes,
-            ))
-        } else if probe_ext4_superblock(&dev, part.start_sector).is_some() {
-            Some(
-                scan_ext4_volume_full(&dev, part.start_sector, part.index, skip_hash_above_bytes)
-                    .map(|(files, alloc_map, extra_notes)| FsScanOutput {
-                        files,
-                        alloc_map,
-                        deep_timeline: Vec::new(),
-                        extra_notes,
-                    }),
-            )
-        } else {
-            merged_notes.push(format!(
-                "分区 #{} (起始扇区 #{}, 类型 {}) 未识别到可挂载文件系统，已跳过。",
-                part.index, part.start_sector, part.type_desc
-            ));
-            None
-        };
+        let (part_res, bl_spec) = scan_partition_generic(
+            dev,
+            stream,
+            bitlocker_parent,
+            part,
+            active_matches_part,
+            tz,
+            skip_hash_above_bytes,
+            bitlocker_creds,
+        );
+        if bl_spec.is_some() && bitlocker_spec_out.is_none() {
+            bitlocker_spec_out = bl_spec;
+        }
 
         let part_out_opt = match part_res {
             Some(Ok(out)) => {
@@ -332,7 +721,20 @@ pub fn scan_all_partitions_with_options(
                 last_part_err = Some(e);
                 None
             }
-            None => None,
+            None => {
+                if probe_bitlocker_header(dev, part.start_sector.saturating_mul(SECTOR_SIZE)).is_some() {
+                    merged_notes.push(format!(
+                        "分区 #{} (起始扇区 #{}) 为 BitLocker (-FVE-FS-) 加密卷（未提供解锁密钥，已保留原始加密分卷视图）。",
+                        part.index, part.start_sector
+                    ));
+                } else {
+                    merged_notes.push(format!(
+                        "分区 #{} (起始扇区 #{}, 类型 {}) 未识别到可挂载文件系统，已跳过。",
+                        part.index, part.start_sector, part.type_desc
+                    ));
+                }
+                None
+            }
         };
 
         if let Some(mut out) = part_out_opt {
@@ -350,6 +752,23 @@ pub fn scan_all_partitions_with_options(
         if let Some(err) = last_part_err {
             return Err(err);
         }
+        if !merged_notes.is_empty()
+            && volume.partitions.iter().any(|p| {
+                p.type_desc.contains("BitLocker")
+                    || p.type_desc.contains("ZFS")
+                    || p.type_desc.contains("LUKS")
+            })
+        {
+            return Ok(PartitionScanBundle {
+                fs_out: FsScanOutput {
+                    files: Vec::new(),
+                    alloc_map: merged_alloc,
+                    deep_timeline: Vec::new(),
+                    extra_notes: merged_notes,
+                },
+                bitlocker_spec: bitlocker_spec_out,
+            });
+        }
         return Err("多分区卷中未能成功解析任何文件系统。".to_string());
     }
 
@@ -360,11 +779,14 @@ pub fn scan_all_partitions_with_options(
         ev.id = (idx + 1) as u64;
     }
 
-    Ok(FsScanOutput {
-        files: merged_files,
-        alloc_map: merged_alloc,
-        deep_timeline: merged_timeline,
-        extra_notes: merged_notes,
+    Ok(PartitionScanBundle {
+        fs_out: FsScanOutput {
+            files: merged_files,
+            alloc_map: merged_alloc,
+            deep_timeline: merged_timeline,
+            extra_notes: merged_notes,
+        },
+        bitlocker_spec: bitlocker_spec_out,
     })
 }
 
@@ -392,6 +814,11 @@ pub fn read_entry_bytes_via_device(
             return Err("该条目仅从 $I30 索引 Slack 恢复文件名与元数据，无物理数据流映射。".to_string());
         }
         return Err(format!("文件 {} 缺少 extent_blob 映射信息，无法按偏移读取。", entry.path));
+    }
+    if entry.extent_blob.starts_with(SQFS_EXTENT_MAGIC)
+        || entry.extent_blob.starts_with(CRAM_EXTENT_MAGIC)
+    {
+        return read_embedded_ro_window(dev, &entry.extent_blob, offset, len);
     }
     read_from_extent_blob(dev, &entry.extent_blob, entry.size, offset, len)
 }

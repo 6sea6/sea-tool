@@ -6,16 +6,19 @@
 
 use crate::fs::{classify_magic_category, MagicCategory};
 use crate::types::{
-    ByteSectorAnchor, CarvedHit, CausalEdgeKind, EvidenceBookmark, EvidenceEdge,
+    ByteSectorAnchor, CarvedHit, CausalEdgeKind, CrossSourceFileRef, CrossSourceHashCollision,
+    CrossSourceIocCollision, CrossSourceIocHitRef, EvidenceBookmark, EvidenceEdge,
     EvidenceTag, FileAnnotation, FindingCategory, FindingCounts, FindingRecord, FindingStatus,
-    ForensicFileEntry, HostArtifactRecord, IocClue, IocHitRecord, IocScope, KeyValuePair,
-    TimelineEvent, TimelineSource, VirtualBlockDevice, VolumeAnalysis,
+    ForensicFileEntry, HostArtifactRecord, IocClue, IocHitRecord, IocScope,
+    KeyValuePair, TimelineEvent, TimelineSource, VirtualBlockDevice,
+    VolumeAnalysis,
 };
 use chrono::Utc;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, InterruptHandle, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -23,9 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const BATCH_COMMIT_ROWS: usize = 10_000;
-const MAX_SNIPPET_BYTES: usize = 8_192;
-const MAX_FTS_TEXT_BYTES: usize = 16_384;
-const MAX_SEARCHABLE_TEXT_DB_BYTES: usize = 262_144;
+const MAX_SNIPPET_BYTES: usize = 4_096;
+const MAX_FTS_TEXT_BYTES: usize = 8_192;
+const MAX_SEARCHABLE_TEXT_DB_BYTES: usize = 65_536;
 
 /// Filter pill selector matching UI and MCP `seatool_list_files`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -59,6 +62,7 @@ impl FileFilterPill {
 pub enum FileSortBy {
     #[default]
     Id,
+    Relevance,
     Path,
     SizeDesc,
     MtimeDesc,
@@ -68,6 +72,7 @@ pub enum FileSortBy {
 impl FileSortBy {
     pub fn from_str_opt(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "relevance" | "rank" => Self::Relevance,
             "path" => Self::Path,
             "size_desc" | "sizedesc" => Self::SizeDesc,
             "mtime_desc" | "mtimedesc" => Self::MtimeDesc,
@@ -80,14 +85,51 @@ impl FileSortBy {
 /// Filter + sort criteria for querying `case_index.db`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileQueryFilter {
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub group_name: Option<String>,
     pub pill: FileFilterPill,
     pub partition_index: Option<usize>,
     pub parent_dir: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub name_pattern: Option<String>,
     pub extension: Option<String>,
     #[serde(default)]
     pub magic_category: Option<MagicCategory>,
     pub search_query: String,
     pub sort_by: FileSortBy,
+}
+
+/// Computes filename/path relevance tier (`0..=4`) for a search query (lower is more relevant).
+pub fn compute_search_relevance_rank(name: &str, path: &str, query: &str) -> u8 {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let nl = name.to_ascii_lowercase();
+    if nl == q {
+        return 0;
+    }
+    let pl = path.replace('\\', "/").to_ascii_lowercase();
+    if pl == q || nl.starts_with(&q) {
+        return 1;
+    }
+    if nl.contains(&q) {
+        return 2;
+    }
+    if pl.contains(&q) {
+        return 3;
+    }
+    4
+}
+
+/// Composite numeric score matching SQL `FileSortBy::Relevance` ordering (`rank * 1_000_000 + char_len`).
+pub fn compute_search_relevance_score(name: &str, path: &str, query: &str) -> i64 {
+    (compute_search_relevance_rank(name, path, query) as i64) * 1_000_000
+        + (name.chars().count() as i64)
 }
 
 /// Aggregated file counts by detected true file-header magic category (Autopsy Sort Files by Type).
@@ -114,9 +156,15 @@ pub struct FileFilterCounts {
     pub tagged: usize,
 }
 
-/// Aggregated per-(partition, directory) summary used to build the ownership directory tree.
+/// Aggregated per-(source, partition, directory) summary used to build the ownership directory tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirTreeEntry {
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub source_name: String,
+    #[serde(default)]
+    pub group_name: String,
     pub partition_index: usize,
     pub fs_kind: String,
     pub part_start_sector: u64,
@@ -130,6 +178,7 @@ pub struct DirTreeEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileListRow {
     pub id: usize,
+    pub source_id: String,
     pub path: String,
     pub parent_dir: String,
     pub name: String,
@@ -161,6 +210,8 @@ impl FileListRow {
 /// Filter criteria for querying `timeline_events`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimelineQueryFilter {
+    pub source_id: Option<String>,
+    pub group_name: Option<String>,
     pub source: Option<TimelineSource>,
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
@@ -172,6 +223,7 @@ pub struct TimelineQueryFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFindingDraft {
     pub case_id: String,
+    pub source_id: String,
     pub title: String,
     pub category: FindingCategory,
     pub evidence_anchor: String,
@@ -202,7 +254,7 @@ fn configure_write_pragmas(conn: &Connection) -> Result<(), String> {
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = -32768;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
+        PRAGMA busy_timeout = 60000;
         ",
     )
     .map_err(|e| format!("配置 SQLite PRAGMA 失败: {e}"))
@@ -215,7 +267,7 @@ fn configure_read_pragmas(conn: &Connection) -> Result<(), String> {
         PRAGMA cache_size = -16384;
         PRAGMA mmap_size = 16777216;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
+        PRAGMA busy_timeout = 60000;
         PRAGMA query_only = ON;
         ",
     )
@@ -252,8 +304,32 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             updated_at_utc TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS evidence_sources (
+            source_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            group_name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            path TEXT NOT NULL,
+            container_format TEXT NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            initial_sha256 TEXT NOT NULL,
+            initial_md5 TEXT NOT NULL,
+            parse_status TEXT NOT NULL,
+            parse_tier TEXT NOT NULL,
+            timezone_offset_secs INTEGER,
+            timezone_label TEXT,
+            parent_source_id TEXT,
+            parent_file_id INTEGER,
+            active_dbr_sector INTEGER,
+            volume_json TEXT NOT NULL DEFAULT '{}',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            added_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS files (
             id INTEGER PRIMARY KEY,
+            source_id TEXT NOT NULL DEFAULT 'src-001',
             path TEXT NOT NULL,
             parent_dir TEXT NOT NULL,
             name TEXT NOT NULL,
@@ -483,6 +559,24 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("迁移 files.searchable_text 字段失败: {e}"))?;
     }
 
+    for (tbl, def_val) in [
+        ("files", "'src-001'"),
+        ("file_iocs", "'src-001'"),
+        ("carved_hits", "'src-001'"),
+        ("timeline_events", "'src-001'"),
+        ("host_artifacts", "'src-001'"),
+        ("evidence_bookmarks", "'src-001'"),
+        ("findings_ledger", "''"),
+    ] {
+        if !table_has_column(conn, tbl, "source_id") {
+            let sql = format!(
+                "ALTER TABLE {tbl} ADD COLUMN source_id TEXT NOT NULL DEFAULT {def_val}"
+            );
+            conn.execute(&sql, [])
+                .map_err(|e| format!("迁移 {tbl}.source_id 字段失败: {e}"))?;
+        }
+    }
+
     // Backfill timeline_fts for legacy case_index.db upgraded in-place
     if !had_timeline_fts {
         let has_tl_rows: bool = conn
@@ -508,6 +602,14 @@ fn create_secondary_indexes(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_files_parent_dir ON files(parent_dir, id);
+        CREATE INDEX IF NOT EXISTS idx_files_source_id ON files(source_id, id);
+        CREATE INDEX IF NOT EXISTS idx_files_source_hier ON files(source_id, partition_index, parent_dir, name, id);
+        CREATE INDEX IF NOT EXISTS idx_files_source_flags ON files(source_id, is_deleted, is_hidden, is_ads, sig_mismatch, ioc_count, tag);
+        CREATE INDEX IF NOT EXISTS idx_files_source_parent_dir ON files(source_id, parent_dir, id);
+        CREATE INDEX IF NOT EXISTS idx_files_source_ext ON files(source_id, extension, id);
+        CREATE INDEX IF NOT EXISTS idx_files_source_path_nc ON files(source_id, path COLLATE NOCASE, id);
+        CREATE INDEX IF NOT EXISTS idx_files_source_name_nc ON files(source_id, name COLLATE NOCASE, id);
+        CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256, id);
         CREATE INDEX IF NOT EXISTS idx_files_part_dir ON files(partition_index, parent_dir, id);
         CREATE INDEX IF NOT EXISTS idx_files_ext ON files(extension, id);
         CREATE INDEX IF NOT EXISTS idx_files_path ON files(path, id);
@@ -523,9 +625,14 @@ fn create_secondary_indexes(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_file_iocs_cat ON file_iocs(category, id);
         CREATE INDEX IF NOT EXISTS idx_file_iocs_scope ON file_iocs(scope, id);
         CREATE INDEX IF NOT EXISTS idx_file_iocs_file ON file_iocs(file_id, id);
+        CREATE INDEX IF NOT EXISTS idx_file_iocs_source ON file_iocs(source_id, id);
+        CREATE INDEX IF NOT EXISTS idx_file_iocs_valsha ON file_iocs(value_sha256, source_id);
         CREATE INDEX IF NOT EXISTS idx_timeline_epoch ON timeline_events(epoch_millis, id);
         CREATE INDEX IF NOT EXISTS idx_timeline_source_epoch ON timeline_events(source, epoch_millis, id);
+        CREATE INDEX IF NOT EXISTS idx_timeline_source_id_epoch ON timeline_events(source_id, epoch_millis, id);
         CREATE INDEX IF NOT EXISTS idx_timeline_suspect_epoch ON timeline_events(epoch_millis, id) WHERE is_timestomp_suspect != 0;
+        CREATE INDEX IF NOT EXISTS idx_carved_source ON carved_hits(source_id, id);
+        CREATE INDEX IF NOT EXISTS idx_host_artifacts_source ON host_artifacts(source_id, id);
         CREATE INDEX IF NOT EXISTS idx_file_annotations_file ON file_annotations(file_id, id);
         CREATE INDEX IF NOT EXISTS idx_evidence_edges_from ON evidence_edges(from_node, id);
         CREATE INDEX IF NOT EXISTS idx_evidence_edges_to ON evidence_edges(to_node, id);
@@ -536,10 +643,18 @@ fn create_secondary_indexes(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("创建 case_index.db 索引失败: {e}"))
 }
 
-fn drop_bulk_indexes(conn: &Connection) -> Result<(), String> {
+fn drop_file_bulk_indexes(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
         DROP INDEX IF EXISTS idx_files_parent_dir;
+        DROP INDEX IF EXISTS idx_files_source_id;
+        DROP INDEX IF EXISTS idx_files_source_hier;
+        DROP INDEX IF EXISTS idx_files_source_flags;
+        DROP INDEX IF EXISTS idx_files_source_parent_dir;
+        DROP INDEX IF EXISTS idx_files_source_ext;
+        DROP INDEX IF EXISTS idx_files_source_path_nc;
+        DROP INDEX IF EXISTS idx_files_source_name_nc;
+        DROP INDEX IF EXISTS idx_files_sha256;
         DROP INDEX IF EXISTS idx_files_part_dir;
         DROP INDEX IF EXISTS idx_files_ext;
         DROP INDEX IF EXISTS idx_files_path;
@@ -552,11 +667,23 @@ fn drop_bulk_indexes(conn: &Connection) -> Result<(), String> {
         DROP INDEX IF EXISTS idx_files_sig_mismatch;
         DROP INDEX IF EXISTS idx_files_has_iocs;
         DROP INDEX IF EXISTS idx_files_tagged;
+        ",
+    )
+    .map_err(|e| format!("删除文件表二级索引失败: {e}"))
+}
+
+fn drop_bulk_indexes(conn: &Connection) -> Result<(), String> {
+    drop_file_bulk_indexes(conn)?;
+    conn.execute_batch(
+        "
         DROP INDEX IF EXISTS idx_file_iocs_cat;
         DROP INDEX IF EXISTS idx_file_iocs_scope;
         DROP INDEX IF EXISTS idx_file_iocs_file;
+        DROP INDEX IF EXISTS idx_file_iocs_source;
+        DROP INDEX IF EXISTS idx_file_iocs_valsha;
         DROP INDEX IF EXISTS idx_timeline_epoch;
         DROP INDEX IF EXISTS idx_timeline_source_epoch;
+        DROP INDEX IF EXISTS idx_timeline_source_id_epoch;
         DROP INDEX IF EXISTS idx_timeline_suspect_epoch;
         ",
     )
@@ -734,6 +861,33 @@ impl CaseSqliteStore {
         )
         .map_err(|e| format!("写入 volume_state 失败: {e}"))?;
 
+        let default_sid = published
+            .or(previous)
+            .and_then(|m| m.active_source_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "src-001".to_string());
+        for f in files.iter_mut() {
+            if f.source_id.is_empty() {
+                f.source_id = default_sid.clone();
+            }
+        }
+        for h in iocs.iter_mut() {
+            if h.source_id.is_empty() {
+                h.source_id = default_sid.clone();
+            }
+        }
+        for t in timeline.iter_mut() {
+            if t.source_id.is_empty() {
+                t.source_id = default_sid.clone();
+            }
+        }
+        let mut carved_tagged = carved.to_vec();
+        for c in &mut carved_tagged {
+            if c.source_id.is_empty() {
+                c.source_id = default_sid.clone();
+            }
+        }
+
         // Pre-index external IOC counts & text by file_id if caller supplied explicit IocHitRecord slice.
         let mut extra_ioc_by_file: HashMap<usize, Vec<&IocHitRecord>> = HashMap::new();
         for hit in iocs.iter() {
@@ -755,8 +909,8 @@ impl CaseSqliteStore {
             }
         }
 
-        if !carved.is_empty() {
-            insert_carved_chunks_on_conn(&tx, carved)?;
+        if !carved_tagged.is_empty() {
+            insert_carved_chunks_on_conn(&tx, &carved_tagged)?;
         }
 
         if !timeline.is_empty() {
@@ -772,14 +926,497 @@ impl CaseSqliteStore {
             ",
         );
         if let Some(meta) = published {
+            for src in &meta.sources {
+                let vjson = if meta.active_source_id.as_deref() == Some(src.source_id.as_str()) {
+                    Some(volume_json.as_str())
+                } else {
+                    None
+                };
+                upsert_evidence_source_on_conn(&tx, src, vjson)?;
+            }
             write_published_meta(&tx, meta)?;
         }
         tx.commit().map_err(|e| format!("提交索引快照失败: {e}"))?;
         Ok(next_epoch)
     }
 
-    /// Inserts or updates a batch of file entries in `BEGIN IMMEDIATE` 10,000-row transactions,
-    /// keeping `files_fts` synchronized for immediate substring search.
+    /// Upserts metadata (and optional VolumeAnalysis JSON) for one evidence source into `evidence_sources`.
+    pub fn upsert_evidence_source(
+        &self,
+        src: &crate::case_store::SourceEvidenceMeta,
+        volume: Option<&VolumeAnalysis>,
+    ) -> Result<(), String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 写锁失败".to_string())?;
+        let vol_json = volume
+            .map(|v| serde_json::to_string(v))
+            .transpose()
+            .map_err(|e| format!("序列化单源 VolumeAnalysis 失败: {e}"))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("开启 evidence_sources 更新事务失败: {e}"))?;
+        upsert_evidence_source_on_conn(&tx, src, vol_json.as_deref())?;
+        tx.commit()
+            .map_err(|e| format!("提交 evidence_sources 更新事务失败: {e}"))
+    }
+
+    /// Lists all `SourceEvidenceMeta` rows stored in `evidence_sources`.
+    pub fn list_evidence_sources(&self) -> Result<Vec<crate::case_store::SourceEvidenceMeta>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT meta_json FROM evidence_sources ORDER BY source_id ASC")
+            .map_err(|e| format!("准备 list_evidence_sources 失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("执行 list_evidence_sources 失败: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let json = item.map_err(|e| e.to_string())?;
+            if let Ok(src) = serde_json::from_str::<crate::case_store::SourceEvidenceMeta>(&json) {
+                out.push(src);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads per-source `(active_dbr_sector, VolumeAnalysis)` from `evidence_sources`.
+    pub fn load_source_volume(
+        &self,
+        source_id: &str,
+    ) -> Result<Option<(u64, VolumeAnalysis)>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let row: Option<(Option<i64>, String)> = conn
+            .query_row(
+                "SELECT active_dbr_sector, volume_json FROM evidence_sources WHERE source_id = ?1",
+                [source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("读取单源卷结构失败: {e}"))?;
+        let Some((dbr_opt, vol_json)) = row else {
+            return Ok(None);
+        };
+        if vol_json.trim().is_empty() || vol_json.trim() == "{}" {
+            return Ok(None);
+        }
+        let vol: VolumeAnalysis = serde_json::from_str(&vol_json)
+            .map_err(|e| format!("解析单源 volume_json 失败: {e}"))?;
+        Ok(Some((dbr_opt.unwrap_or(0).max(0) as u64, vol)))
+    }
+
+    /// Lists all analyzed `(source_id, VolumeAnalysis)` pairs stored in `evidence_sources`.
+    pub fn list_source_volumes(&self) -> Result<Vec<(String, VolumeAnalysis)>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_id, volume_json FROM evidence_sources
+                 WHERE TRIM(volume_json) != '' AND TRIM(volume_json) != '{}'
+                 ORDER BY source_id ASC",
+            )
+            .map_err(|e| format!("准备 list_source_volumes 失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("执行 list_source_volumes 失败: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (sid, vol_json) = item.map_err(|e| e.to_string())?;
+            if let Ok(vol) = serde_json::from_str::<VolumeAnalysis>(&vol_json) {
+                out.push((sid, vol));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically replaces all indexed rows belonging ONLY to `source_id` without disturbing
+    /// any other evidence source in the same case.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_source_index(
+        &self,
+        source_id: &str,
+        dbr_sector: u64,
+        volume: &VolumeAnalysis,
+        files: &mut [ForensicFileEntry],
+        iocs: &mut [IocHitRecord],
+        carved: &mut [CarvedHit],
+        timeline: &mut [TimelineEvent],
+        host_artifacts: &mut [HostArtifactRecord],
+        published_meta: &crate::case_store::CaseMeta,
+    ) -> Result<u64, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 写锁失败".to_string())?;
+        let volume_json = serde_json::to_string(volume)
+            .map_err(|e| format!("序列化 VolumeAnalysis 失败: {e}"))?;
+        let now_utc = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+
+        // Delete FTS entries belonging to this source_id BEFORE deleting base rows
+        tx.execute(
+            "DELETE FROM files_fts WHERE rowid IN (SELECT id FROM files WHERE source_id = ?1)",
+            [source_id],
+        )
+        .map_err(|e| format!("删除单源 files_fts 失败: {e}"))?;
+        tx.execute(
+            "DELETE FROM timeline_fts WHERE rowid IN (SELECT id FROM timeline_events WHERE source_id = ?1)",
+            [source_id],
+        )
+        .map_err(|e| format!("删除单源 timeline_fts 失败: {e}"))?;
+
+        for tbl in [
+            "file_iocs",
+            "carved_hits",
+            "timeline_events",
+            "host_artifacts",
+            "files",
+        ] {
+            let sql = format!("DELETE FROM {tbl} WHERE source_id = ?1");
+            tx.execute(&sql, [source_id])
+                .map_err(|e| format!("清理单源 {tbl} 失败: {e}"))?;
+        }
+
+        // Bind source-scoped stable file identities so IDs never collide across sources
+        let img_key = published_meta
+            .find_source(source_id)
+            .map(|s| format!("{}::{}", s.source_id, s.initial_sha256))
+            .unwrap_or_else(|| source_id.to_string());
+        for f in files.iter_mut() {
+            f.source_id = source_id.to_string();
+        }
+        let mut old_id_to_new: HashMap<usize, usize> = HashMap::with_capacity(files.len());
+        {
+            let mut max_fid: usize = tx
+                .query_row(
+                    "SELECT MAX(COALESCE((SELECT MAX(id) FROM file_identity), 0),
+                                 COALESCE((SELECT MAX(id) FROM files), 0),
+                                 COALESCE((SELECT MAX(file_id) FROM file_annotations), 0),
+                                 COALESCE((SELECT MAX(file_id) FROM evidence_bookmarks), 0))",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            let mut lookup = tx
+                .prepare("SELECT id, tag FROM file_identity WHERE image = ?1 AND object_key = ?2")
+                .map_err(|e| e.to_string())?;
+            let mut seed = tx
+                .prepare("INSERT INTO file_identity(id, image, object_key, tag) VALUES(?1, ?2, ?3, ?4)")
+                .map_err(|e| e.to_string())?;
+            let mut occurrences = HashMap::new();
+            for f in files.iter_mut() {
+                let local_id = f.id;
+                let key = file_object_key(f, &mut occurrences);
+                if let Some((existing_id, tag)) = lookup
+                    .query_row(params![&img_key, &key], |r| {
+                        Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize))
+                    })
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                {
+                    f.id = existing_id;
+                    f.tag = EvidenceTag::from_index(tag);
+                } else {
+                    max_fid += 1;
+                    f.id = max_fid;
+                    seed.execute(params![f.id as i64, &img_key, &key, f.tag.to_index()])
+                        .map_err(|e| e.to_string())?;
+                }
+                if local_id > 0 {
+                    old_id_to_new.insert(local_id, f.id);
+                }
+            }
+        }
+
+        // Assign globally unique IDs for iocs, carved, timeline, host_artifacts and remap file_ids
+        let mut next_ioc_id: u64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM file_iocs", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as u64;
+        for h in iocs.iter_mut() {
+            next_ioc_id += 1;
+            h.id = next_ioc_id;
+            h.source_id = source_id.to_string();
+            h.file_id = h.file_id.and_then(|fid| old_id_to_new.get(&fid).copied());
+        }
+
+        let mut next_carved_id: u64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM carved_hits", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as u64;
+        for c in carved.iter_mut() {
+            next_carved_id += 1;
+            c.id = next_carved_id;
+            c.source_id = source_id.to_string();
+        }
+
+        let mut next_tl_id: u64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM timeline_events", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as u64;
+        for ev in timeline.iter_mut() {
+            next_tl_id += 1;
+            ev.id = next_tl_id;
+            ev.source_id = source_id.to_string();
+            ev.file_id = ev.file_id.and_then(|fid| old_id_to_new.get(&fid).copied());
+        }
+
+        let mut next_ha_id: u64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM host_artifacts", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as u64;
+        for ha in host_artifacts.iter_mut() {
+            next_ha_id += 1;
+            ha.id = next_ha_id;
+            ha.source_id = source_id.to_string();
+            ha.file_id = ha.file_id.and_then(|fid| old_id_to_new.get(&fid).copied());
+        }
+
+        let mut extra_ioc_by_file: HashMap<usize, Vec<&IocHitRecord>> = HashMap::new();
+        for hit in iocs.iter() {
+            if let Some(fid) = hit.file_id {
+                extra_ioc_by_file.entry(fid).or_default().push(hit);
+            }
+        }
+
+        let bulk_drop_file_indexes = files.len() >= 5_000;
+        if bulk_drop_file_indexes {
+            drop_file_bulk_indexes(&tx)?;
+        }
+        insert_files_chunks_on_conn(&tx, files, Some(&extra_ioc_by_file))?;
+        if bulk_drop_file_indexes {
+            create_secondary_indexes(&tx)?;
+        }
+        if !iocs.is_empty() {
+            insert_iocs_chunks_on_conn(&tx, iocs)?;
+        } else {
+            let synth = synthesize_ioc_records_from_files(files);
+            if !synth.is_empty() {
+                let mut synth_shifted = synth;
+                for h in &mut synth_shifted {
+                    next_ioc_id += 1;
+                    h.id = next_ioc_id;
+                    h.source_id = source_id.to_string();
+                }
+                insert_iocs_chunks_on_conn(&tx, &synth_shifted)?;
+            }
+        }
+        if !carved.is_empty() {
+            insert_carved_chunks_on_conn(&tx, carved)?;
+        }
+        if !timeline.is_empty() {
+            insert_timeline_chunks_on_conn(&tx, timeline)?;
+        }
+        if !host_artifacts.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO host_artifacts
+                     (id, source_id, os_family, category, subject, detail, timestamp_utc, source_path, file_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(|e| format!("准备写入单源 host_artifacts 失败: {e}"))?;
+            for item in host_artifacts.iter() {
+                stmt.execute(params![
+                    item.id as i64,
+                    item.source_id,
+                    item.os_family,
+                    item.category,
+                    item.subject,
+                    item.detail,
+                    item.timestamp_utc,
+                    item.source_path,
+                    item.file_id.map(|v| v as i64),
+                ])
+                .map_err(|e| format!("插入单源 host_artifacts 失败: {e}"))?;
+            }
+        }
+
+        let prev_epoch: i64 = tx
+            .query_row(
+                "SELECT snapshot_epoch FROM volume_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取 snapshot_epoch 失败: {e}"))?
+            .unwrap_or(0);
+        let next_epoch = (prev_epoch.max(0) as u64).saturating_add(1);
+
+        if published_meta.active_source_id.as_deref() == Some(source_id) || prev_epoch == 0 {
+            tx.execute(
+                "INSERT INTO volume_state (id, dbr_sector, snapshot_epoch, volume_json, updated_at_utc)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dbr_sector = excluded.dbr_sector,
+                    snapshot_epoch = excluded.snapshot_epoch,
+                    volume_json = excluded.volume_json,
+                    updated_at_utc = excluded.updated_at_utc",
+                params![dbr_sector as i64, next_epoch as i64, volume_json, now_utc],
+            )
+            .map_err(|e| format!("同步 volume_state 失败: {e}"))?;
+        } else {
+            tx.execute(
+                "UPDATE volume_state SET snapshot_epoch = ?1, updated_at_utc = ?2 WHERE id = 1",
+                params![next_epoch as i64, now_utc],
+            )
+            .map_err(|e| format!("递增 snapshot_epoch 失败: {e}"))?;
+        }
+
+        if let Some(src) = published_meta.find_source(source_id) {
+            upsert_evidence_source_on_conn(&tx, src, Some(&volume_json))?;
+        }
+        write_published_meta(&tx, published_meta)?;
+        tx.commit().map_err(|e| format!("提交单源索引快照失败: {e}"))?;
+        Ok(next_epoch)
+    }
+
+    /// Removes all indexed rows for `source_id` without disturbing other sources.
+    pub fn delete_source_data(
+        &self,
+        source_id: &str,
+        meta: &crate::case_store::CaseMeta,
+    ) -> Result<u64, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 写锁失败".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM files_fts WHERE rowid IN (SELECT id FROM files WHERE source_id = ?1)",
+            [source_id],
+        )
+        .map_err(|e| format!("清理 files_fts 失败: {e}"))?;
+        tx.execute(
+            "DELETE FROM timeline_fts WHERE rowid IN (SELECT id FROM timeline_events WHERE source_id = ?1)",
+            [source_id],
+        )
+        .map_err(|e| format!("清理 timeline_fts 失败: {e}"))?;
+        for tbl in [
+            "file_iocs",
+            "carved_hits",
+            "timeline_events",
+            "host_artifacts",
+            "files",
+            "evidence_sources",
+        ] {
+            let sql = format!("DELETE FROM {tbl} WHERE source_id = ?1");
+            tx.execute(&sql, [source_id])
+                .map_err(|e| format!("删除 {tbl} 单源记录失败: {e}"))?;
+        }
+
+        let prev_epoch: i64 = tx
+            .query_row("SELECT snapshot_epoch FROM volume_state WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(0);
+        let next_epoch = (prev_epoch.max(0) as u64).saturating_add(1);
+        let now_utc = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        if let Some(active) = meta.active_source() {
+            let active_vol: Option<(Option<i64>, String)> = tx
+                .query_row(
+                    "SELECT active_dbr_sector, volume_json FROM evidence_sources WHERE source_id = ?1",
+                    [&active.source_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let (dbr, vjson) = active_vol.unwrap_or((Some(0), "{}".to_string()));
+            tx.execute(
+                "INSERT INTO volume_state (id, dbr_sector, snapshot_epoch, volume_json, updated_at_utc)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dbr_sector = excluded.dbr_sector,
+                    snapshot_epoch = excluded.snapshot_epoch,
+                    volume_json = excluded.volume_json,
+                    updated_at_utc = excluded.updated_at_utc",
+                params![dbr.unwrap_or(0), next_epoch as i64, vjson, now_utc],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "INSERT INTO volume_state (id, dbr_sector, snapshot_epoch, volume_json, updated_at_utc)
+                 VALUES (1, -1, ?1, '{}', ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dbr_sector = -1,
+                    snapshot_epoch = excluded.snapshot_epoch,
+                    volume_json = '{}',
+                    updated_at_utc = excluded.updated_at_utc",
+                params![next_epoch as i64, now_utc],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        write_published_meta(&tx, meta)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(next_epoch)
+    }
+
+    /// Shifts persisted timeline timestamps for `source_id` when timezone calibration changes.
+    pub fn shift_source_timestamps(&self, source_id: &str, delta_secs: i32) -> Result<usize, String> {
+        if delta_secs == 0 {
+            return Ok(0);
+        }
+        let delta_ms = -(delta_secs as i64) * 1000;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 写锁失败".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("开启时区平移事务失败: {e}"))?;
+        let rows: Vec<(i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, epoch_millis FROM timeline_events
+                     WHERE source_id = ?1 AND epoch_millis > 0",
+                )
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        let updated = rows.len();
+        {
+            let mut upd = tx
+                .prepare("UPDATE timeline_events SET epoch_millis = ?1, timestamp_utc = ?2 WHERE id = ?3")
+                .map_err(|e| e.to_string())?;
+            for (id, ms) in rows {
+                let new_ms = ms + delta_ms;
+                let ts_str = chrono::DateTime::<Utc>::from_timestamp_millis(new_ms)
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                upd.execute(params![new_ms, ts_str, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute(
+            "UPDATE volume_state SET snapshot_epoch = snapshot_epoch + 1 WHERE id = 1",
+            [],
+        )
+        .ok();
+        tx.commit().map_err(|e| format!("提交时区平移失败: {e}"))?;
+        Ok(updated)
+    }
+
+    /// Inserts or updates a batch of file entries, dropping file-table secondary indexes
+    /// when initializing a large empty table in one atomic transaction.
     pub fn insert_files_batch(&self, files: &[ForensicFileEntry]) -> Result<(), String> {
         if files.is_empty() {
             return Ok(());
@@ -788,6 +1425,22 @@ impl CaseSqliteStore {
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 写锁失败".to_string())?;
+        let is_empty_files: bool = if files.len() >= BATCH_COMMIT_ROWS {
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if is_empty_files {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            drop_file_bulk_indexes(&tx)?;
+            insert_files_chunks_on_conn(&tx, files, None)?;
+            create_secondary_indexes(&tx)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         for batch in files.chunks(BATCH_COMMIT_ROWS) {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -796,6 +1449,28 @@ impl CaseSqliteStore {
             tx.commit().map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Streams multi-chunk file inserts under a single `BEGIN IMMEDIATE` transaction
+    /// with file-table secondary indexes dropped during ingest and rebuilt before commit.
+    pub fn bulk_insert_files_with<F>(&self, f: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut BulkFileInserter<'_>) -> Result<(), String>,
+    {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 写锁失败".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        drop_file_bulk_indexes(&tx)?;
+        {
+            let mut inserter = BulkFileInserter::new(&tx)?;
+            f(&mut inserter)?;
+        }
+        create_secondary_indexes(&tx)?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Counts matching files for the given `FileQueryFilter`.
@@ -839,61 +1514,145 @@ impl CaseSqliteStore {
 
     /// Computes filter badge counts across all indexed files in a single scan.
     pub fn get_filter_counts(&self) -> Result<FileFilterCounts, String> {
+        self.get_filter_counts_scoped(None, None)
+    }
+
+    /// Computes filter badge counts scoped to optional `source_id` / `group_name`.
+    pub fn get_filter_counts_scoped(
+        &self,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<FileFilterCounts, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        conn.query_row(
+        let mut conds = Vec::new();
+        let mut pvec = Vec::new();
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
             "SELECT
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN ioc_count > 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN is_deleted != 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN is_hidden != 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN is_ads != 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN sig_mismatch != 0 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tag != 0 THEN 1 ELSE 0 END), 0)
-             FROM files",
-            [],
-            |row| {
-                Ok(FileFilterCounts {
-                    all: row.get::<_, i64>(0)?.max(0) as usize,
-                    has_iocs: row.get::<_, i64>(1)?.max(0) as usize,
-                    deleted: row.get::<_, i64>(2)?.max(0) as usize,
-                    hidden: row.get::<_, i64>(3)?.max(0) as usize,
-                    ads: row.get::<_, i64>(4)?.max(0) as usize,
-                    sig_mismatch: row.get::<_, i64>(5)?.max(0) as usize,
-                    tagged: row.get::<_, i64>(6)?.max(0) as usize,
-                })
-            },
-        )
+                COALESCE(SUM(CASE WHEN f.ioc_count > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.is_deleted != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.is_hidden != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.is_ads != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.sig_mismatch != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.tag != 0 THEN 1 ELSE 0 END), 0)
+             FROM files f WHERE {where_sql}"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备统计文件过滤计数失败: {e}"))?;
+        stmt.query_row(params_from_iter(pvec.iter()), |row| {
+            Ok(FileFilterCounts {
+                all: row.get::<_, i64>(0)?.max(0) as usize,
+                has_iocs: row.get::<_, i64>(1)?.max(0) as usize,
+                deleted: row.get::<_, i64>(2)?.max(0) as usize,
+                hidden: row.get::<_, i64>(3)?.max(0) as usize,
+                ads: row.get::<_, i64>(4)?.max(0) as usize,
+                sig_mismatch: row.get::<_, i64>(5)?.max(0) as usize,
+                tagged: row.get::<_, i64>(6)?.max(0) as usize,
+            })
+        })
         .map_err(|e| format!("统计文件过滤计数失败: {e}"))
+    }
+
+    /// Computes filter badge counts under the active `FileQueryFilter` scope (ignoring `pill`).
+    pub fn get_filter_counts_for_filter(
+        &self,
+        filter: &FileQueryFilter,
+    ) -> Result<FileFilterCounts, String> {
+        let mut no_pill = filter.clone();
+        no_pill.pill = FileFilterPill::All;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let clauses = build_filter_clauses(&conn, &no_pill);
+        let sql = format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN f.ioc_count > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.is_deleted != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.is_hidden != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.is_ads != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.sig_mismatch != 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN f.tag != 0 THEN 1 ELSE 0 END), 0)
+             FROM files f {} WHERE {}",
+            clauses.join_sql, clauses.where_sql
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("准备筛选范围过滤计数失败: {e}"))?;
+        stmt.query_row(params_from_iter(clauses.params.iter()), |row| {
+            Ok(FileFilterCounts {
+                all: row.get::<_, i64>(0)?.max(0) as usize,
+                has_iocs: row.get::<_, i64>(1)?.max(0) as usize,
+                deleted: row.get::<_, i64>(2)?.max(0) as usize,
+                hidden: row.get::<_, i64>(3)?.max(0) as usize,
+                ads: row.get::<_, i64>(4)?.max(0) as usize,
+                sig_mismatch: row.get::<_, i64>(5)?.max(0) as usize,
+                tagged: row.get::<_, i64>(6)?.max(0) as usize,
+            })
+        })
+        .map_err(|e| format!("统计筛选范围过滤计数失败: {e}"))
     }
 
     /// Returns sorted distinct `parent_dir`s and lowercase `extension`s present in `files`.
     pub fn list_distinct_dirs_and_exts(&self) -> Result<(Vec<String>, Vec<String>), String> {
+        self.list_distinct_dirs_and_exts_scoped(None, None)
+    }
+
+    /// Returns sorted distinct `parent_dir`s and lowercase `extension`s scoped by source/group.
+    pub fn list_distinct_dirs_and_exts_scoped(
+        &self,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut conds = vec!["f.parent_dir != ''".to_string()];
+        let mut pvec = Vec::new();
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+        let dir_sql = format!(
+            "SELECT DISTINCT f.parent_dir FROM files f WHERE {} ORDER BY f.parent_dir ASC",
+            conds.join(" AND ")
+        );
         let mut dirs = Vec::new();
         {
             let mut stmt = conn
-                .prepare("SELECT DISTINCT parent_dir FROM files WHERE parent_dir != '' ORDER BY parent_dir ASC")
+                .prepare(&dir_sql)
                 .map_err(|e| format!("查询目录列表失败: {e}"))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map(params_from_iter(pvec.iter()), |r| r.get::<_, String>(0))
                 .map_err(|e| format!("遍历目录列表失败: {e}"))?;
             for item in rows {
                 dirs.push(item.map_err(|e| format!("读取目录项失败: {e}"))?);
             }
         }
+
+        let mut ext_conds = vec!["f.extension != ''".to_string()];
+        let mut ext_pvec = Vec::new();
+        append_source_scope_cond("f", source_id, group_name, &mut ext_conds, &mut ext_pvec);
+        let ext_sql = format!(
+            "SELECT DISTINCT f.extension FROM files f WHERE {} ORDER BY f.extension ASC",
+            ext_conds.join(" AND ")
+        );
         let mut exts = Vec::new();
         {
             let mut stmt = conn
-                .prepare("SELECT DISTINCT extension FROM files WHERE extension != '' ORDER BY extension ASC")
+                .prepare(&ext_sql)
                 .map_err(|e| format!("查询扩展名列表失败: {e}"))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map(params_from_iter(ext_pvec.iter()), |r| r.get::<_, String>(0))
                 .map_err(|e| format!("遍历扩展名列表失败: {e}"))?;
             for item in rows {
                 exts.push(item.map_err(|e| format!("读取扩展名项失败: {e}"))?);
@@ -904,15 +1663,37 @@ impl CaseSqliteStore {
 
     /// Counts files grouped by detected true file-header magic category.
     pub fn get_magic_category_counts(&self) -> Result<MagicCategoryCounts, String> {
+        self.get_magic_category_counts_scoped(None, None)
+    }
+
+    /// Counts files grouped by magic category scoped to optional `source_id` / `group_name`.
+    pub fn get_magic_category_counts_scoped(
+        &self,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<MagicCategoryCounts, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut conds = Vec::new();
+        let mut pvec = Vec::new();
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT f.header_magic_desc, f.extension, f.has_visible_strings, COUNT(*)
+             FROM files f WHERE {where_sql}
+             GROUP BY f.header_magic_desc, f.extension, f.has_visible_strings"
+        );
         let mut stmt = conn
-            .prepare("SELECT header_magic_desc, extension, has_visible_strings, COUNT(*) FROM files GROUP BY header_magic_desc, extension, has_visible_strings")
+            .prepare(&sql)
             .map_err(|e| format!("准备文件头类型统计失败: {e}"))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params_from_iter(pvec.iter()), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -937,44 +1718,74 @@ impl CaseSqliteStore {
         Ok(out)
     }
 
-    /// Aggregates file and anomaly counts grouped by `(partition_index, parent_dir)`.
+    /// Aggregates file and anomaly counts grouped by `(source_id, partition_index, parent_dir)`.
     pub fn list_partition_dir_tree(&self) -> Result<Vec<DirTreeEntry>, String> {
+        self.list_partition_dir_tree_scoped(None, None)
+    }
+
+    /// Scoped directory tree aggregation across all or selected sources/groups.
+    pub fn list_partition_dir_tree_scoped(
+        &self,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<Vec<DirTreeEntry>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut conds = Vec::new();
+        let mut pvec = Vec::new();
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT f.source_id,
+                    COALESCE(es.display_name, f.source_id),
+                    COALESCE(es.group_name, '默认分组'),
+                    f.partition_index,
+                    MIN(f.fs_kind),
+                    MIN(f.part_start_sector),
+                    f.parent_dir,
+                    COUNT(*),
+                    COALESCE(SUM(CASE
+                        WHEN f.is_deleted != 0
+                          OR f.is_ads != 0
+                          OR f.sig_mismatch != 0
+                          OR f.ioc_count > 0
+                          OR f.timestomp_anomaly IS NOT NULL
+                          OR COALESCE(f.recycle_orig_path, '') != ''
+                          OR (LOWER(f.parent_dir) LIKE '/$recycle.bin%' AND (LOWER(f.name) LIKE '$r%' OR LOWER(f.name) LIKE '$i%'))
+                          OR (
+                              f.is_hidden != 0
+                              AND LOWER(f.name) NOT IN ('desktop.ini', 'thumbs.db', 'wpsettings.dat', 'indexervolumeguid', '.ds_store')
+                              AND NOT (f.fs_kind = 'NTFS' AND f.name LIKE '$%' AND LOWER(f.parent_dir) NOT LIKE '/$recycle.bin%')
+                              AND LOWER(f.parent_dir) NOT LIKE '/system volume information%'
+                          )
+                        THEN 1 ELSE 0 END), 0)
+             FROM files f
+             LEFT JOIN evidence_sources es ON es.source_id = f.source_id
+             WHERE {where_sql}
+             GROUP BY f.source_id, f.partition_index, f.parent_dir
+             ORDER BY COALESCE(es.group_name, '默认分组') ASC, f.source_id ASC, f.partition_index ASC, f.parent_dir ASC"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT partition_index, MIN(fs_kind), MIN(part_start_sector), parent_dir, COUNT(*),
-                        COALESCE(SUM(CASE
-                            WHEN is_deleted != 0
-                              OR is_ads != 0
-                              OR sig_mismatch != 0
-                              OR ioc_count > 0
-                              OR timestomp_anomaly IS NOT NULL
-                              OR COALESCE(recycle_orig_path, '') != ''
-                              OR (LOWER(parent_dir) LIKE '/$recycle.bin%' AND (LOWER(name) LIKE '$r%' OR LOWER(name) LIKE '$i%'))
-                              OR (
-                                  is_hidden != 0
-                                  AND LOWER(name) NOT IN ('desktop.ini', 'thumbs.db', 'wpsettings.dat', 'indexervolumeguid', '.ds_store')
-                                  AND NOT (fs_kind = 'NTFS' AND name LIKE '$%' AND LOWER(parent_dir) NOT LIKE '/$recycle.bin%')
-                                  AND LOWER(parent_dir) NOT LIKE '/system volume information%'
-                              )
-                            THEN 1 ELSE 0 END), 0)
-                 FROM files
-                 GROUP BY partition_index, parent_dir
-                 ORDER BY partition_index ASC, parent_dir ASC",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("准备分区目录树聚合查询失败: {e}"))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params_from_iter(pvec.iter()), |r| {
                 Ok(DirTreeEntry {
-                    partition_index: r.get::<_, i64>(0)?.max(0) as usize,
-                    fs_kind: r.get(1)?,
-                    part_start_sector: r.get::<_, i64>(2)?.max(0) as u64,
-                    parent_dir: r.get(3)?,
-                    file_count: r.get::<_, i64>(4)?.max(0) as usize,
-                    anomaly_count: r.get::<_, i64>(5)?.max(0) as usize,
+                    source_id: r.get(0)?,
+                    source_name: r.get(1)?,
+                    group_name: r.get(2)?,
+                    partition_index: r.get::<_, i64>(3)?.max(0) as usize,
+                    fs_kind: r.get(4)?,
+                    part_start_sector: r.get::<_, i64>(5)?.max(0) as u64,
+                    parent_dir: r.get(6)?,
+                    file_count: r.get::<_, i64>(7)?.max(0) as usize,
+                    anomaly_count: r.get::<_, i64>(8)?.max(0) as usize,
                 })
             })
             .map_err(|e| format!("执行分区目录树聚合查询失败: {e}"))?;
@@ -996,6 +1807,75 @@ impl CaseSqliteStore {
         conn.query_row(&sql, [file_id as i64], row_to_file_entry)
             .optional()
             .map_err(|e| format!("按 ID 查询文件失败: {e}"))
+    }
+
+    /// Fetches multiple `ForensicFileEntry` rows by explicit `ids`, optionally scoped by
+    /// `source_id` / `group_name`, preserving `f.id ASC` order.
+    pub fn query_files_by_ids(
+        &self,
+        ids: &[usize],
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<Vec<ForensicFileEntry>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let cols = file_select_cols_on_conn(&conn);
+        let mut out = Vec::new();
+        for chunk in ids.chunks(400) {
+            let mut conds = Vec::new();
+            let mut pvec: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 3);
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            conds.push(format!("f.id IN ({placeholders})"));
+            for &id in chunk {
+                pvec.push(SqlValue::Integer(id as i64));
+            }
+            append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+            let sql = format!(
+                "SELECT {cols} FROM files f WHERE {} ORDER BY f.id ASC",
+                conds.join(" AND ")
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("准备按 ID 批量查询文件失败: {e}"))?;
+            let rows = stmt
+                .query_map(params_from_iter(pvec.iter()), row_to_file_entry)
+                .map_err(|e| format!("执行按 ID 批量查询文件失败: {e}"))?;
+            for r in rows {
+                out.push(r.map_err(|e| format!("解析文件行失败: {e}"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `(file_count, ioc_count, timeline_count, host_artifact_count, carved_count)`
+    /// persisted in SQLite for `source_id`.
+    pub fn source_artifact_counts(
+        &self,
+        source_id: &str,
+    ) -> Result<(usize, usize, usize, usize, usize), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let count_tbl = |tbl: &str| -> Result<usize, String> {
+            let sql = format!("SELECT COUNT(*) FROM {tbl} WHERE source_id = ?1");
+            let cnt: i64 = conn
+                .query_row(&sql, [source_id], |r| r.get(0))
+                .map_err(|e| format!("统计 {tbl} 数量失败: {e}"))?;
+            Ok(cnt.max(0) as usize)
+        };
+        Ok((
+            count_tbl("files")?,
+            count_tbl("file_iocs")?,
+            count_tbl("timeline_events")?,
+            count_tbl("host_artifacts")?,
+            count_tbl("carved_hits")?,
+        ))
     }
 
     /// Updates `tag` on a file entry, returning `true` if a row existed and was updated.
@@ -1154,19 +2034,37 @@ impl CaseSqliteStore {
 
     /// Counts normalized IOC records matching the optional category and `PublicRoutable` filter.
     pub fn count_iocs(&self, category: Option<&str>, public_only: bool) -> Result<usize, String> {
+        self.count_iocs_scoped(category, public_only, None, None)
+    }
+
+    /// Counts IOCs scoped to optional `source_id` / `group_name`.
+    pub fn count_iocs_scoped(
+        &self,
+        category: Option<&str>,
+        public_only: bool,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<usize, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from("SELECT COUNT(*) FROM file_iocs WHERE 1=1");
+        let mut conds = Vec::new();
         let mut params_vec: Vec<SqlValue> = Vec::new();
         if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND category = ?");
-            params_vec.push(SqlValue::Text(cat.to_string()));
+            conds.push("i.category = ?".to_string());
+            params_vec.push(SqlValue::Text(normalize_ioc_category_filter(cat)));
         }
         if public_only {
-            sql.push_str(" AND scope = 'PublicRoutable'");
+            conds.push("i.scope = 'PublicRoutable'".to_string());
         }
+        append_source_scope_cond("i", source_id, group_name, &mut conds, &mut params_vec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!("SELECT COUNT(*) FROM file_iocs i WHERE {where_sql}");
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("准备 count_iocs 语句失败: {e}"))?;
@@ -1184,23 +2082,43 @@ impl CaseSqliteStore {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<IocHitRecord>, String> {
+        self.query_iocs_scoped(category, public_only, None, None, offset, limit)
+    }
+
+    /// Queries IOC records scoped to optional `source_id` / `group_name`.
+    pub fn query_iocs_scoped(
+        &self,
+        category: Option<&str>,
+        public_only: bool,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<IocHitRecord>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from(
-            "SELECT id, file_id, category, value, value_sha256, scope, rule_id, file_offset, disk_offset, validator_note
-             FROM file_iocs WHERE 1=1",
-        );
+        let mut conds = Vec::new();
         let mut params_vec: Vec<SqlValue> = Vec::new();
         if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND category = ?");
-            params_vec.push(SqlValue::Text(cat.to_string()));
+            conds.push("i.category = ?".to_string());
+            params_vec.push(SqlValue::Text(normalize_ioc_category_filter(cat)));
         }
         if public_only {
-            sql.push_str(" AND scope = 'PublicRoutable'");
+            conds.push("i.scope = 'PublicRoutable'".to_string());
         }
-        sql.push_str(" ORDER BY id ASC LIMIT ? OFFSET ?");
+        append_source_scope_cond("i", source_id, group_name, &mut conds, &mut params_vec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT i.id, i.source_id, i.file_id, i.category, i.value, i.value_sha256, i.scope,
+                    i.rule_id, i.file_offset, i.disk_offset, i.validator_note
+             FROM file_iocs i WHERE {where_sql} ORDER BY i.id ASC LIMIT ? OFFSET ?"
+        );
         params_vec.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
         params_vec.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
 
@@ -1209,18 +2127,19 @@ impl CaseSqliteStore {
             .map_err(|e| format!("准备 query_iocs 语句失败: {e}"))?;
         let rows = stmt
             .query_map(params_from_iter(params_vec.iter()), |r| {
-                let scope_str: String = r.get(5)?;
+                let scope_str: String = r.get(6)?;
                 Ok(IocHitRecord {
                     id: r.get::<_, i64>(0)? as u64,
-                    file_id: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as usize),
-                    category: r.get(2)?,
-                    value: r.get(3)?,
-                    value_sha256: r.get(4)?,
+                    source_id: r.get(1)?,
+                    file_id: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as usize),
+                    category: r.get(3)?,
+                    value: r.get(4)?,
+                    value_sha256: r.get(5)?,
                     scope: ioc_scope_from_str(&scope_str),
-                    rule_id: r.get(6)?,
-                    file_offset: r.get::<_, i64>(7)? as u64,
-                    disk_offset: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-                    validator_note: r.get(9)?,
+                    rule_id: r.get(7)?,
+                    file_offset: r.get::<_, i64>(8)? as u64,
+                    disk_offset: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                    validator_note: r.get(10)?,
                 })
             })
             .map_err(|e| format!("执行 query_iocs 失败: {e}"))?;
@@ -1229,6 +2148,333 @@ impl CaseSqliteStore {
             out.push(item.map_err(|e| format!("读取 IOC 行失败: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// Queries IOC values appearing in >= `min_sources` distinct evidence sources across the case.
+    pub fn query_cross_source_ioc_collisions(
+        &self,
+        category: Option<&str>,
+        public_only: bool,
+        min_sources: usize,
+        group_name: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<CrossSourceIocCollision>), String> {
+        let min_src = min_sources.max(2);
+        let grp_filter = group_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+        let grp_like = grp_filter.as_deref().map(escape_sql_like_prefix);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut conds = Vec::new();
+        let mut pvec: Vec<SqlValue> = Vec::new();
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            conds.push("i.category = ?".to_string());
+            pvec.push(SqlValue::Text(normalize_ioc_category_filter(cat)));
+        }
+        if public_only {
+            conds.push("i.scope = 'PublicRoutable'".to_string());
+        }
+        append_source_scope_cond("i", None, grp_filter.as_deref(), &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM (
+                SELECT i.category, i.value_sha256
+                FROM file_iocs i
+                WHERE {where_sql}
+                GROUP BY i.category, i.value_sha256
+                HAVING COUNT(DISTINCT i.source_id) >= ?
+            )"
+        );
+        let mut count_params = pvec.clone();
+        count_params.push(SqlValue::Integer(min_src as i64));
+        let total: i64 = conn
+            .prepare(&count_sql)
+            .map_err(|e| format!("准备跨源 IOC 碰撞计数失败: {e}"))?
+            .query_row(params_from_iter(count_params.iter()), |r| r.get(0))
+            .map_err(|e| format!("执行跨源 IOC 碰撞计数失败: {e}"))?;
+
+        let group_sql = format!(
+            "SELECT i.category, MIN(i.value), i.value_sha256, MIN(i.scope),
+                    COUNT(DISTINCT i.source_id) AS src_cnt, COUNT(*) AS hit_cnt
+             FROM file_iocs i
+             WHERE {where_sql}
+             GROUP BY i.category, i.value_sha256
+             HAVING COUNT(DISTINCT i.source_id) >= ?
+             ORDER BY src_cnt DESC, hit_cnt DESC, i.category ASC, MIN(i.value) ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut grp_params = pvec;
+        grp_params.push(SqlValue::Integer(min_src as i64));
+        grp_params.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        grp_params.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+
+        let mut stmt = conn
+            .prepare(&group_sql)
+            .map_err(|e| format!("准备跨源 IOC 碰撞查询失败: {e}"))?;
+        let groups: Vec<(String, String, String, String, usize, usize)> = stmt
+            .query_map(params_from_iter(grp_params.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?.max(0) as usize,
+                    r.get::<_, i64>(5)?.max(0) as usize,
+                ))
+            })
+            .map_err(|e| format!("执行跨源 IOC 碰撞查询失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut distinct_src_stmt = conn
+            .prepare(
+                "SELECT DISTINCT i.source_id, COALESCE(es.group_name, '默认分组')
+                 FROM file_iocs i
+                 LEFT JOIN evidence_sources es ON es.source_id = i.source_id
+                 WHERE i.category = ?1 AND i.value_sha256 = ?2
+                   AND (?3 IS NULL OR es.group_name = ?3 OR es.group_name LIKE ?4 ESCAPE '\\')
+                 ORDER BY i.source_id ASC",
+            )
+            .map_err(|e| format!("准备跨源 IOC 源集合查询失败: {e}"))?;
+
+        let mut sample_stmt = conn
+            .prepare(
+                "SELECT source_id, group_name, file_id, path, file_offset, disk_offset FROM (
+                    SELECT i.source_id, COALESCE(es.group_name, '默认分组') AS group_name,
+                           i.file_id, f.path, i.file_offset, i.disk_offset, i.id,
+                           ROW_NUMBER() OVER (PARTITION BY i.source_id ORDER BY i.id ASC) AS rn
+                    FROM file_iocs i
+                    LEFT JOIN evidence_sources es ON es.source_id = i.source_id
+                    LEFT JOIN files f ON f.id = i.file_id
+                    WHERE i.category = ?1 AND i.value_sha256 = ?2
+                      AND (?3 IS NULL OR es.group_name = ?3 OR es.group_name LIKE ?4 ESCAPE '\\')
+                 )
+                 WHERE rn <= 4
+                 ORDER BY rn ASC, source_id ASC, id ASC
+                 LIMIT 24",
+            )
+            .map_err(|e| format!("准备跨源 IOC 明细查询失败: {e}"))?;
+
+        let mut out = Vec::with_capacity(groups.len());
+        for (cat, val, val_sha, scope_s, src_cnt, hit_cnt) in groups {
+            let distinct_pairs: Vec<(String, String)> = distinct_src_stmt
+                .query_map(params![&cat, &val_sha, grp_filter.as_deref(), grp_like.as_deref()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            let hits: Vec<CrossSourceIocHitRef> = sample_stmt
+                .query_map(params![&cat, &val_sha, grp_filter.as_deref(), grp_like.as_deref()], |r| {
+                    Ok(CrossSourceIocHitRef {
+                        source_id: r.get(0)?,
+                        group_name: r.get(1)?,
+                        file_id: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as usize),
+                        file_path: r.get(3)?,
+                        file_offset: r.get::<_, i64>(4)?.max(0) as u64,
+                        disk_offset: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            let mut src_set = std::collections::BTreeSet::new();
+            let mut grp_set = std::collections::BTreeSet::new();
+            for (sid, gname) in distinct_pairs {
+                src_set.insert(sid);
+                grp_set.insert(gname);
+            }
+            for h in &hits {
+                src_set.insert(h.source_id.clone());
+                grp_set.insert(h.group_name.clone());
+            }
+            out.push(CrossSourceIocCollision {
+                category: cat,
+                value: val,
+                value_sha256: val_sha,
+                scope: ioc_scope_from_str(&scope_s),
+                source_count: src_cnt,
+                hit_count: hit_cnt,
+                source_ids: src_set.into_iter().collect(),
+                group_names: grp_set.into_iter().collect(),
+                sample_hits: hits,
+            });
+        }
+        Ok((total.max(0) as usize, out))
+    }
+
+    /// Queries identical-SHA256 files appearing across >= `min_sources` distinct evidence sources.
+    pub fn query_cross_source_hash_collisions(
+        &self,
+        min_sources: usize,
+        min_size_bytes: u64,
+        extension: Option<&str>,
+        group_name: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<CrossSourceHashCollision>), String> {
+        let min_src = min_sources.max(2);
+        let grp_filter = group_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+        let grp_like = grp_filter.as_deref().map(escape_sql_like_prefix);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut conds = vec![
+            "LENGTH(f.sha256) = 64".to_string(),
+            "f.sha256 != 'Pending'".to_string(),
+            "f.sha256 != 'IndexSlackOnly'".to_string(),
+            // Ignore empty file SHA-256 (e3b0c44...)
+            "f.sha256 != 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'".to_string(),
+            "f.size >= ?".to_string(),
+        ];
+        let mut pvec: Vec<SqlValue> = vec![SqlValue::Integer(min_size_bytes.max(1) as i64)];
+        if let Some(ext) = extension
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            conds.push("f.extension = ?".to_string());
+            pvec.push(SqlValue::Text(ext));
+        }
+        append_source_scope_cond("f", None, grp_filter.as_deref(), &mut conds, &mut pvec);
+        let where_sql = conds.join(" AND ");
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM (
+                SELECT f.sha256
+                FROM files f
+                WHERE {where_sql}
+                GROUP BY f.sha256
+                HAVING COUNT(DISTINCT f.source_id) >= ?
+            )"
+        );
+        let mut cnt_params = pvec.clone();
+        cnt_params.push(SqlValue::Integer(min_src as i64));
+        let total: i64 = conn
+            .prepare(&count_sql)
+            .map_err(|e| format!("准备跨源哈希碰撞计数失败: {e}"))?
+            .query_row(params_from_iter(cnt_params.iter()), |r| r.get(0))
+            .map_err(|e| format!("执行跨源哈希碰撞计数失败: {e}"))?;
+
+        let grp_sql = format!(
+            "SELECT f.sha256, MAX(f.size) AS sz, COUNT(DISTINCT f.source_id) AS src_cnt, COUNT(*) AS entry_cnt
+             FROM files f
+             WHERE {where_sql}
+             GROUP BY f.sha256
+             HAVING COUNT(DISTINCT f.source_id) >= ?
+             ORDER BY src_cnt DESC, sz DESC, f.sha256 ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut grp_params = pvec;
+        grp_params.push(SqlValue::Integer(min_src as i64));
+        grp_params.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        grp_params.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
+
+        let mut stmt = conn
+            .prepare(&grp_sql)
+            .map_err(|e| format!("准备跨源哈希碰撞查询失败: {e}"))?;
+        let groups: Vec<(String, u64, usize, usize)> = stmt
+            .query_map(params_from_iter(grp_params.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                ))
+            })
+            .map_err(|e| format!("执行跨源哈希碰撞查询失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut distinct_hash_src_stmt = conn
+            .prepare(
+                "SELECT DISTINCT f.source_id, COALESCE(es.group_name, '默认分组')
+                 FROM files f
+                 LEFT JOIN evidence_sources es ON es.source_id = f.source_id
+                 WHERE f.sha256 = ?1
+                   AND (?2 IS NULL OR es.group_name = ?2 OR es.group_name LIKE ?3 ESCAPE '\\')
+                 ORDER BY f.source_id ASC",
+            )
+            .map_err(|e| format!("准备跨源哈希源集合查询失败: {e}"))?;
+
+        let mut entry_stmt = conn
+            .prepare(
+                "SELECT source_id, group_name, id, path, name, mtime_utc FROM (
+                    SELECT f.source_id, COALESCE(es.group_name, '默认分组') AS group_name,
+                           f.id, f.path, f.name, f.mtime_utc,
+                           ROW_NUMBER() OVER (PARTITION BY f.source_id ORDER BY f.id ASC) AS rn
+                    FROM files f
+                    LEFT JOIN evidence_sources es ON es.source_id = f.source_id
+                    WHERE f.sha256 = ?1
+                      AND (?2 IS NULL OR es.group_name = ?2 OR es.group_name LIKE ?3 ESCAPE '\\')
+                 )
+                 WHERE rn <= 4
+                 ORDER BY rn ASC, source_id ASC, id ASC
+                 LIMIT 24",
+            )
+            .map_err(|e| format!("准备跨源哈希明细查询失败: {e}"))?;
+
+        let mut out = Vec::with_capacity(groups.len());
+        for (sha, sz, src_cnt, entry_cnt) in groups {
+            let distinct_pairs: Vec<(String, String)> = distinct_hash_src_stmt
+                .query_map(params![&sha, grp_filter.as_deref(), grp_like.as_deref()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            let entries: Vec<CrossSourceFileRef> = entry_stmt
+                .query_map(params![&sha, grp_filter.as_deref(), grp_like.as_deref()], |r| {
+                    Ok(CrossSourceFileRef {
+                        source_id: r.get(0)?,
+                        group_name: r.get(1)?,
+                        file_id: r.get::<_, i64>(2)?.max(0) as usize,
+                        path: r.get(3)?,
+                        name: r.get(4)?,
+                        mtime_utc: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            let mut src_set = std::collections::BTreeSet::new();
+            let mut grp_set = std::collections::BTreeSet::new();
+            for (sid, gname) in distinct_pairs {
+                src_set.insert(sid);
+                grp_set.insert(gname);
+            }
+            for e in &entries {
+                src_set.insert(e.source_id.clone());
+                grp_set.insert(e.group_name.clone());
+            }
+            out.push(CrossSourceHashCollision {
+                sha256: sha,
+                file_size: sz,
+                source_count: src_cnt,
+                entry_count: entry_cnt,
+                source_ids: src_set.into_iter().collect(),
+                group_names: grp_set.into_iter().collect(),
+                entries,
+            });
+        }
+        Ok((total.max(0) as usize, out))
     }
 
     /// Keeps the report's counts, rows and volume on one WAL snapshot.
@@ -1241,8 +2487,17 @@ impl CaseSqliteStore {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn report_notable_files(
         &self,
+    ) -> Result<(usize, Vec<ForensicFileEntry>, usize), String> {
+        self.report_notable_files_scoped(None, None)
+    }
+
+    pub(crate) fn report_notable_files_scoped(
+        &self,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
     ) -> Result<(usize, Vec<ForensicFileEntry>, usize), String> {
         const NOTABLE: &str = "
             f.tag != 0
@@ -1276,17 +2531,34 @@ impl CaseSqliteStore {
                 AND LOWER(f.parent_dir) NOT LIKE '/$recycle.bin%'
             )";
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let count_sql = format!(
-            "SELECT COUNT(*), (SELECT COUNT(*) FROM carved_hits) FROM files f WHERE ({NOTABLE})"
-        );
-        let (total, carved) = conn
-            .query_row(&count_sql, [], |row| {
-                Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize))
-            })
+        let mut conds = vec![format!("({NOTABLE})")];
+        let mut pvec = Vec::new();
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = conds.join(" AND ");
+
+        let mut c_conds = Vec::new();
+        let mut c_pvec = Vec::new();
+        append_source_scope_cond("c", source_id, group_name, &mut c_conds, &mut c_pvec);
+        let c_where = if c_conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            c_conds.join(" AND ")
+        };
+
+        let total: i64 = conn
+            .prepare(&format!("SELECT COUNT(*) FROM files f WHERE {where_sql}"))
+            .map_err(|e| e.to_string())?
+            .query_row(params_from_iter(pvec.iter()), |r| r.get(0))
             .map_err(|e| e.to_string())?;
+        let carved: i64 = conn
+            .prepare(&format!("SELECT COUNT(*) FROM carved_hits c WHERE {c_where}"))
+            .map_err(|e| e.to_string())?
+            .query_row(params_from_iter(c_pvec.iter()), |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+
         let cols = file_select_cols_on_conn(&conn);
         let details_sql = format!(
-            "SELECT {cols} FROM files f WHERE ({NOTABLE})
+            "SELECT {cols} FROM files f WHERE {where_sql}
              ORDER BY
                 (f.tag != 0) DESC,
                 (f.sig_mismatch != 0 OR f.ioc_count > 0 OR COALESCE(f.recycle_orig_path, '') != '' OR f.exif_gps IS NOT NULL) DESC,
@@ -1298,11 +2570,11 @@ impl CaseSqliteStore {
         );
         let mut stmt = conn.prepare(&details_sql).map_err(|e| e.to_string())?;
         let files = stmt
-            .query_map([], row_to_file_entry)
+            .query_map(params_from_iter(pvec.iter()), row_to_file_entry)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        Ok((total, files, carved))
+        Ok((total.max(0) as usize, files, carved.max(0) as usize))
     }
 
     pub fn timeline_distribution(
@@ -1316,20 +2588,37 @@ impl CaseSqliteStore {
         &self,
         bucket_secs: i64,
     ) -> Result<(usize, Vec<crate::timeline::TimelineBucket>), String> {
+        self.timeline_distribution_scoped(bucket_secs, None, None)
+    }
+
+    /// Scoped timeline distribution & MAD bursts.
+    pub fn timeline_distribution_scoped(
+        &self,
+        bucket_secs: i64,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<(usize, Vec<crate::timeline::TimelineBucket>), String> {
         let bucket_ms = bucket_secs.max(1).saturating_mul(1000);
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT CASE
-                            WHEN epoch_millis > 0
-                             AND NOT (macb_flags = 'A' AND detail LIKE '%date_only_atime%')
-                            THEN (epoch_millis / ?1) * ?1
-                        END, COUNT(*)
-                 FROM timeline_events GROUP BY 1",
-            )
-            .map_err(|e| e.to_string())?;
+        let mut conds = Vec::new();
+        let mut pvec = vec![SqlValue::Integer(bucket_ms)];
+        append_source_scope_cond("t", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT CASE
+                        WHEN t.epoch_millis > 0
+                         AND NOT (t.macb_flags = 'A' AND t.detail LIKE '%date_only_atime%')
+                        THEN (t.epoch_millis / ?1) * ?1
+                    END, COUNT(*)
+             FROM timeline_events t WHERE {where_sql} GROUP BY 1"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([bucket_ms], |r| {
+            .query_map(params_from_iter(pvec.iter()), |r| {
                 Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)? as usize))
             })
             .map_err(|e| e.to_string())?;
@@ -1351,20 +2640,38 @@ impl CaseSqliteStore {
         signature_kind: Option<&str>,
         completeness: Option<&str>,
     ) -> Result<usize, String> {
+        self.count_carved_hits_scoped(signature_kind, completeness, None, None)
+    }
+
+    /// Scoped count of carved hits.
+    pub fn count_carved_hits_scoped(
+        &self,
+        signature_kind: Option<&str>,
+        completeness: Option<&str>,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<usize, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from("SELECT COUNT(*) FROM carved_hits WHERE 1=1");
+        let mut conds = Vec::new();
         let mut pvec: Vec<SqlValue> = Vec::new();
         if let Some(sk) = signature_kind.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND UPPER(signature_kind) = UPPER(?)");
+            conds.push("UPPER(c.signature_kind) = UPPER(?)".to_string());
             pvec.push(SqlValue::Text(sk.to_string()));
         }
         if let Some(comp) = completeness.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND UPPER(completeness) = UPPER(?)");
+            conds.push("UPPER(c.completeness) = UPPER(?)".to_string());
             pvec.push(SqlValue::Text(comp.to_string()));
         }
+        append_source_scope_cond("c", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!("SELECT COUNT(*) FROM carved_hits c WHERE {where_sql}");
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("准备 count_carved_hits 失败: {e}"))?;
@@ -1387,24 +2694,44 @@ impl CaseSqliteStore {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<CarvedHit>, String> {
+        self.query_carved_hits_scoped(signature_kind, completeness, None, None, offset, limit)
+    }
+
+    /// Queries carved hits scoped to optional `source_id` / `group_name`.
+    pub fn query_carved_hits_scoped(
+        &self,
+        signature_kind: Option<&str>,
+        completeness: Option<&str>,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<CarvedHit>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from(
-            "SELECT id, signature_kind, disk_offset, sector, estimated_size, completeness, sha256, blake3, partition_index, note
-             FROM carved_hits WHERE 1=1",
-        );
+        let mut conds = Vec::new();
         let mut pvec: Vec<SqlValue> = Vec::new();
         if let Some(sk) = signature_kind.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND UPPER(signature_kind) = UPPER(?)");
+            conds.push("UPPER(c.signature_kind) = UPPER(?)".to_string());
             pvec.push(SqlValue::Text(sk.to_string()));
         }
         if let Some(comp) = completeness.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND UPPER(completeness) = UPPER(?)");
+            conds.push("UPPER(c.completeness) = UPPER(?)".to_string());
             pvec.push(SqlValue::Text(comp.to_string()));
         }
-        sql.push_str(" ORDER BY id ASC LIMIT ? OFFSET ?");
+        append_source_scope_cond("c", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT c.id, c.source_id, c.signature_kind, c.disk_offset, c.sector, c.estimated_size,
+                    c.completeness, c.sha256, c.blake3, c.partition_index, c.note
+             FROM carved_hits c WHERE {where_sql} ORDER BY c.id ASC LIMIT ? OFFSET ?"
+        );
         pvec.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
         pvec.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
 
@@ -1415,15 +2742,16 @@ impl CaseSqliteStore {
             .query_map(params_from_iter(pvec.iter()), |r| {
                 Ok(CarvedHit {
                     id: r.get::<_, i64>(0)? as u64,
-                    signature_kind: r.get(1)?,
-                    disk_offset: r.get::<_, i64>(2)? as u64,
-                    sector: r.get::<_, i64>(3)? as u64,
-                    estimated_size: r.get::<_, i64>(4)? as u64,
-                    completeness: r.get(5)?,
-                    sha256: r.get(6)?,
-                    blake3: r.get(7)?,
-                    partition_index: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as usize),
-                    note: r.get(9)?,
+                    source_id: r.get(1)?,
+                    signature_kind: r.get(2)?,
+                    disk_offset: r.get::<_, i64>(3)? as u64,
+                    sector: r.get::<_, i64>(4)? as u64,
+                    estimated_size: r.get::<_, i64>(5)? as u64,
+                    completeness: r.get(6)?,
+                    sha256: r.get(7)?,
+                    blake3: r.get(8)?,
+                    partition_index: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as usize),
+                    note: r.get(10)?,
                 })
             })
             .map_err(|e| format!("执行 query_carved_hits_filtered 失败: {e}"))?;
@@ -1441,21 +2769,22 @@ impl CaseSqliteStore {
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
         conn.query_row(
-            "SELECT id, signature_kind, disk_offset, sector, estimated_size, completeness, sha256, blake3, partition_index, note
+            "SELECT id, source_id, signature_kind, disk_offset, sector, estimated_size, completeness, sha256, blake3, partition_index, note
              FROM carved_hits WHERE id = ?1",
             [carved_hit_id as i64],
             |r| {
                 Ok(CarvedHit {
                     id: r.get::<_, i64>(0)? as u64,
-                    signature_kind: r.get(1)?,
-                    disk_offset: r.get::<_, i64>(2)? as u64,
-                    sector: r.get::<_, i64>(3)? as u64,
-                    estimated_size: r.get::<_, i64>(4)? as u64,
-                    completeness: r.get(5)?,
-                    sha256: r.get(6)?,
-                    blake3: r.get(7)?,
-                    partition_index: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as usize),
-                    note: r.get(9)?,
+                    source_id: r.get(1)?,
+                    signature_kind: r.get(2)?,
+                    disk_offset: r.get::<_, i64>(3)? as u64,
+                    sector: r.get::<_, i64>(4)? as u64,
+                    estimated_size: r.get::<_, i64>(5)? as u64,
+                    completeness: r.get(6)?,
+                    sha256: r.get(7)?,
+                    blake3: r.get(8)?,
+                    partition_index: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as usize),
+                    note: r.get(10)?,
                 })
             },
         )
@@ -1501,6 +2830,8 @@ impl CaseSqliteStore {
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
         let filter = TimelineQueryFilter {
+            source_id: None,
+            group_name: None,
             source,
             start_ms,
             end_ms,
@@ -1527,6 +2858,8 @@ impl CaseSqliteStore {
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
         let filter = TimelineQueryFilter {
+            source_id: None,
+            group_name: None,
             source,
             start_ms,
             end_ms,
@@ -1534,6 +2867,32 @@ impl CaseSqliteStore {
             timestomp_only,
         };
         query_timeline_filtered_on_conn(&conn, &filter, offset, limit, None)
+    }
+
+    /// Counts timeline events matching a full `TimelineQueryFilter` (including `source_id` / `group_name`).
+    pub fn query_timeline_count_with_filter(
+        &self,
+        filter: &TimelineQueryFilter,
+    ) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        query_timeline_count_on_conn(&conn, filter)
+    }
+
+    /// Queries timeline events matching a full `TimelineQueryFilter` (including `source_id` / `group_name`).
+    pub fn query_timeline_with_filter(
+        &self,
+        filter: &TimelineQueryFilter,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<TimelineEvent>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        query_timeline_filtered_on_conn(&conn, filter, offset, limit, None)
     }
 
     /// Replaces `host_artifacts` table rows with newly extracted Windows/Linux host artifacts.
@@ -1551,14 +2910,20 @@ impl CaseSqliteStore {
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO host_artifacts
-                     (id, os_family, category, subject, detail, timestamp_utc, source_path, file_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     (id, source_id, os_family, category, subject, detail, timestamp_utc, source_path, file_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )
                 .map_err(|e| format!("准备写入 host_artifacts 失败: {e}"))?;
             for (idx, item) in artifacts.iter().enumerate() {
                 let row_id = (idx + 1) as i64;
+                let sid = if item.source_id.is_empty() {
+                    "src-001"
+                } else {
+                    item.source_id.as_str()
+                };
                 stmt.execute(params![
                     row_id,
+                    sid,
                     item.os_family,
                     item.category,
                     item.subject,
@@ -1581,20 +2946,38 @@ impl CaseSqliteStore {
         os_family: Option<&str>,
         category: Option<&str>,
     ) -> Result<usize, String> {
+        self.count_host_artifacts_scoped(os_family, category, None, None)
+    }
+
+    /// Scoped count of host artifacts.
+    pub fn count_host_artifacts_scoped(
+        &self,
+        os_family: Option<&str>,
+        category: Option<&str>,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<usize, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from("SELECT COUNT(*) FROM host_artifacts WHERE 1=1");
+        let mut conds = Vec::new();
         let mut pvec: Vec<SqlValue> = Vec::new();
         if let Some(os) = os_family.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND LOWER(os_family) = LOWER(?)");
+            conds.push("LOWER(h.os_family) = LOWER(?)".to_string());
             pvec.push(SqlValue::Text(os.to_string()));
         }
         if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND LOWER(category) = LOWER(?)");
+            conds.push("LOWER(h.category) = LOWER(?)".to_string());
             pvec.push(SqlValue::Text(cat.to_string()));
         }
+        append_source_scope_cond("h", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!("SELECT COUNT(*) FROM host_artifacts h WHERE {where_sql}");
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("准备 count_host_artifacts 失败: {e}"))?;
@@ -1612,24 +2995,44 @@ impl CaseSqliteStore {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<HostArtifactRecord>, String> {
+        self.list_host_artifacts_scoped(os_family, category, None, None, offset, limit)
+    }
+
+    /// Scoped list of host artifacts.
+    pub fn list_host_artifacts_scoped(
+        &self,
+        os_family: Option<&str>,
+        category: Option<&str>,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<HostArtifactRecord>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from(
-            "SELECT id, os_family, category, subject, detail, timestamp_utc, source_path, file_id
-             FROM host_artifacts WHERE 1=1",
-        );
+        let mut conds = Vec::new();
         let mut pvec: Vec<SqlValue> = Vec::new();
         if let Some(os) = os_family.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND LOWER(os_family) = LOWER(?)");
+            conds.push("LOWER(h.os_family) = LOWER(?)".to_string());
             pvec.push(SqlValue::Text(os.to_string()));
         }
         if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND LOWER(category) = LOWER(?)");
+            conds.push("LOWER(h.category) = LOWER(?)".to_string());
             pvec.push(SqlValue::Text(cat.to_string()));
         }
-        sql.push_str(" ORDER BY id ASC LIMIT ? OFFSET ?");
+        append_source_scope_cond("h", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT h.id, h.source_id, h.os_family, h.category, h.subject, h.detail,
+                    h.timestamp_utc, h.source_path, h.file_id
+             FROM host_artifacts h WHERE {where_sql} ORDER BY h.id ASC LIMIT ? OFFSET ?"
+        );
         pvec.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
         pvec.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
 
@@ -1640,19 +3043,94 @@ impl CaseSqliteStore {
             .query_map(params_from_iter(pvec.iter()), |r| {
                 Ok(HostArtifactRecord {
                     id: r.get::<_, i64>(0)? as u64,
-                    os_family: r.get(1)?,
-                    category: r.get(2)?,
-                    subject: r.get(3)?,
-                    detail: r.get(4)?,
-                    timestamp_utc: r.get(5)?,
-                    source_path: r.get(6)?,
-                    file_id: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as usize),
+                    source_id: r.get(1)?,
+                    os_family: r.get(2)?,
+                    category: r.get(3)?,
+                    subject: r.get(4)?,
+                    detail: r.get(5)?,
+                    timestamp_utc: r.get(6)?,
+                    source_path: r.get(7)?,
+                    file_id: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as usize),
                 })
             })
             .map_err(|e| format!("执行 list_host_artifacts 失败: {e}"))?;
         let mut out = Vec::new();
         for item in rows {
             out.push(item.map_err(|e| format!("读取 HostArtifactRecord 失败: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(file_count, ioc_count)` grouped by `source_id` from `files` and `file_iocs`.
+    pub fn source_entry_counts(&self) -> Result<HashMap<String, (usize, usize)>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT source_id, COUNT(*) FROM files GROUP BY source_id")
+                .map_err(|e| format!("统计 files source_id 失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+                })
+                .map_err(|e| format!("遍历 files source_id 失败: {e}"))?;
+            for item in rows {
+                let (sid, cnt) = item.map_err(|e| e.to_string())?;
+                counts.entry(sid).or_insert((0, 0)).0 = cnt;
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare("SELECT source_id, COUNT(*) FROM file_iocs GROUP BY source_id")
+                .map_err(|e| format!("统计 file_iocs source_id 失败: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+                })
+                .map_err(|e| format!("遍历 file_iocs source_id 失败: {e}"))?;
+            for item in rows {
+                let (sid, cnt) = item.map_err(|e| e.to_string())?;
+                counts.entry(sid).or_insert((0, 0)).1 = cnt;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Lists distinct `category` values present in `host_artifacts` (optionally scoped).
+    pub fn list_host_artifact_categories_scoped(
+        &self,
+        source_id: Option<&str>,
+        group_name: Option<&str>,
+    ) -> Result<Vec<(String, usize)>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let mut conds = Vec::new();
+        let mut pvec: Vec<SqlValue> = Vec::new();
+        append_source_scope_cond("h", source_id, group_name, &mut conds, &mut pvec);
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        let sql = format!(
+            "SELECT h.category, COUNT(*) FROM host_artifacts h WHERE {where_sql} GROUP BY h.category ORDER BY COUNT(*) DESC, h.category ASC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("查询 host_artifacts 类别失败: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(pvec.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+            })
+            .map_err(|e| format!("遍历 host_artifacts 类别失败: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| e.to_string())?);
         }
         Ok(out)
     }
@@ -1748,9 +3226,9 @@ impl CaseSqliteStore {
             let mut ins_stmt = tx
                 .prepare(
                     "INSERT INTO file_iocs (
-                        id, file_id, category, value, value_sha256, scope,
+                        id, source_id, file_id, category, value, value_sha256, scope,
                         rule_id, file_offset, disk_offset, validator_note
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )
                 .map_err(|e| format!("准备插入自定义 IOC 失败: {e}"))?;
 
@@ -1765,9 +3243,20 @@ impl CaseSqliteStore {
                     continue;
                 }
                 next_id += 1;
+                let sid = if !hit.source_id.is_empty() {
+                    hit.source_id.clone()
+                } else if let Some(fid) = hit.file_id {
+                    tx.query_row("SELECT source_id FROM files WHERE id = ?1", [fid as i64], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .unwrap_or_else(|_| "src-001".to_string())
+                } else {
+                    "src-001".to_string()
+                };
                 ins_stmt
                     .execute(params![
                         next_id,
+                        sid,
                         hit.file_id.map(|v| v as i64),
                         hit.category,
                         hit.value,
@@ -2003,9 +3492,12 @@ impl CaseSqliteStore {
         Ok(next)
     }
 
-    /// Persists an anchored `EvidenceBookmark` into `evidence_bookmarks`.
-    pub fn insert_bookmark(
+    /// Persists an anchored `EvidenceBookmark` into `evidence_bookmarks`, resolving `source_id`
+    /// from `explicit_source_id` -> `file_id` -> `carved_hit_id` -> `"src-001"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_bookmark_for_source(
         &self,
+        explicit_source_id: Option<&str>,
         file_id: Option<usize>,
         carved_hit_id: Option<u64>,
         tag: EvidenceTag,
@@ -2027,11 +3519,37 @@ impl CaseSqliteStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("开启书签事务失败: {e}"))?;
+        let sid: String = explicit_source_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                file_id.and_then(|fid| {
+                    tx.query_row("SELECT source_id FROM files WHERE id = ?1", [fid as i64], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                })
+            })
+            .or_else(|| {
+                carved_hit_id.and_then(|cid| {
+                    tx.query_row(
+                        "SELECT source_id FROM carved_hits WHERE id = ?1",
+                        [cid as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                })
+            })
+            .unwrap_or_else(|| "src-001".to_string());
         tx.execute(
             "INSERT INTO evidence_bookmarks
-             (file_id, carved_hit_id, tag, title, note, partition_index, start_sector, byte_offset, byte_len, region_sha256, actor, created_at_utc)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             (source_id, file_id, carved_hit_id, tag, title, note, partition_index, start_sector, byte_offset, byte_len, region_sha256, actor, created_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
+                sid,
                 file_id.map(|v| v as i64),
                 carved_hit_id.map(|v| v as i64),
                 tag.to_index(),
@@ -2052,6 +3570,7 @@ impl CaseSqliteStore {
 
         Ok(EvidenceBookmark {
             id,
+            source_id: sid,
             file_id,
             carved_hit_id,
             tag,
@@ -2063,6 +3582,21 @@ impl CaseSqliteStore {
         })
     }
 
+    /// Persists an anchored `EvidenceBookmark` into `evidence_bookmarks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_bookmark(
+        &self,
+        file_id: Option<usize>,
+        carved_hit_id: Option<u64>,
+        tag: EvidenceTag,
+        title: &str,
+        note: &str,
+        anchor: &ByteSectorAnchor,
+        actor: &str,
+    ) -> Result<EvidenceBookmark, String> {
+        self.insert_bookmark_for_source(None, file_id, carved_hit_id, tag, title, note, anchor, actor)
+    }
+
     /// Lists all `EvidenceBookmark` rows in insertion order.
     pub fn list_bookmarks(&self) -> Result<Vec<EvidenceBookmark>, String> {
         let conn = self
@@ -2071,29 +3605,30 @@ impl CaseSqliteStore {
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, file_id, carved_hit_id, tag, title, note, partition_index, start_sector, byte_offset, byte_len, region_sha256, actor, created_at_utc
+                "SELECT id, source_id, file_id, carved_hit_id, tag, title, note, partition_index, start_sector, byte_offset, byte_len, region_sha256, actor, created_at_utc
                  FROM evidence_bookmarks ORDER BY id ASC",
             )
             .map_err(|e| format!("查询 evidence_bookmarks 失败: {e}"))?;
         let rows = stmt
             .query_map([], |r| {
-                let tag_idx: i32 = r.get(3)?;
+                let tag_idx: i32 = r.get(4)?;
                 Ok(EvidenceBookmark {
                     id: r.get::<_, i64>(0)? as u64,
-                    file_id: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as usize),
-                    carved_hit_id: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                    source_id: r.get(1)?,
+                    file_id: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as usize),
+                    carved_hit_id: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
                     tag: EvidenceTag::from_index(tag_idx.max(0) as usize),
-                    title: r.get(4)?,
-                    note: r.get(5)?,
+                    title: r.get(5)?,
+                    note: r.get(6)?,
                     anchor: ByteSectorAnchor {
-                        partition_index: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as usize),
-                        start_sector: r.get::<_, i64>(7)? as u64,
-                        byte_offset: r.get::<_, i64>(8)? as u64,
-                        byte_len: r.get::<_, i64>(9)? as u64,
-                        region_sha256: r.get(10)?,
+                        partition_index: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as usize),
+                        start_sector: r.get::<_, i64>(8)? as u64,
+                        byte_offset: r.get::<_, i64>(9)? as u64,
+                        byte_len: r.get::<_, i64>(10)? as u64,
+                        region_sha256: r.get(11)?,
                     },
-                    actor: r.get(11)?,
-                    created_at_utc: r.get(12)?,
+                    actor: r.get(12)?,
+                    created_at_utc: r.get(13)?,
                 })
             })
             .map_err(|e| format!("遍历 evidence_bookmarks 失败: {e}"))?;
@@ -2187,14 +3722,25 @@ impl CaseSqliteStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("开启证据篮事务失败: {e}"))?;
+        let resolved_sid = if !draft.source_id.trim().is_empty() {
+            draft.source_id.trim().to_string()
+        } else if let Some(fid) = draft.resolved_file_id {
+            tx.query_row("SELECT source_id FROM files WHERE id = ?1", [fid as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
         tx.execute(
             "INSERT INTO findings_ledger (
-                case_id, title, category, evidence_anchor, anchor_kind,
+                source_id, case_id, title, category, evidence_anchor, anchor_kind,
                 resolved_file_id, resolved_byte_offset, resolved_sector, anchor_sha256,
                 raw_excerpt, reasoning, status, verification_source, actor,
                 reviewer, reviewer_note, created_at_utc, updated_at_utc
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, '', ?15, ?15)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL, '', ?16, ?16)",
             params![
+                resolved_sid,
                 draft.case_id,
                 draft.title,
                 draft.category.as_str(),
@@ -2218,6 +3764,7 @@ impl CaseSqliteStore {
 
         Ok(FindingRecord {
             id,
+            source_id: resolved_sid,
             case_id: draft.case_id.clone(),
             title: draft.title.clone(),
             category: draft.category,
@@ -2376,10 +3923,12 @@ impl CaseSqliteStore {
     }
 
     /// Resolves an evidence anchor string (e.g. `"/Users/secret.doc"`, `"file:12"`, `"#12"`,
-    /// `"SECRETS.TXT"`, or a `$Recycle.Bin` original path) against indexed rows in `files`.
-    pub fn find_file_by_anchor_path(
+    /// `"SECRETS.TXT"`, or a `$Recycle.Bin` original path) against indexed rows in `files`,
+    /// preferring `source_id` when specified.
+    pub fn find_file_by_anchor_path_in_source(
         &self,
         raw_anchor: &str,
+        source_id: Option<&str>,
     ) -> Result<Option<ForensicFileEntry>, String> {
         let trimmed = raw_anchor.trim();
         if trimmed.is_empty() {
@@ -2424,6 +3973,36 @@ impl CaseSqliteStore {
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
         let cols = file_select_cols_on_conn(&conn);
+        if let Some(sid) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let sql_exact_src =
+                format!("SELECT {cols} FROM files f WHERE source_id = ?1 AND path = ?2 LIMIT 1");
+            if let Some(hit) = conn
+                .query_row(&sql_exact_src, params![sid, with_slash], row_to_file_entry)
+                .optional()
+                .map_err(|e| format!("精确路径查找失败: {e}"))?
+            {
+                return Ok(Some(hit));
+            }
+            let sql_ci_src = format!(
+                "SELECT {cols} FROM files f
+                 WHERE source_id = ?1 AND (
+                    LOWER(REPLACE(path, '\\', '/')) = LOWER(?2)
+                    OR LOWER(REPLACE(path, '\\', '/')) = LOWER(?3)
+                    OR LOWER(REPLACE(IFNULL(recycle_orig_path, ''), '\\', '/')) = LOWER(?2)
+                    OR LOWER(REPLACE(IFNULL(recycle_orig_path, ''), '\\', '/')) = LOWER(?4)
+                 )
+                 ORDER BY id ASC LIMIT 1"
+            );
+            return conn
+                .query_row(
+                    &sql_ci_src,
+                    params![sid, norm, with_slash, without_drive],
+                    row_to_file_entry,
+                )
+                .optional()
+                .map_err(|e| format!("按锚点路径查找索引文件失败: {e}"));
+        }
+
         let sql_exact = format!("SELECT {cols} FROM files f WHERE path = ?1 LIMIT 1");
         if let Some(hit) = conn
             .query_row(&sql_exact, params![with_slash], row_to_file_entry)
@@ -2449,9 +4028,17 @@ impl CaseSqliteStore {
         .optional()
         .map_err(|e| format!("按锚点路径查找索引文件失败: {e}"))
     }
+
+    /// Resolves an evidence anchor string across all indexed sources.
+    pub fn find_file_by_anchor_path(
+        &self,
+        raw_anchor: &str,
+    ) -> Result<Option<ForensicFileEntry>, String> {
+        self.find_file_by_anchor_path_in_source(raw_anchor, None)
+    }
 }
 
-const FINDING_SELECT_COLS: &str = "id, case_id, title, category, evidence_anchor, anchor_kind, \
+const FINDING_SELECT_COLS: &str = "id, source_id, case_id, title, category, evidence_anchor, anchor_kind, \
     resolved_file_id, resolved_byte_offset, resolved_sector, anchor_sha256, raw_excerpt, \
     reasoning, status, verification_source, actor, reviewer, reviewer_note, created_at_utc, updated_at_utc";
 
@@ -2473,28 +4060,29 @@ fn build_findings_where(
 }
 
 fn row_to_finding_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRecord> {
-    let cat_str: String = r.get(3)?;
-    let st_str: String = r.get(12)?;
+    let cat_str: String = r.get(4)?;
+    let st_str: String = r.get(13)?;
     Ok(FindingRecord {
         id: r.get::<_, i64>(0)? as u64,
-        case_id: r.get(1)?,
-        title: r.get(2)?,
+        source_id: r.get(1)?,
+        case_id: r.get(2)?,
+        title: r.get(3)?,
         category: FindingCategory::parse_str(&cat_str).unwrap_or(FindingCategory::CorrelatedClue),
-        evidence_anchor: r.get(4)?,
-        anchor_kind: r.get(5)?,
-        resolved_file_id: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as usize),
-        resolved_byte_offset: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-        resolved_sector: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-        anchor_sha256: r.get(9)?,
-        raw_excerpt: r.get(10)?,
-        reasoning: r.get(11)?,
+        evidence_anchor: r.get(5)?,
+        anchor_kind: r.get(6)?,
+        resolved_file_id: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as usize),
+        resolved_byte_offset: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+        resolved_sector: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        anchor_sha256: r.get(10)?,
+        raw_excerpt: r.get(11)?,
+        reasoning: r.get(12)?,
         status: FindingStatus::parse_str(&st_str).unwrap_or(FindingStatus::Pending),
-        verification_source: r.get(13)?,
-        actor: r.get(14)?,
-        reviewer: r.get(15)?,
-        reviewer_note: r.get(16)?,
-        created_at_utc: r.get(17)?,
-        updated_at_utc: r.get(18)?,
+        verification_source: r.get(14)?,
+        actor: r.get(15)?,
+        reviewer: r.get(16)?,
+        reviewer_note: r.get(17)?,
+        created_at_utc: r.get(18)?,
+        updated_at_utc: r.get(19)?,
     })
 }
 
@@ -2593,15 +4181,16 @@ pub fn query_files_page_on_conn(
     }
     let mut clauses = build_filter_clauses(conn, filter);
     if let Some(aid) = anchor_after_id {
-        append_anchor_clause(conn, filter.sort_by, aid, None, &mut clauses)?;
+        append_anchor_clause(conn, filter, aid, None, &mut clauses)?;
     }
 
-    let order_sql = sort_order_sql(filter.sort_by);
+    let (order_sql, order_params) = build_order_clause(filter);
     let cols = file_select_cols_on_conn(conn);
     let sql = format!(
         "SELECT {cols} FROM files f {} WHERE {} ORDER BY {order_sql} LIMIT ? OFFSET ?",
         clauses.join_sql, clauses.where_sql
     );
+    clauses.params.extend(order_params);
     clauses
         .params
         .push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
@@ -2636,14 +4225,16 @@ pub fn query_file_list_rows_on_conn(
     }
     let mut clauses = build_filter_clauses(conn, filter);
     if let Some(aid) = anchor_after_id {
-        append_anchor_clause(conn, filter.sort_by, aid, None, &mut clauses)?;
+        append_anchor_clause(conn, filter, aid, None, &mut clauses)?;
     }
 
-    let order_sql = sort_order_sql(filter.sort_by);
+    let (order_sql, order_params) = build_order_clause(filter);
+    let cols = file_list_row_cols_on_conn(conn);
     let sql = format!(
-        "SELECT {FILE_LIST_ROW_COLS} FROM files f {} WHERE {} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+        "SELECT {cols} FROM files f {} WHERE {} ORDER BY {order_sql} LIMIT ? OFFSET ?",
         clauses.join_sql, clauses.where_sql
     );
+    clauses.params.extend(order_params);
     clauses
         .params
         .push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
@@ -2673,12 +4264,13 @@ pub fn query_file_list_rows_by_ids_on_conn(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let cols = file_list_row_cols_on_conn(conn);
     let mut by_id: HashMap<usize, FileListRow> = HashMap::with_capacity(ids.len());
     // Chunk IN-lists at <= 256 so SQLite parameter limits are never approached and query plans stay cached
     for chunk in ids.chunks(256) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
-            "SELECT {FILE_LIST_ROW_COLS} FROM files f WHERE f.id IN ({placeholders})"
+            "SELECT {cols} FROM files f WHERE f.id IN ({placeholders})"
         );
         let pvals: Vec<SqlValue> = chunk
             .iter()
@@ -2727,8 +4319,19 @@ pub fn query_stage2_body_match_ids_on_conn(
         }
     }
 
+    let has_source_scope = filter
+        .source_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || filter
+            .group_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
     // Fast path: pure >= 3-char FTS5 trigram lookup directly against inverted index (no join, no sort)
-    if !fts_terms.is_empty() && short_terms.is_empty() {
+    if !has_source_scope && !fts_terms.is_empty() && short_terms.is_empty() {
         let match_expr = fts_terms
             .iter()
             .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
@@ -2755,6 +4358,14 @@ pub fn query_stage2_body_match_ids_on_conn(
     let mut conds = Vec::new();
     let mut pvals: Vec<SqlValue> = Vec::new();
 
+    append_source_scope_cond(
+        "f",
+        filter.source_id.as_deref(),
+        filter.group_name.as_deref(),
+        &mut conds,
+        &mut pvals,
+    );
+
     match filter.pill {
         FileFilterPill::All => {}
         FileFilterPill::HasIocs => conds.push("f.ioc_count > 0".to_string()),
@@ -2777,6 +4388,8 @@ pub fn query_stage2_body_match_ids_on_conn(
         conds.push("f.parent_dir = ?".to_string());
         pvals.push(SqlValue::Text(dir.to_string()));
     }
+    append_name_pattern_cond(filter, &mut conds, &mut pvals);
+
     if let Some(ext) = filter
         .extension
         .as_deref()
@@ -2882,6 +4495,13 @@ fn build_timeline_filter_clauses(
     let mut conds = Vec::new();
     let mut pvec: Vec<SqlValue> = Vec::new();
 
+    append_source_scope_cond(
+        "t",
+        filter.source_id.as_deref(),
+        filter.group_name.as_deref(),
+        &mut conds,
+        &mut pvec,
+    );
     if let Some(src) = filter.source {
         conds.push("t.source = ?".to_string());
         pvec.push(SqlValue::Text(timeline_source_to_str(src).to_string()));
@@ -3054,9 +4674,14 @@ pub fn query_timeline_filtered_on_conn(
     if let Some(a) = anchor_after {
         append_timeline_anchor_clause(a, &mut clauses);
     }
+    let source_id_col = if table_has_column(conn, "timeline_events", "source_id") {
+        "t.source_id"
+    } else {
+        "'src-001' AS source_id"
+    };
     let sql = format!(
         "SELECT t.id, t.timestamp_utc, t.epoch_millis, t.source, t.macb_flags, t.file_id, t.partition_index,
-                t.path_or_subject, t.event_type, t.detail, t.physical_location, t.is_timestomp_suspect
+                t.path_or_subject, t.event_type, t.detail, t.physical_location, t.is_timestomp_suspect, {source_id_col}
          FROM timeline_events t {} WHERE {} ORDER BY t.epoch_millis ASC, t.id ASC LIMIT ? OFFSET ?",
         clauses.join_sql, clauses.where_sql
     );
@@ -3075,6 +4700,7 @@ pub fn query_timeline_filtered_on_conn(
             let src_str: String = r.get(3)?;
             Ok(TimelineEvent {
                 id: r.get::<_, i64>(0)? as u64,
+                source_id: r.get(12)?,
                 timestamp_utc: r.get(1)?,
                 epoch_millis: r.get(2)?,
                 source: timeline_source_from_str(&src_str),
@@ -3138,16 +4764,17 @@ pub fn query_files_cursor_on_conn(
     }
     let mut clauses = build_filter_clauses(conn, filter);
     if let Some(aid) = after_id {
-        append_anchor_clause(conn, filter.sort_by, aid, after_sort_val, &mut clauses)?;
+        append_anchor_clause(conn, filter, aid, after_sort_val, &mut clauses)?;
     }
 
     let fetch_limit = limit.saturating_add(1);
-    let order_sql = sort_order_sql(filter.sort_by);
+    let (order_sql, order_params) = build_order_clause(filter);
     let cols = file_select_cols_on_conn(conn);
     let sql = format!(
         "SELECT {cols} FROM files f {} WHERE {} ORDER BY {order_sql} LIMIT ?",
         clauses.join_sql, clauses.where_sql
     );
+    clauses.params.extend(order_params);
     clauses.params.push(SqlValue::Integer(
         i64::try_from(fetch_limit).unwrap_or(i64::MAX),
     ));
@@ -3178,13 +4805,14 @@ pub fn query_anchor_id_on_conn(
 ) -> Result<Option<usize>, String> {
     let mut clauses = build_filter_clauses(conn, filter);
     if let Some(aid) = anchor_after_id {
-        append_anchor_clause(conn, filter.sort_by, aid, None, &mut clauses)?;
+        append_anchor_clause(conn, filter, aid, None, &mut clauses)?;
     }
-    let order_sql = sort_order_sql(filter.sort_by);
+    let (order_sql, order_params) = build_order_clause(filter);
     let sql = format!(
         "SELECT f.id FROM files f {} WHERE {} ORDER BY {order_sql} LIMIT 1 OFFSET ?",
         clauses.join_sql, clauses.where_sql
     );
+    clauses.params.extend(order_params);
     clauses
         .params
         .push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
@@ -3205,10 +4833,20 @@ const FILE_LIST_ROW_COLS: &str = "
     f.recoverability_state, f.integrity_pct, f.recycle_orig_path
 ";
 
+fn file_list_row_cols_on_conn(conn: &Connection) -> String {
+    let sid_col = if table_has_column(conn, "files", "source_id") {
+        "f.source_id"
+    } else {
+        "'src-001' AS source_id"
+    };
+    format!("{FILE_LIST_ROW_COLS}, {sid_col}")
+}
+
 fn row_to_file_list_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileListRow> {
     let tag_idx: i32 = row.get(12)?;
     Ok(FileListRow {
         id: row.get::<_, i64>(0)?.max(0) as usize,
+        source_id: row.get(20)?,
         path: row.get(1)?,
         parent_dir: row.get(2)?,
         name: row.get(3)?,
@@ -3244,8 +4882,9 @@ const FILE_SELECT_COLS: &str = "
     f.recycle_orig_path, f.deleted_at_utc, f.blake3, f.doc_metadata_json, f.md5
 ";
 
-fn files_has_column(conn: &Connection, col: &str) -> bool {
-    conn.prepare("PRAGMA table_info(files)")
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    conn.prepare(&sql)
         .and_then(|mut stmt| {
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for name in rows.flatten() {
@@ -3256,6 +4895,145 @@ fn files_has_column(conn: &Connection, col: &str) -> bool {
             Ok(false)
         })
         .unwrap_or(false)
+}
+
+fn files_has_column(conn: &Connection, col: &str) -> bool {
+    table_has_column(conn, "files", col)
+}
+
+fn normalize_ioc_category_filter(cat: &str) -> String {
+    let trimmed = cat.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "ip" | "ipv4" | "ipv6" => "IP".to_string(),
+        "email" | "mail" | "邮箱" => "邮箱".to_string(),
+        "url" | "uri" | "domain" => "URL".to_string(),
+        "phone" | "mobile" | "手机号" => "手机号".to_string(),
+        "id_card" | "cn_id" | "national_id" | "身份证" => "身份证".to_string(),
+        "bank_card" | "bankcard" | "银行卡" => "银行卡".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn escape_sql_like_prefix(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    format!("{out}/%")
+}
+
+fn append_source_scope_cond(
+    alias: &str,
+    source_id: Option<&str>,
+    group_name: Option<&str>,
+    conds: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
+    if let Some(sid) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        conds.push(format!("{alias}.source_id = ?"));
+        params.push(SqlValue::Text(sid.to_string()));
+    }
+    if let Some(grp) = group_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = grp.trim_end_matches('/');
+        let child_like = escape_sql_like_prefix(trimmed);
+        conds.push(format!(
+            "{alias}.source_id IN (SELECT source_id FROM evidence_sources WHERE group_name = ? OR group_name LIKE ? ESCAPE '\\')"
+        ));
+        params.push(SqlValue::Text(trimmed.to_string()));
+        params.push(SqlValue::Text(child_like));
+    }
+}
+
+fn upsert_evidence_source_on_conn(
+    conn: &Connection,
+    src: &crate::case_store::SourceEvidenceMeta,
+    volume_json: Option<&str>,
+) -> Result<(), String> {
+    let meta_json = serde_json::to_string(src)
+        .map_err(|e| format!("序列化 SourceEvidenceMeta 失败: {e}"))?;
+    let now_utc = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let sid = if src.source_id.trim().is_empty() {
+        "src-001"
+    } else {
+        src.source_id.as_str()
+    };
+    let dname = if src.display_name.trim().is_empty() {
+        sid
+    } else {
+        src.display_name.as_str()
+    };
+    let gname = if src.group_name.trim().is_empty() {
+        "默认"
+    } else {
+        src.group_name.as_str()
+    };
+    let added = if src.added_at_utc.trim().is_empty() {
+        now_utc.as_str()
+    } else {
+        src.added_at_utc.as_str()
+    };
+    conn.execute(
+        "INSERT INTO evidence_sources (
+            source_id, display_name, group_name, kind, path, container_format,
+            total_bytes, initial_sha256, initial_md5, parse_status, parse_tier,
+            timezone_offset_secs, timezone_label, parent_source_id, parent_file_id,
+            active_dbr_sector, volume_json, meta_json, added_at_utc, updated_at_utc
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, COALESCE(?17, '{}'), ?18, ?19, ?20
+        )
+        ON CONFLICT(source_id) DO UPDATE SET
+            display_name = excluded.display_name,
+            group_name = excluded.group_name,
+            kind = excluded.kind,
+            path = excluded.path,
+            container_format = excluded.container_format,
+            total_bytes = excluded.total_bytes,
+            initial_sha256 = excluded.initial_sha256,
+            initial_md5 = excluded.initial_md5,
+            parse_status = excluded.parse_status,
+            parse_tier = excluded.parse_tier,
+            timezone_offset_secs = excluded.timezone_offset_secs,
+            timezone_label = excluded.timezone_label,
+            parent_source_id = excluded.parent_source_id,
+            parent_file_id = excluded.parent_file_id,
+            active_dbr_sector = excluded.active_dbr_sector,
+            volume_json = CASE WHEN ?17 IS NOT NULL THEN ?17 ELSE evidence_sources.volume_json END,
+            meta_json = excluded.meta_json,
+            updated_at_utc = excluded.updated_at_utc",
+        params![
+            sid,
+            dname,
+            gname,
+            src.kind.as_str(),
+            src.path,
+            src.container_format,
+            src.total_bytes.min(i64::MAX as u64) as i64,
+            src.initial_sha256,
+            src.initial_md5,
+            src.parse_status.as_str(),
+            src.parse_tier.as_str(),
+            src.timezone_offset_secs.map(|v| v as i64),
+            src.timezone_label.as_deref(),
+            src.parent_source_id.as_deref(),
+            src.parent_file_id.map(|v| v as i64),
+            src.active_dbr_sector.map(|v| v as i64),
+            volume_json,
+            meta_json,
+            added,
+            now_utc,
+        ],
+    )
+    .map_err(|e| format!("写入 evidence_sources 失败 (source_id={sid}): {e}"))?;
+    Ok(())
 }
 
 fn file_select_cols_on_conn(conn: &Connection) -> String {
@@ -3269,7 +5047,12 @@ fn file_select_cols_on_conn(conn: &Connection) -> String {
     } else {
         "'' AS searchable_text"
     };
-    format!("{FILE_SELECT_COLS}, {etime_col}, {searchable_col}")
+    let sid_col = if files_has_column(conn, "source_id") {
+        "f.source_id"
+    } else {
+        "'src-001' AS source_id"
+    };
+    format!("{FILE_SELECT_COLS}, {etime_col}, {searchable_col}, {sid_col}")
 }
 
 fn append_short_term_like_clauses(
@@ -3307,6 +5090,7 @@ fn row_to_file_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ForensicFileEn
 
     Ok(ForensicFileEntry {
         id: row.get::<_, i64>(0)?.max(0) as usize,
+        source_id: row.get(43)?,
         path: row.get(1)?,
         parent_dir: row.get(2)?,
         name: row.get(3)?,
@@ -3361,12 +5145,51 @@ struct FilterSqlClauses {
 
 fn sort_order_sql(sort_by: FileSortBy) -> &'static str {
     match sort_by {
-        FileSortBy::Id => "f.id ASC",
+        FileSortBy::Id | FileSortBy::Relevance => "f.id ASC",
         FileSortBy::Path => "f.path ASC, f.id ASC",
         FileSortBy::SizeDesc => "f.size DESC, f.id ASC",
         FileSortBy::MtimeDesc => "f.mtime_utc DESC, f.id ASC",
         FileSortBy::Hierarchy => "f.partition_index ASC, f.parent_dir ASC, f.name ASC, f.id ASC",
     }
+}
+
+fn escape_like_literal(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 4);
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn relevance_score_expr(query: &str) -> (String, Vec<SqlValue>) {
+    let q = query.trim();
+    let q_norm = q.replace('\\', "/");
+    let q_esc = escape_like_literal(q);
+    let q_norm_esc = escape_like_literal(&q_norm);
+    let expr = "((CASE WHEN LOWER(f.name) = LOWER(?) THEN 0 WHEN LOWER(REPLACE(f.path, '\\', '/')) = LOWER(?) OR LOWER(f.name) LIKE LOWER(?) ESCAPE '\\' THEN 1 WHEN LOWER(f.name) LIKE LOWER(?) ESCAPE '\\' THEN 2 WHEN LOWER(REPLACE(f.path, '\\', '/')) LIKE LOWER(?) ESCAPE '\\' THEN 3 ELSE 4 END) * 1000000 + LENGTH(f.name))".to_string();
+    let params = vec![
+        SqlValue::Text(q.to_string()),
+        SqlValue::Text(q_norm),
+        SqlValue::Text(format!("{q_esc}%")),
+        SqlValue::Text(format!("%{q_esc}%")),
+        SqlValue::Text(format!("%{q_norm_esc}%")),
+    ];
+    (expr, params)
+}
+
+fn build_order_clause(filter: &FileQueryFilter) -> (String, Vec<SqlValue>) {
+    let q = filter.search_query.trim();
+    if filter.sort_by == FileSortBy::Relevance && !q.is_empty() {
+        let (expr, params) = relevance_score_expr(q);
+        return (format!("{expr} ASC, f.id ASC"), params);
+    }
+    (sort_order_sql(filter.sort_by).to_string(), Vec::new())
 }
 
 fn escape_like_pattern(term: &str) -> String {
@@ -3409,10 +5232,59 @@ fn magic_category_sql_cond(cat: MagicCategory) -> &'static str {
     }
 }
 
+fn append_name_pattern_cond(
+    filter: &FileQueryFilter,
+    conds: &mut Vec<String>,
+    params: &mut Vec<SqlValue>,
+) {
+    let Some(pat) = filter
+        .name_pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let has_glob = pat.contains('*') || pat.contains('?');
+    let norm_pat = pat.replace('\\', "/");
+    let mut like_pat = String::with_capacity(norm_pat.len() + 8);
+    if !has_glob {
+        like_pat.push('%');
+    }
+    for ch in norm_pat.chars() {
+        match ch {
+            '*' => like_pat.push('%'),
+            '?' => like_pat.push('_'),
+            '\\' | '%' | '_' => {
+                like_pat.push('\\');
+                like_pat.push(ch);
+            }
+            _ => like_pat.push(ch),
+        }
+    }
+    if !has_glob {
+        like_pat.push('%');
+    }
+    if norm_pat.contains('/') {
+        conds.push("LOWER(REPLACE(f.path, '\\', '/')) LIKE LOWER(?) ESCAPE '\\'".to_string());
+    } else {
+        conds.push("LOWER(f.name) LIKE LOWER(?) ESCAPE '\\'".to_string());
+    }
+    params.push(SqlValue::Text(like_pat));
+}
+
 fn build_filter_clauses(conn: &Connection, filter: &FileQueryFilter) -> FilterSqlClauses {
     let mut join_sql = String::new();
     let mut conds = Vec::new();
     let mut params = Vec::new();
+
+    append_source_scope_cond(
+        "f",
+        filter.source_id.as_deref(),
+        filter.group_name.as_deref(),
+        &mut conds,
+        &mut params,
+    );
 
     match filter.pill {
         FileFilterPill::All => {}
@@ -3438,6 +5310,36 @@ fn build_filter_clauses(conn: &Connection, filter: &FileQueryFilter) -> FilterSq
         conds.push("f.parent_dir = ?".to_string());
         params.push(SqlValue::Text(dir.to_string()));
     }
+
+    if let Some(prefix) = filter
+        .path_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut norm = prefix.replace('\\', "/");
+        if !norm.starts_with('/') {
+            norm.insert(0, '/');
+        }
+        if norm != "/" {
+            norm = norm.trim_end_matches('/').to_string();
+        }
+        if norm == "/" {
+            conds.push("(f.path >= '/' COLLATE NOCASE AND f.path < '0' COLLATE NOCASE)".to_string());
+        } else {
+            let child_lo = format!("{norm}/");
+            let child_hi = format!("{norm}0");
+            conds.push(
+                "(f.path = ? COLLATE NOCASE OR (f.path >= ? COLLATE NOCASE AND f.path < ? COLLATE NOCASE))"
+                    .to_string(),
+            );
+            params.push(SqlValue::Text(norm));
+            params.push(SqlValue::Text(child_lo));
+            params.push(SqlValue::Text(child_hi));
+        }
+    }
+
+    append_name_pattern_cond(filter, &mut conds, &mut params);
 
     if let Some(ext) = filter
         .extension
@@ -3497,16 +5399,51 @@ fn build_filter_clauses(conn: &Connection, filter: &FileQueryFilter) -> FilterSq
 
 fn append_anchor_clause(
     conn: &Connection,
-    sort_by: FileSortBy,
+    filter: &FileQueryFilter,
     after_id: usize,
     after_sort_val: Option<&str>,
     clauses: &mut FilterSqlClauses,
 ) -> Result<(), String> {
     let aid = after_id as i64;
-    let extra = match sort_by {
+    let extra = match filter.sort_by {
         FileSortBy::Id => {
             clauses.params.push(SqlValue::Integer(aid));
             "f.id > ?".to_string()
+        }
+        FileSortBy::Relevance => {
+            let q = filter.search_query.trim();
+            if q.is_empty() {
+                clauses.params.push(SqlValue::Integer(aid));
+                "f.id > ?".to_string()
+            } else {
+                let val: i64 = match after_sort_val {
+                    Some(s) => s
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| format!("无效的相关性游标值: {s}"))?,
+                    None => {
+                        let Some((nm, pth)): Option<(String, String)> = conn
+                            .query_row(
+                                "SELECT name, path FROM files WHERE id = ?1",
+                                [aid],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()
+                            .map_err(|e| format!("读取相关性游标锚点失败: {e}"))?
+                        else {
+                            return Ok(());
+                        };
+                        compute_search_relevance_score(&nm, &pth, q)
+                    }
+                };
+                let (expr, expr_params) = relevance_score_expr(q);
+                clauses.params.extend(expr_params.iter().cloned());
+                clauses.params.push(SqlValue::Integer(val));
+                clauses.params.extend(expr_params);
+                clauses.params.push(SqlValue::Integer(val));
+                clauses.params.push(SqlValue::Integer(aid));
+                format!("({expr} > ? OR ({expr} = ? AND f.id > ?))")
+            }
         }
         FileSortBy::Path => {
             let val = match after_sort_val {
@@ -3615,7 +5552,19 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn build_fts_snippet(entry: &ForensicFileEntry) -> String {
+fn build_fts_snippet(entry: &ForensicFileEntry) -> Cow<'_, str> {
+    let recycle_orig = entry
+        .recycle_orig_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    if entry.searchable_text.is_empty()
+        && entry.strings_preview.is_empty()
+        && recycle_orig.is_none()
+        && entry.recoverability_note.is_empty()
+        && entry.doc_metadata.is_empty()
+    {
+        return Cow::Borrowed("");
+    }
     let base = if !entry.searchable_text.is_empty() {
         entry.searchable_text.as_str()
     } else if !entry.strings_preview.is_empty() {
@@ -3627,11 +5576,7 @@ fn build_fts_snippet(entry: &ForensicFileEntry) -> String {
     if !base.is_empty() {
         parts.push(truncate_utf8(base, MAX_FTS_TEXT_BYTES - 1024));
     }
-    if let Some(orig) = entry
-        .recycle_orig_path
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(orig) = recycle_orig {
         parts.push(orig);
     }
     if !entry.recoverability_note.is_empty() {
@@ -3651,7 +5596,7 @@ fn build_fts_snippet(entry: &ForensicFileEntry) -> String {
         parts.push(meta_str.as_str());
     }
     let combined = parts.join(" ");
-    truncate_utf8(&combined, MAX_FTS_TEXT_BYTES).to_string()
+    Cow::Owned(truncate_utf8(&combined, MAX_FTS_TEXT_BYTES).to_string())
 }
 
 pub(crate) fn write_published_meta(
@@ -3750,133 +5695,183 @@ fn bind_file_identities(
     Ok(())
 }
 
+const INSERT_FILES_SQL: &str = "INSERT OR REPLACE INTO files (
+    id, path, parent_dir, name, extension, size,
+    mtime_utc, atime_utc, ctime_utc, status_label,
+    is_deleted, is_hidden, is_ads, sig_mismatch,
+    sig_mismatch_detail, recoverability_note, physical_location,
+    header_hex_16, header_magic_desc, sha256, snippet,
+    has_visible_strings, iocs_json, ioc_count, exif_gps, tag,
+    fs_kind, part_start_sector, mft_record_num, ads_stream_name,
+    first_cluster, first_sector, partition_index, extent_blob,
+    recoverability_state, integrity_pct, timestomp_anomaly,
+    recycle_orig_path, deleted_at_utc, blake3, doc_metadata_json, md5,
+    etime_utc, searchable_text, source_id
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6,
+    ?7, ?8, ?9, ?10,
+    ?11, ?12, ?13, ?14,
+    ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21,
+    ?22, ?23, ?24, ?25, ?26,
+    ?27, ?28, ?29, ?30,
+    ?31, ?32, ?33, ?34,
+    ?35, ?36, ?37,
+    ?38, ?39, ?40, ?41, ?42,
+    ?43, ?44, ?45
+)";
+
+const INSERT_FILES_FTS_SQL: &str =
+    "INSERT OR REPLACE INTO files_fts (rowid, file_id, path, name, snippet, ioc_text)
+     VALUES (?1, ?1, ?2, ?3, ?4, ?5)";
+
+/// Prepared streaming inserter for high-throughput bulk population of `files` and `files_fts`.
+pub struct BulkFileInserter<'conn> {
+    file_stmt: rusqlite::Statement<'conn>,
+    fts_stmt: rusqlite::Statement<'conn>,
+}
+
+impl<'conn> BulkFileInserter<'conn> {
+    fn new(conn: &'conn Connection) -> Result<Self, String> {
+        let file_stmt = conn
+            .prepare(INSERT_FILES_SQL)
+            .map_err(|e| format!("准备插入 files 语句失败: {e}"))?;
+        let fts_stmt = conn
+            .prepare(INSERT_FILES_FTS_SQL)
+            .map_err(|e| format!("准备插入 files_fts 语句失败: {e}"))?;
+        Ok(Self { file_stmt, fts_stmt })
+    }
+
+    /// Inserts or replaces a slice of entries reusing pre-prepared statements.
+    pub fn insert_chunk(&mut self, files: &[ForensicFileEntry]) -> Result<(), String> {
+        for entry in files {
+            execute_file_insert_row(&mut self.file_stmt, &mut self.fts_stmt, entry, None)?;
+        }
+        Ok(())
+    }
+}
+
+fn execute_file_insert_row(
+    file_stmt: &mut rusqlite::Statement<'_>,
+    fts_stmt: &mut rusqlite::Statement<'_>,
+    entry: &ForensicFileEntry,
+    extra_iocs: Option<&HashMap<usize, Vec<&IocHitRecord>>>,
+) -> Result<(), String> {
+    let stored_snippet = truncate_utf8(&entry.strings_preview, MAX_SNIPPET_BYTES);
+    let stored_searchable = truncate_utf8(&entry.searchable_text, MAX_SEARCHABLE_TEXT_DB_BYTES);
+    let fts_snippet = build_fts_snippet(entry);
+    let iocs_json: Cow<'_, str> = if entry.iocs.is_empty() {
+        Cow::Borrowed("[]")
+    } else {
+        Cow::Owned(serde_json::to_string(&entry.iocs).unwrap_or_else(|_| "[]".to_string()))
+    };
+    let doc_meta_json: Cow<'_, str> = if entry.doc_metadata.is_empty() {
+        Cow::Borrowed("[]")
+    } else {
+        Cow::Owned(serde_json::to_string(&entry.doc_metadata).unwrap_or_else(|_| "[]".to_string()))
+    };
+    let extra_hits = extra_iocs.and_then(|m| m.get(&entry.id));
+    let extra_count = extra_hits.map(|v| v.len()).unwrap_or(0);
+    let ioc_count = entry.iocs.len().max(extra_count) as i64;
+
+    let ioc_text: Cow<'_, str> = if entry.iocs.is_empty() && extra_hits.is_none() {
+        Cow::Borrowed("")
+    } else {
+        let mut ioc_text_parts: Vec<&str> = entry.iocs.iter().map(|c| c.value.as_str()).collect();
+        if let Some(hits) = extra_hits {
+            for h in hits {
+                ioc_text_parts.push(h.value.as_str());
+            }
+        }
+        let ioc_text_joined = ioc_text_parts.join(" ");
+        Cow::Owned(truncate_utf8(&ioc_text_joined, MAX_SNIPPET_BYTES).to_string())
+    };
+
+    let id_i64 = entry.id as i64;
+    let size_i64 = entry.size.min(i64::MAX as u64) as i64;
+    let eff_source_id = if entry.source_id.trim().is_empty() {
+        "src-001"
+    } else {
+        entry.source_id.as_str()
+    };
+
+    file_stmt
+        .execute(params![
+            id_i64,
+            entry.path,
+            entry.parent_dir,
+            entry.name,
+            entry.extension,
+            size_i64,
+            entry.mtime_utc,
+            entry.atime_utc,
+            entry.ctime_utc,
+            entry.status_label,
+            entry.is_deleted as i64,
+            entry.is_hidden as i64,
+            entry.is_ads as i64,
+            entry.sig_mismatch as i64,
+            entry.sig_mismatch_detail,
+            entry.recoverability_note,
+            entry.physical_location,
+            entry.header_hex_16,
+            entry.header_magic_desc,
+            entry.sha256,
+            stored_snippet,
+            entry.has_visible_strings as i64,
+            iocs_json.as_ref(),
+            ioc_count,
+            entry.exif_gps,
+            entry.tag.to_index(),
+            entry.fs_kind,
+            entry.part_start_sector as i64,
+            entry.mft_record_num.map(|v| v as i64),
+            entry.ads_stream_name,
+            entry.first_cluster.map(|v| v as i64),
+            entry.first_sector.map(|v| v as i64),
+            entry.partition_index as i64,
+            entry.extent_blob,
+            entry.recoverability_state,
+            entry.integrity_pct as i64,
+            entry.timestomp_anomaly,
+            entry.recycle_orig_path,
+            entry.deleted_at_utc,
+            entry.blake3,
+            doc_meta_json.as_ref(),
+            entry.md5,
+            entry.etime_utc,
+            stored_searchable,
+            eff_source_id,
+        ])
+        .map_err(|e| format!("插入 files 记录失败 (id={}): {e}", entry.id))?;
+
+    fts_stmt
+        .execute(params![
+            id_i64,
+            entry.path,
+            entry.name,
+            fts_snippet.as_ref(),
+            ioc_text.as_ref()
+        ])
+        .map_err(|e| format!("插入 files_fts 记录失败 (id={}): {e}", entry.id))?;
+
+    Ok(())
+}
+
 fn insert_files_chunks_on_conn(
     conn: &Connection,
     files: &[ForensicFileEntry],
     extra_iocs: Option<&HashMap<usize, Vec<&IocHitRecord>>>,
 ) -> Result<(), String> {
-    for chunk in files.chunks(BATCH_COMMIT_ROWS) {
-        let mut file_stmt = conn
-            .prepare(
-                "INSERT OR REPLACE INTO files (
-                    id, path, parent_dir, name, extension, size,
-                    mtime_utc, atime_utc, ctime_utc, status_label,
-                    is_deleted, is_hidden, is_ads, sig_mismatch,
-                    sig_mismatch_detail, recoverability_note, physical_location,
-                    header_hex_16, header_magic_desc, sha256, snippet,
-                    has_visible_strings, iocs_json, ioc_count, exif_gps, tag,
-                    fs_kind, part_start_sector, mft_record_num, ads_stream_name,
-                    first_cluster, first_sector, partition_index, extent_blob,
-                    recoverability_state, integrity_pct, timestomp_anomaly,
-                    recycle_orig_path, deleted_at_utc, blake3, doc_metadata_json, md5,
-                    etime_utc, searchable_text
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10,
-                    ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17,
-                    ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24, ?25, ?26,
-                    ?27, ?28, ?29, ?30,
-                    ?31, ?32, ?33, ?34,
-                    ?35, ?36, ?37,
-                    ?38, ?39, ?40, ?41, ?42,
-                    ?43, ?44
-                )",
-            )
-            .map_err(|e| format!("准备插入 files 语句失败: {e}"))?;
+    let mut file_stmt = conn
+        .prepare(INSERT_FILES_SQL)
+        .map_err(|e| format!("准备插入 files 语句失败: {e}"))?;
+    let mut fts_stmt = conn
+        .prepare(INSERT_FILES_FTS_SQL)
+        .map_err(|e| format!("准备插入 files_fts 语句失败: {e}"))?;
 
-        let mut fts_stmt = conn
-            .prepare(
-                "INSERT OR REPLACE INTO files_fts (rowid, file_id, path, name, snippet, ioc_text)
-                 VALUES (?1, ?1, ?2, ?3, ?4, ?5)",
-            )
-            .map_err(|e| format!("准备插入 files_fts 语句失败: {e}"))?;
-
-        for entry in chunk {
-            let stored_snippet = truncate_utf8(&entry.strings_preview, MAX_SNIPPET_BYTES);
-            let stored_searchable =
-                truncate_utf8(&entry.searchable_text, MAX_SEARCHABLE_TEXT_DB_BYTES);
-            let fts_snippet = build_fts_snippet(entry);
-            let iocs_json = serde_json::to_string(&entry.iocs).unwrap_or_else(|_| "[]".to_string());
-            let doc_meta_json =
-                serde_json::to_string(&entry.doc_metadata).unwrap_or_else(|_| "[]".to_string());
-            let extra_hits = extra_iocs.and_then(|m| m.get(&entry.id));
-            let extra_count = extra_hits.map(|v| v.len()).unwrap_or(0);
-            let ioc_count = entry.iocs.len().max(extra_count) as i64;
-
-            let mut ioc_text_parts: Vec<&str> =
-                entry.iocs.iter().map(|c| c.value.as_str()).collect();
-            if let Some(hits) = extra_hits {
-                for h in hits {
-                    ioc_text_parts.push(h.value.as_str());
-                }
-            }
-            let ioc_text_joined = ioc_text_parts.join(" ");
-            let ioc_text = truncate_utf8(&ioc_text_joined, MAX_SNIPPET_BYTES);
-
-            let id_i64 = entry.id as i64;
-            let size_i64 = entry.size.min(i64::MAX as u64) as i64;
-
-            file_stmt
-                .execute(params![
-                    id_i64,
-                    entry.path,
-                    entry.parent_dir,
-                    entry.name,
-                    entry.extension,
-                    size_i64,
-                    entry.mtime_utc,
-                    entry.atime_utc,
-                    entry.ctime_utc,
-                    entry.status_label,
-                    entry.is_deleted as i64,
-                    entry.is_hidden as i64,
-                    entry.is_ads as i64,
-                    entry.sig_mismatch as i64,
-                    entry.sig_mismatch_detail,
-                    entry.recoverability_note,
-                    entry.physical_location,
-                    entry.header_hex_16,
-                    entry.header_magic_desc,
-                    entry.sha256,
-                    stored_snippet,
-                    entry.has_visible_strings as i64,
-                    iocs_json,
-                    ioc_count,
-                    entry.exif_gps,
-                    entry.tag.to_index(),
-                    entry.fs_kind,
-                    entry.part_start_sector as i64,
-                    entry.mft_record_num.map(|v| v as i64),
-                    entry.ads_stream_name,
-                    entry.first_cluster.map(|v| v as i64),
-                    entry.first_sector.map(|v| v as i64),
-                    entry.partition_index as i64,
-                    entry.extent_blob,
-                    entry.recoverability_state,
-                    entry.integrity_pct as i64,
-                    entry.timestomp_anomaly,
-                    entry.recycle_orig_path,
-                    entry.deleted_at_utc,
-                    entry.blake3,
-                    doc_meta_json,
-                    entry.md5,
-                    entry.etime_utc,
-                    stored_searchable,
-                ])
-                .map_err(|e| format!("插入 files 记录失败 (id={}): {e}", entry.id))?;
-
-            fts_stmt
-                .execute(params![
-                    id_i64,
-                    entry.path,
-                    entry.name,
-                    fts_snippet,
-                    ioc_text
-                ])
-                .map_err(|e| format!("插入 files_fts 记录失败 (id={}): {e}", entry.id))?;
-        }
+    for entry in files {
+        execute_file_insert_row(&mut file_stmt, &mut fts_stmt, entry, extra_iocs)?;
     }
     Ok(())
 }
@@ -3886,14 +5881,20 @@ fn insert_iocs_chunks_on_conn(conn: &Connection, iocs: &[IocHitRecord]) -> Resul
         let mut stmt = conn
             .prepare(
                 "INSERT OR REPLACE INTO file_iocs (
-                    id, file_id, category, value, value_sha256, scope,
+                    id, source_id, file_id, category, value, value_sha256, scope,
                     rule_id, file_offset, disk_offset, validator_note
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(|e| format!("准备插入 file_iocs 语句失败: {e}"))?;
         for hit in chunk {
+            let sid = if hit.source_id.trim().is_empty() {
+                "src-001"
+            } else {
+                hit.source_id.as_str()
+            };
             stmt.execute(params![
                 hit.id as i64,
+                sid,
                 hit.file_id.map(|v| v as i64),
                 hit.category,
                 hit.value,
@@ -3915,14 +5916,20 @@ fn insert_carved_chunks_on_conn(conn: &Connection, carved: &[CarvedHit]) -> Resu
         let mut stmt = conn
             .prepare(
                 "INSERT OR REPLACE INTO carved_hits (
-                    id, signature_kind, disk_offset, sector, estimated_size,
+                    id, source_id, signature_kind, disk_offset, sector, estimated_size,
                     completeness, sha256, blake3, partition_index, note
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(|e| format!("准备插入 carved_hits 语句失败: {e}"))?;
         for hit in chunk {
+            let sid = if hit.source_id.trim().is_empty() {
+                "src-001"
+            } else {
+                hit.source_id.as_str()
+            };
             stmt.execute(params![
                 hit.id as i64,
+                sid,
                 hit.signature_kind,
                 hit.disk_offset as i64,
                 hit.sector as i64,
@@ -3947,10 +5954,10 @@ fn insert_timeline_chunks_on_conn(
         let mut stmt = conn
             .prepare(
                 "INSERT OR REPLACE INTO timeline_events (
-                    id, timestamp_utc, epoch_millis, source, macb_flags,
+                    id, source_id, timestamp_utc, epoch_millis, source, macb_flags,
                     file_id, partition_index, path_or_subject, event_type,
                     detail, physical_location, is_timestomp_suspect
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )
             .map_err(|e| format!("准备插入 timeline_events 语句失败: {e}"))?;
         let mut fts_stmt = conn
@@ -3962,8 +5969,14 @@ fn insert_timeline_chunks_on_conn(
             .map_err(|e| format!("准备插入 timeline_fts 语句失败: {e}"))?;
         for ev in chunk {
             let id_i64 = ev.id as i64;
+            let sid = if ev.source_id.trim().is_empty() {
+                "src-001"
+            } else {
+                ev.source_id.as_str()
+            };
             stmt.execute(params![
                 id_i64,
+                sid,
                 ev.timestamp_utc,
                 ev.epoch_millis,
                 timeline_source_to_str(ev.source),
@@ -4001,12 +6014,18 @@ fn synthesize_ioc_records_from_files(files: &[ForensicFileEntry]) -> Vec<IocHitR
         } else {
             f.strings_preview.as_str()
         };
+        let sid = if f.source_id.trim().is_empty() {
+            "src-001".to_string()
+        } else {
+            f.source_id.clone()
+        };
         for clue in &f.iocs {
             let val_hash = hex::encode(Sha256::digest(clue.value.as_bytes()));
             let file_offset =
                 crate::locate_clue_offset_in_bytes(text_src.as_bytes(), &clue.value);
             out.push(IocHitRecord {
                 id: next_id,
+                source_id: sid.clone(),
                 file_id: Some(f.id),
                 category: clue.category.clone(),
                 value: clue.value.clone(),
@@ -4420,6 +6439,7 @@ mod tests {
 
         let carved = vec![CarvedHit {
             id: 1,
+            source_id: "src-001".to_string(),
             signature_kind: "OLE2".to_string(),
             disk_offset: 65536,
             sector: 128,
@@ -4432,6 +6452,7 @@ mod tests {
         }];
         let timeline = vec![TimelineEvent {
             id: 1,
+            source_id: "src-001".to_string(),
             timestamp_utc: "2026-11-18 10:00:00".to_string(),
             epoch_millis: 1_794_996_000_000,
             source: TimelineSource::FilesystemMacb,
@@ -4713,6 +6734,7 @@ mod tests {
         for i in 1..=600u64 {
             tl_events.push(TimelineEvent {
                 id: i,
+                source_id: "src-001".to_string(),
                 timestamp_utc: format!("2025-05-01 00:{:02}:{:02} UTC", (i / 60) % 60, i % 60),
                 epoch_millis: 1_746_057_600_000 + (i as i64) * 1000,
                 source: if i % 2 == 0 {
@@ -4793,6 +6815,7 @@ note = "hit beyond 5000"
         // 4. Contentless-delete files_fts refresh after append_custom_iocs_and_refresh_files
         let custom_hit = IocHitRecord {
             id: 0,
+            source_id: "src-001".to_string(),
             file_id: Some(10),
             category: "KeywordHit".to_string(),
             value: "自定义情报标志XYZ".to_string(),
@@ -4867,6 +6890,8 @@ note = "hit beyond 5000"
             case_dir: tmp.path().to_string_lossy().to_string(),
             source_image: None,
             active_dbr_sector: None,
+            sources: Vec::new(),
+            active_source_id: None,
             exported_files: Vec::new(),
         };
         store.detach_source("dummy", &dummy_meta).unwrap();
@@ -4917,5 +6942,209 @@ note = "hit beyond 5000"
 
         let stage2_ids = query_stage2_body_match_ids_on_conn(&ro_conn, &short_filter, 10).unwrap();
         assert_eq!(stage2_ids, vec![1]);
+    }
+
+    #[test]
+    fn cross_source_collisions_round_robin_and_path_prefix_range_work() {
+        let tmp = TempDir::new().unwrap();
+        let store = CaseSqliteStore::open_or_create(tmp.path()).unwrap();
+
+        let shared_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let mut f1_vec = Vec::new();
+        let mut iocs1 = Vec::new();
+        for i in 1..=30 {
+            let mut e = sample_entry(i, &format!("log_{i:02}.txt"), "/ubuntu-lv/etc/docker", "txt", 128);
+            e.source_id = "src-001".to_string();
+            e.sha256 = shared_sha.to_string();
+            e.iocs.push(IocClue {
+                category: "IP".to_string(),
+                value: "198.51.100.42".to_string(),
+            });
+            f1_vec.push(e);
+            iocs1.push(IocHitRecord {
+                id: 0,
+                source_id: "src-001".to_string(),
+                file_id: Some(i),
+                category: "IP".to_string(),
+                value: "198.51.100.42".to_string(),
+                value_sha256: "deadbeef01".to_string(),
+                scope: IocScope::PublicRoutable,
+                rule_id: None,
+                file_offset: 0,
+                disk_offset: None,
+                validator_note: "test".to_string(),
+            });
+        }
+        let mut extra_f1 = sample_entry(31, "daemon.json", "/ubuntu-lv/etc/docker/certs", "json", 64);
+        extra_f1.source_id = "src-001".to_string();
+        f1_vec.push(extra_f1);
+        let mut decoy_f1 = sample_entry(32, "readme.txt", "/ubuntu-lv/etc/docker2", "txt", 64);
+        decoy_f1.source_id = "src-001".to_string();
+        f1_vec.push(decoy_f1);
+
+        let mut e2 = sample_entry(1, "agent.cfg", "/opt/agent", "cfg", 128);
+        e2.source_id = "src-002".to_string();
+        e2.sha256 = shared_sha.to_string();
+        e2.iocs.push(IocClue {
+            category: "IP".to_string(),
+            value: "198.51.100.42".to_string(),
+        });
+        let mut iocs2 = vec![IocHitRecord {
+            id: 0,
+            source_id: "src-002".to_string(),
+            file_id: Some(1),
+            category: "IP".to_string(),
+            value: "198.51.100.42".to_string(),
+            value_sha256: "deadbeef01".to_string(),
+            scope: IocScope::PublicRoutable,
+            rule_id: None,
+            file_offset: 0,
+            disk_offset: None,
+            validator_note: "test".to_string(),
+        }];
+
+        let mut meta = crate::case_store::CaseMeta {
+            case_id: "001".to_string(),
+            case_seq: 1,
+            case_name: "001-test".to_string(),
+            target_object: "test".to_string(),
+            actor: "tester".to_string(),
+            created_at_utc: "2026-11-26 00:00:00 UTC".to_string(),
+            case_dir: tmp.path().to_string_lossy().to_string(),
+            source_image: None,
+            active_dbr_sector: None,
+            sources: vec![
+                crate::case_store::SourceEvidenceMeta {
+                    source_id: "src-001".to_string(),
+                    display_name: "s1".to_string(),
+                    group_name: "server/a".to_string(),
+                    kind: crate::types::EvidenceKind::DiskImage,
+                    path: "a.dd".to_string(),
+                    container_format: "RAW".to_string(),
+                    total_bytes: 1024,
+                    parts: Vec::new(),
+                    verification_error: None,
+                    initial_sha256: "Pending".to_string(),
+                    initial_md5: "Pending".to_string(),
+                    verified_sha256: None,
+                    verified_at_utc: None,
+                    verify_passed: None,
+                    expected_hash: None,
+                    expected_hash_match: None,
+                    parse_status: crate::types::SourceParseStatus::ReadyL2,
+                    parse_tier: crate::types::IngestTier::L2Artifacts,
+                    parse_error: None,
+                    parent_source_id: None,
+                    parent_file_id: None,
+                    timezone_offset_secs: None,
+                    timezone_label: None,
+                    active_dbr_sector: Some(0),
+                    dbr_override: false,
+                    composite_config: None,
+                    bitlocker_info: None,
+                    file_count: 32,
+                    ioc_count: 30,
+                    added_at_utc: "2026-11-26 00:00:00 UTC".to_string(),
+                },
+                crate::case_store::SourceEvidenceMeta {
+                    source_id: "src-002".to_string(),
+                    display_name: "s2".to_string(),
+                    group_name: "server/b".to_string(),
+                    kind: crate::types::EvidenceKind::DiskImage,
+                    path: "b.dd".to_string(),
+                    container_format: "RAW".to_string(),
+                    total_bytes: 1024,
+                    parts: Vec::new(),
+                    verification_error: None,
+                    initial_sha256: "Pending".to_string(),
+                    initial_md5: "Pending".to_string(),
+                    verified_sha256: None,
+                    verified_at_utc: None,
+                    verify_passed: None,
+                    expected_hash: None,
+                    expected_hash_match: None,
+                    parse_status: crate::types::SourceParseStatus::ReadyL2,
+                    parse_tier: crate::types::IngestTier::L2Artifacts,
+                    parse_error: None,
+                    parent_source_id: None,
+                    parent_file_id: None,
+                    timezone_offset_secs: None,
+                    timezone_label: None,
+                    active_dbr_sector: Some(0),
+                    dbr_override: false,
+                    composite_config: None,
+                    bitlocker_info: None,
+                    file_count: 1,
+                    ioc_count: 1,
+                    added_at_utc: "2026-11-26 00:00:00 UTC".to_string(),
+                },
+            ],
+            active_source_id: Some("src-001".to_string()),
+            exported_files: Vec::new(),
+        };
+
+        store
+            .publish_source_index(
+                "src-001",
+                0,
+                &dummy_volume(0),
+                &mut f1_vec,
+                &mut iocs1,
+                &mut [],
+                &mut [],
+                &mut [],
+                &meta,
+            )
+            .unwrap();
+        let mut f2_vec = vec![e2];
+        store
+            .publish_source_index(
+                "src-002",
+                0,
+                &dummy_volume(0),
+                &mut f2_vec,
+                &mut iocs2,
+                &mut [],
+                &mut [],
+                &mut [],
+                &meta,
+            )
+            .unwrap();
+        let _ = &mut meta;
+
+        // 1. Cross-source IOC collision must list BOTH src-001 and src-002 (not truncated at src-001 x24)
+        let (ioc_tot, ioc_rows) = store
+            .query_cross_source_ioc_collisions(None, true, 2, None, 0, 10)
+            .unwrap();
+        assert_eq!(ioc_tot, 1);
+        assert_eq!(
+            ioc_rows[0].source_ids,
+            vec!["src-001".to_string(), "src-002".to_string()]
+        );
+        assert!(ioc_rows[0].sample_hits.iter().any(|h| h.source_id == "src-002"));
+
+        // 2. Cross-source hash collision must list BOTH src-001 and src-002
+        let (hash_tot, hash_rows) = store
+            .query_cross_source_hash_collisions(2, 1, None, None, 0, 10)
+            .unwrap();
+        assert_eq!(hash_tot, 1);
+        assert_eq!(
+            hash_rows[0].source_ids,
+            vec!["src-001".to_string(), "src-002".to_string()]
+        );
+        assert!(hash_rows[0].entries.iter().any(|e| e.source_id == "src-002"));
+
+        // 3. path_prefix range query matches /ubuntu-lv/etc/docker + children, NOT /ubuntu-lv/etc/docker2
+        let pp_filter = FileQueryFilter {
+            source_id: Some("src-001".to_string()),
+            path_prefix: Some("/UBUNTU-LV/ETC/DOCKER".to_string()),
+            ..Default::default()
+        };
+        let pp_cnt = store.query_files_count(&pp_filter).unwrap();
+        assert_eq!(pp_cnt, 31);
+
+        // 4. get_filter_counts_scoped counts only the selected source
+        let s2_counts = store.get_filter_counts_scoped(Some("src-002"), None).unwrap();
+        assert_eq!(s2_counts.all, 1);
     }
 }

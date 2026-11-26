@@ -20,3 +20,17 @@ config.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local external tools & forensic evidence (never commit)
+VeraCrypt*.exe
+veracrypt*.sys
+veracrypt*.cat
+veracrypt.inf
+第四届盘古石杯决赛
+盘古石杯决赛题目答案.pdf
+*.E01
+*.Ex01
+*.L01
+*.Lx01
+*.lime
+*.dmp

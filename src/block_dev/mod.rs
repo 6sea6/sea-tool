@@ -1,11 +1,33 @@
 //! Unified read-only virtual block device layer (`VirtualBlockDevice` implementations).
 
+pub mod bitlocker;
+pub mod composite;
 pub mod ewf_paged;
+pub mod logical_zip;
+pub mod memory_raw;
+pub mod pool;
 pub mod raw;
 pub mod vhd;
 pub mod vhdx;
 
+pub use bitlocker::{
+    clear_bitlocker_credentials, decode_bitlocker_extent, derive_recovery_stretch_key,
+    encode_bitlocker_extent, get_bitlocker_credentials, parse_fvek_hex, parse_recovery_password,
+    probe_bitlocker_header, register_bitlocker_credential, BitLockerBlockDevice,
+    BitLockerCipherMode, BitLockerHeaderInfo, BLKR_EXTENT_MAGIC,
+};
+pub use composite::CompositeBlockDevice;
 pub use ewf_paged::{verify_ewf_device, EwfPagedDevice, EwfVerifyOutcome, SegmentHandlePool};
+pub use logical_zip::{
+    hash_zip_entry_streaming, read_logical_dir_window, read_zip_entry_window, scan_logical_archive,
+    scan_logical_dir, scan_logical_zip, stream_logical_dir_slice_to_writer,
+    stream_zip_entry_slice_to_writer, LogicalScanOutput, DIR_EXTENT_MAGIC, ZIP_EXTENT_MAGIC,
+};
+pub use memory_raw::{probe_memory_dump, probe_standalone_artifact, LinearFileDevice};
+pub use pool::{
+    hash_source_entry_streaming, read_source_entry_window, stream_source_entry_slice_to_writer,
+    DevicePool,
+};
 pub use raw::RawBlockDevice;
 pub use vhd::{DynamicVhdBitmapCache, VhdBlockDevice};
 pub use vhdx::{VhdxBlockDevice, VhdxMemoryOverlay};

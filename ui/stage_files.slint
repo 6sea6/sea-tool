@@ -16,9 +16,11 @@ import {
 } from "theme_widgets.slint";
 
 export struct DirTreeNodeItem {
-    node-kind: int, // 0: 全部文件, 1: 分区/卷节点, 2: 目录节点
+    node-kind: int, // 0: 全部文件, -2: 主体分组, -1: 检材, 1: 分区/卷节点, 2: 目录节点
     partition-filter: int, // -1 表示不限分区
     dir-filter: string, // "" 表示该分区全部目录
+    source-filter: string, // "" 表示不限检材
+    group-filter: string, // "" 表示不限主体分组
     indent-px: length,
     tree-glyph: string,
     has-children: bool,
@@ -38,12 +40,24 @@ export struct FileRowItem {
     is-anomalous: bool,
     part-badge: string,
     part-tone: int, // 0: slate, 1: P1 blue, 2: P2 teal, 3: P3+ purple
+    source-badge: string,
     is-group-start: bool,
     tree-branch: string,
     file-name: string,
     parent-crumb: string,
     origin-badge: string,
     origin-is-warn: bool,
+}
+
+export struct CrossCollisionItem {
+    kind-label: string,
+    key-text: string,
+    detail-text: string,
+    source-count: int,
+    hit-count: int,
+    sources-text: string,
+    jump-file-id: int,
+    jump-source-id: string,
 }
 
 export struct FileSummary {
@@ -293,6 +307,10 @@ export component StageFiles inherits Rectangle {
     in-out property <int> selected-tree-index: 0;
     in-out property <int> selected-partition-filter: -1;
     in-out property <string> selected-dir-filter: "";
+    in property <[string]> scope-options: ["全部检材"];
+    in-out property <int> scope-index: 0;
+    in property <[CrossCollisionItem]> cross-ioc-collisions: [];
+    in property <[CrossCollisionItem]> cross-hash-collisions: [];
     in property <string> active-scope-label: "";
     in property <[string]> dir-options: ["全部目录"];
     in-out property <int> dir-index: 0;
@@ -356,6 +374,9 @@ export component StageFiles inherits Rectangle {
 
     callback filter-changed();
     callback search-edited();
+    callback scope-changed(int);
+    callback refresh-collisions-clicked();
+    callback jump-collision-file(int);
     callback tree-node-clicked(int);
     callback tree-node-toggle-expand(int);
     callback clear-scope-clicked();
@@ -446,6 +467,23 @@ export component StageFiles inherits Rectangle {
                         label: "证据与工件 (" + (root.host-artifacts.length + root.evidence-bookmarks.length + root.evidence-edges.length) + ")";
                         active: root.files-subview == 3;
                         clicked => { root.files-subview = 3; }
+                    }
+                    ToggleButton {
+                        y: 7px;
+                        label: "跨源碰撞 (" + (root.cross-ioc-collisions.length + root.cross-hash-collisions.length) + ")";
+                        active: root.files-subview == 4;
+                        clicked => {
+                            root.files-subview = 4;
+                            root.refresh-collisions-clicked();
+                        }
+                    }
+                    if root.scope-options.length > 1 : LightComboBox {
+                        y: 7px;
+                        height: 26px;
+                        width: 180px;
+                        model: root.scope-options;
+                        current-index <=> root.scope-index;
+                        selected => { root.scope-changed(root.scope-index); }
                     }
                 }
 
@@ -764,6 +802,28 @@ export component StageFiles inherits Rectangle {
                                             commands: "M 1.5 1.5 L 5 1.5 L 5 5 L 1.5 5 Z M 7 1.5 L 10.5 1.5 L 10.5 5 L 7 5 Z M 1.5 7 L 5 7 L 5 10.5 L 1.5 10.5 Z M 7 7 L 10.5 7 L 10.5 10.5 L 7 10.5 Z";
                                         }
 
+                                        if node.node-kind == -2 : Path {
+                                            x: 1px;
+                                            y: 1px;
+                                            width: 12px;
+                                            height: 12px;
+                                            stroke-width: 1.4px;
+                                            stroke: #0369A1;
+                                            fill: #E0F2FE;
+                                            commands: "M 6 1.5 L 10.5 4 L 10.5 9.5 L 6 11 L 1.5 9.5 L 1.5 4 Z";
+                                        }
+
+                                        if node.node-kind == -1 : Path {
+                                            x: 1px;
+                                            y: 1px;
+                                            width: 12px;
+                                            height: 12px;
+                                            stroke-width: 1.4px;
+                                            stroke: #0F766E;
+                                            fill: #DFF5F2;
+                                            commands: "M 2 2 L 10 2 L 10 10 L 2 10 Z M 4 5 L 8 5";
+                                        }
+
                                         if node.node-kind == 1 : Path {
                                             x: 1px;
                                             y: 1px;
@@ -939,6 +999,18 @@ export component StageFiles inherits Rectangle {
                                         spacing: 2px;
                                         HorizontalLayout {
                                             spacing: 6px;
+                                            if row.source-badge != "" : Rectangle {
+                                                height: 17px;
+                                                border-radius: 3px;
+                                                background: #DFF5F2;
+                                                border-width: 1px;
+                                                border-color: #99F6E4;
+                                                HorizontalLayout {
+                                                    padding-left: 5px;
+                                                    padding-right: 5px;
+                                                    Text { text: row.source-badge; font-family: "Consolas"; font-size: 10px; font-weight: 700; color: #0A4F4A; vertical-alignment: center; }
+                                                }
+                                            }
                                             Text { horizontal-stretch: 1; text: row.file-name; font-size: 13px; font-weight: 700; overflow: elide; color: #0F172A; }
                                             Text { text: row.size-text; font-size: 11px; color: #475569; }
                                         }
@@ -3090,6 +3162,151 @@ export component StageFiles inherits Rectangle {
                             PrimaryButton {
                                 text: "添加边";
                                 clicked => { root.add-evidence-edge-clicked(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 子视图 4：跨源线索与同源物理文件碰撞分析
+        if root.files-subview == 4 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            Rectangle {
+                height: 40px;
+                background: #FFFFFF;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #E2E8F0;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "跨源碰撞结果：IOC 碰撞 " + root.cross-ioc-collisions.length + " 项 · SHA-256 同源物理文件 " + root.cross-hash-collisions.length + " 项";
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: #0F172A;
+                        vertical-alignment: center;
+                    }
+                    SecondaryButton {
+                        y: 6px;
+                        height: 28px;
+                        text: "刷新碰撞分析";
+                        clicked => { root.refresh-collisions-clicked(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #FFFFFF;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+                    VerticalLayout {
+                        Rectangle {
+                            height: 34px;
+                            background: #F8FAFC;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                Text { text: "跨源 IOC 线索碰撞 (" + root.cross-ioc-collisions.length + ")"; font-size: 12.5px; font-weight: 700; color: #0F172A; vertical-alignment: center; }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                        }
+                        if root.cross-ioc-collisions.length == 0 : Text {
+                            vertical-stretch: 1;
+                            text: "暂无跨 >= 2 个检材共同出现的 IOC 线索";
+                            color: #64748B;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if root.cross-ioc-collisions.length > 0 : ListView {
+                            vertical-stretch: 1;
+                            for c in root.cross-ioc-collisions : Rectangle {
+                                height: 54px;
+                                background: ioc-ta.has-hover ? #F8FAFC : #FFFFFF;
+                                ioc-ta := TouchArea {
+                                    mouse-cursor: c.jump-file-id > 0 ? pointer : default;
+                                    clicked => {
+                                        if c.jump-file-id > 0 { root.jump-collision-file(c.jump-file-id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: "[" + c.kind-label + "]"; font-family: "Consolas"; font-size: 11px; font-weight: 700; color: #0F766E; }
+                                        Text { horizontal-stretch: 1; text: c.key-text; font-family: "Consolas"; font-size: 12px; font-weight: 600; color: #0F172A; overflow: elide; }
+                                        Text { text: c.source-count + " 源 / " + c.hit-count + " 命中"; font-size: 11px; color: #475569; }
+                                    }
+                                    Text { text: "检材: " + c.sources-text + " · " + c.detail-text; font-size: 11px; color: #64748B; overflow: elide; }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: #FFFFFF;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #E2E8F0;
+                    clip: true;
+                    VerticalLayout {
+                        Rectangle {
+                            height: 34px;
+                            background: #F8FAFC;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                Text { text: "跨源 SHA-256 同源物理文件 (" + root.cross-hash-collisions.length + ")"; font-size: 12.5px; font-weight: 700; color: #0F172A; vertical-alignment: center; }
+                            }
+                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                        }
+                        if root.cross-hash-collisions.length == 0 : Text {
+                            vertical-stretch: 1;
+                            text: "暂无跨 >= 2 个检材完全相同的 SHA-256 文件";
+                            color: #64748B;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if root.cross-hash-collisions.length > 0 : ListView {
+                            vertical-stretch: 1;
+                            for c in root.cross-hash-collisions : Rectangle {
+                                height: 54px;
+                                background: hash-ta.has-hover ? #F8FAFC : #FFFFFF;
+                                hash-ta := TouchArea {
+                                    mouse-cursor: c.jump-file-id > 0 ? pointer : default;
+                                    clicked => {
+                                        if c.jump-file-id > 0 { root.jump-collision-file(c.jump-file-id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    alignment: center;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { horizontal-stretch: 1; text: c.key-text; font-family: "Consolas"; font-size: 12px; font-weight: 600; color: #0F172A; overflow: elide; }
+                                        Text { text: c.source-count + " 源 / " + c.hit-count + " 副本"; font-size: 11px; color: #0F766E; }
+                                    }
+                                    Text { text: "检材: " + c.sources-text + " · " + c.detail-text; font-size: 11px; color: #64748B; overflow: elide; }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
                             }
                         }
                     }

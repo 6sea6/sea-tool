@@ -208,6 +208,7 @@ pub(crate) fn parse_linux_artifact_bytes(
             {
                 artifacts.push(HostArtifactRecord {
                     id: 0,
+                    source_id: String::new(),
                     os_family: "linux".to_string(),
                     category: "LinuxHost".to_string(),
                     subject: "hostname".to_string(),
@@ -234,6 +235,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                         if !val.is_empty() {
                             artifacts.push(HostArtifactRecord {
                                 id: 0,
+                                source_id: String::new(),
                                 os_family: "linux".to_string(),
                                 category: "LinuxHost".to_string(),
                                 subject: key.to_string(),
@@ -255,6 +257,7 @@ pub(crate) fn parse_linux_artifact_bytes(
             {
                 artifacts.push(HostArtifactRecord {
                     id: 0,
+                    source_id: String::new(),
                     os_family: "linux".to_string(),
                     category: "LinuxHost".to_string(),
                     subject: "timezone".to_string(),
@@ -294,6 +297,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 if uid == 0 || (1000..65534).contains(&uid) || interactive_shell {
                     artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "linux".to_string(),
                         category: "LinuxUser".to_string(),
                         subject: cols[0].to_string(),
@@ -336,6 +340,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 count += 1;
                 artifacts.push(HostArtifactRecord {
                     id: 0,
+                    source_id: String::new(),
                     os_family: "linux".to_string(),
                     category: "CupsPrint".to_string(),
                     subject: format!("{printer}#{job_id}"),
@@ -346,6 +351,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 });
                 events.push(TimelineEvent {
                     id: 0,
+                    source_id: String::new(),
                     timestamp_utc: utc_str,
                     epoch_millis: epoch_ms,
                     source: TimelineSource::LinuxLog,
@@ -388,6 +394,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 let msg_cap: String = msg.chars().take(400).collect();
                 artifacts.push(HostArtifactRecord {
                     id: 0,
+                    source_id: String::new(),
                     os_family: "linux".to_string(),
                     category: "LinuxUsb".to_string(),
                     subject: "usb-event".to_string(),
@@ -399,6 +406,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 if let (Some(u), Some(ms)) = (utc_opt, ms_opt) {
                     events.push(TimelineEvent {
                         id: 0,
+                        source_id: String::new(),
                         timestamp_utc: u,
                         epoch_millis: ms,
                         source: TimelineSource::LinuxLog,
@@ -439,6 +447,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 let msg_cap: String = msg.chars().take(400).collect();
                 artifacts.push(HostArtifactRecord {
                     id: 0,
+                    source_id: String::new(),
                     os_family: "linux".to_string(),
                     category: "LinuxAuth".to_string(),
                     subject: "auth-event".to_string(),
@@ -450,6 +459,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 if let (Some(u), Some(ms)) = (utc_opt, ms_opt) {
                     events.push(TimelineEvent {
                         id: 0,
+                        source_id: String::new(),
                         timestamp_utc: u,
                         epoch_millis: ms,
                         source: TimelineSource::LinuxLog,
@@ -511,6 +521,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 let cmd_cap: String = cmd.chars().take(400).collect();
                 artifacts.push(HostArtifactRecord {
                     id: 0,
+                    source_id: String::new(),
                     os_family: "linux".to_string(),
                     category: "ShellHistory".to_string(),
                     subject: format!("{user_hint}#{line_no}"),
@@ -522,6 +533,7 @@ pub(crate) fn parse_linux_artifact_bytes(
                 if let (Some(u), Some(ms)) = (ts_opt, ms_opt) {
                     events.push(TimelineEvent {
                         id: 0,
+                        source_id: String::new(),
                         timestamp_utc: u,
                         epoch_millis: ms,
                         source: TimelineSource::LinuxLog,

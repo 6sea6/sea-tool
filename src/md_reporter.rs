@@ -4,10 +4,12 @@
 use crate::audit_logger::{append_log, AuditEntry, AuditStatus};
 use crate::case_store::CaseMeta;
 use crate::types::{
-    AuditChainReport, CarvedHit, EvidenceBookmark, EvidenceEdge, FileAnnotation, FindingRecord,
-    FindingStatus, ForensicFileEntry, HostArtifactRecord, VolumeAnalysis,
+    AuditChainReport, CarvedHit, CrossSourceHashCollision, CrossSourceIocCollision,
+    EvidenceBookmark, EvidenceEdge, EvidenceKind, FileAnnotation, FindingRecord, FindingStatus,
+    ForensicFileEntry, HostArtifactRecord, VolumeAnalysis,
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -731,6 +733,92 @@ fn truncate_cell_chars(s: &str, max_chars: usize) -> String {
     format!("{}...", escape_md_cell(&truncated))
 }
 
+fn format_u64_grouped(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn render_single_volume_section(md: &mut String, vol: &VolumeAnalysis) {
+    md.push_str(&format!(
+        "- **当前激活引导扇区 (DBR)**：`#{}`\n",
+        vol.active_dbr_sector
+    ));
+    md.push_str(&format!(
+        "- **逻辑扇区大小**：{} 字节\n",
+        vol.container.logical_sector_size
+    ));
+    if let Some(vhd_ok) = vol.container.vhd_checksum_valid {
+        md.push_str(&format!(
+            "- **VHD 页脚校验和**：{}\n",
+            if vhd_ok { "有效" } else { "**校验失败**" }
+        ));
+    }
+    if vol.container.vhdx_log_replayed_pages > 0 {
+        md.push_str(&format!(
+            "- **VHDX 内存只读日志回放页数**：{} 页\n",
+            vol.container.vhdx_log_replayed_pages
+        ));
+    }
+    if vol.has_boot_anomaly || vol.sector0_sig_wiped {
+        let msg = if vol.anomaly_message.trim().is_empty() {
+            "检出 0x1FE 引导签名抹除或卷结构异常".to_string()
+        } else {
+            vol.anomaly_message.clone()
+        };
+        md.push_str(&format!("- **引导异常诊断记录**：{msg}\n"));
+    } else {
+        md.push_str("- **引导异常诊断记录**：未检出 0x1FE 签名抹除或空卷格式化异常\n");
+    }
+    md.push_str(&format!("- **解析引擎**：{}\n", vol.tsk_status));
+    if !vol.candidate_dbrs.is_empty() {
+        let list: Vec<String> = vol.candidate_dbrs.iter().map(|c| c.label.clone()).collect();
+        md.push_str(&format!(
+            "- **探测到的引导扇区候选**：{}\n",
+            list.join("；")
+        ));
+    }
+    md.push('\n');
+
+    if !vol.partitions.is_empty() {
+        md.push_str("| 分区序号 | 起始扇区 | 扇区总数 | 分区类型 | 可引导 |\n");
+        md.push_str("| ---: | ---: | ---: | :--- | :--- |\n");
+        for p in &vol.partitions {
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                p.index,
+                format_u64_grouped(p.start_sector),
+                format_u64_grouped(p.sector_count),
+                escape_md_cell(&p.type_desc),
+                if p.bootable { "是" } else { "否" }
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !vol.struct_params.is_empty() {
+        md.push_str("| 结构参数 | 精确数值 / 扇区偏移 |\n| :--- | :--- |\n");
+        for kv in &vol.struct_params {
+            md.push_str(&format!(
+                "| {} | `{}` |\n",
+                escape_md_cell(&kv.key),
+                escape_md_cell(&kv.value)
+            ));
+        }
+        md.push('\n');
+    }
+}
+
 #[derive(Default)]
 struct ReportExtras<'a> {
     host_artifacts: &'a [HostArtifactRecord],
@@ -738,12 +826,35 @@ struct ReportExtras<'a> {
     bookmarks: &'a [EvidenceBookmark],
     edges: &'a [EvidenceEdge],
     findings: &'a [FindingRecord],
+    cross_source_iocs: &'a [CrossSourceIocCollision],
+    cross_source_hashes: &'a [CrossSourceHashCollision],
+    source_volumes: &'a [(String, VolumeAnalysis)],
+    scope: ReportScope,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ReportScope {
+    #[default]
+    All,
+    Group(String),
+    Source(String),
+}
+
+impl ReportScope {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::All => "整案全量范围".to_string(),
+            Self::Group(g) => format!("按主体分组：{g}"),
+            Self::Source(s) => format!("按单个检材：{s}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ReportRenderOptions {
     pub concise_only: bool,
     pub backfill_pending_hashes: bool,
+    pub scope: ReportScope,
 }
 
 pub struct CaseReportSnapshot {
@@ -783,12 +894,8 @@ pub fn backfill_pending_hashes_for_case(
     let Ok(meta) = crate::case_store::load_case_meta(case_dir) else {
         return 0;
     };
-    let Some(src) = meta.source_image.as_ref() else {
-        return 0;
-    };
-    let Ok(dev) = crate::block_dev::open_image_device(Path::new(&src.path)) else {
-        return 0;
-    };
+    let pool = crate::block_dev::DevicePool::new(8);
+    let legacy_src = meta.source_image.as_ref();
     let mut budget_remaining = MAX_REPORT_BACKFILL_TOTAL_BYTES;
     let mut updated = Vec::with_capacity(pending_indices.len());
     for idx in pending_indices {
@@ -796,6 +903,21 @@ pub fn backfill_pending_hashes_for_case(
         if entry.size > budget_remaining && !updated.is_empty() {
             continue;
         }
+        let src_meta = meta
+            .find_source(&entry.source_id)
+            .or(legacy_src)
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    EvidenceKind::DiskImage | EvidenceKind::CompositeDisk
+                )
+            });
+        let Some(src_meta) = src_meta else {
+            continue;
+        };
+        let Ok(dev) = pool.get_or_open(case_dir, src_meta) else {
+            continue;
+        };
         budget_remaining = budget_remaining.saturating_sub(entry.size);
         crate::fs::inspect_entry_on_demand(dev.as_ref(), entry);
         if !entry.sha256.is_empty() && entry.sha256 != "Pending" {
@@ -866,6 +988,45 @@ pub fn case_report_snapshot_with_options(
 ) -> Result<CaseReportSnapshot, String> {
     let _guard = crate::case_store::lock_case(case_dir)?;
     let meta = crate::case_store::load_case_meta(case_dir)?;
+    let (scope_sid, scope_grp): (Option<String>, Option<String>) = match &opts.scope {
+        ReportScope::All => (None, None),
+        ReportScope::Group(g) => {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                (None, Some(trimmed.to_string()))
+            }
+        }
+        ReportScope::Source(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                (Some(trimmed.to_string()), None)
+            }
+        }
+    };
+    let allowed_sids: Option<HashSet<String>> = match &opts.scope {
+        ReportScope::All => None,
+        ReportScope::Source(s) if !s.trim().is_empty() => {
+            let mut set = HashSet::new();
+            set.insert(s.trim().to_string());
+            Some(set)
+        }
+        ReportScope::Group(g) if !g.trim().is_empty() => {
+            let g_t = g.trim();
+            let set: HashSet<String> = meta
+                .sources
+                .iter()
+                .filter(|s| s.group_name == g_t)
+                .map(|s| s.source_id.clone())
+                .collect();
+            Some(set)
+        }
+        _ => None,
+    };
+
     let (
         volume,
         notable_total,
@@ -878,10 +1039,25 @@ pub fn case_report_snapshot_with_options(
         bookmarks,
         edges,
         findings,
+        cross_source_iocs,
+        cross_source_hashes,
+        source_volumes,
     ) = {
         let store = crate::case_sqlite::CaseSqliteStore::open_or_create(case_dir)?.read_snapshot()?;
-        let mut volume = store.load_volume_state()?.map(|(_, _, v)| v);
-        let (mut notable_total, mut files, carved_total) = store.report_notable_files()?;
+        let mut volume = if let Some(ref sid) = scope_sid {
+            store
+                .load_source_volume(sid)?
+                .map(|(_, v)| v)
+                .or_else(|| store.load_volume_state().ok().flatten().map(|(_, _, v)| v))
+        } else {
+            store.load_volume_state()?.map(|(_, _, v)| v)
+        };
+        let mut source_volumes = store.list_source_volumes().unwrap_or_default();
+        if let Some(ref allow) = allowed_sids {
+            source_volumes.retain(|(sid, _)| allow.contains(sid));
+        }
+        let (mut notable_total, mut files, carved_total) = store
+            .report_notable_files_scoped(scope_sid.as_deref(), scope_grp.as_deref())?;
         if volume.is_none() && meta.source_image.is_some() {
             if let Some(old) = crate::case_store::load_manifest(case_dir)? {
                 volume = Some(old.volume);
@@ -890,18 +1066,55 @@ pub fn case_report_snapshot_with_options(
                     .into_iter()
                     .filter(|f| f.is_notable_or_anomalous() || f.timestomp_anomaly.is_some())
                     .collect();
+                if let Some(ref allow) = allowed_sids {
+                    files.retain(|f| allow.contains(&f.source_id));
+                }
                 notable_total = files.len();
                 files.truncate(2000);
             }
         }
-        let carved = store.query_carved_hits(0, 1000)?;
-        let (total, buckets) = store.timeline_distribution()?;
+        let carved = store.query_carved_hits_scoped(
+            None,
+            None,
+            scope_sid.as_deref(),
+            scope_grp.as_deref(),
+            0,
+            1000,
+        )?;
+        let (total, buckets) =
+            store.timeline_distribution_scoped(60, scope_sid.as_deref(), scope_grp.as_deref())?;
         let timeline = format_timeline_summary_md(total, &buckets);
-        let host_artifacts = store.list_host_artifacts(None, None, 0, 500).unwrap_or_default();
+        let host_artifacts = store
+            .list_host_artifacts_scoped(
+                None,
+                None,
+                scope_sid.as_deref(),
+                scope_grp.as_deref(),
+                0,
+                500,
+            )
+            .unwrap_or_default();
         let annotations = store.list_all_annotations(None, 500).unwrap_or_default();
-        let bookmarks = store.list_bookmarks().unwrap_or_default();
+        let mut bookmarks = store.list_bookmarks().unwrap_or_default();
         let edges = store.list_edges().unwrap_or_default();
-        let findings = store.list_findings(None, None, 0, 500).unwrap_or_default();
+        let mut findings = store.list_findings(None, None, 0, 500).unwrap_or_default();
+        if let Some(ref allow) = allowed_sids {
+            bookmarks.retain(|b| allow.contains(&b.source_id));
+            findings.retain(|f| f.source_id.is_empty() || allow.contains(&f.source_id));
+        }
+        let (cross_iocs, cross_hashes) = if scope_sid.is_none() && meta.sources.len() > 1 {
+            let ci = store
+                .query_cross_source_ioc_collisions(None, true, 2, scope_grp.as_deref(), 0, 100)
+                .map(|(_, rows)| rows)
+                .unwrap_or_default();
+            let ch = store
+                .query_cross_source_hash_collisions(2, 1, None, scope_grp.as_deref(), 0, 100)
+                .map(|(_, rows)| rows)
+                .unwrap_or_default();
+            (ci, ch)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         (
             volume,
             notable_total,
@@ -914,6 +1127,9 @@ pub fn case_report_snapshot_with_options(
             bookmarks,
             edges,
             findings,
+            cross_iocs,
+            cross_hashes,
+            source_volumes,
         )
     };
     if opts.backfill_pending_hashes {
@@ -926,6 +1142,10 @@ pub fn case_report_snapshot_with_options(
         bookmarks: &bookmarks,
         edges: &edges,
         findings: &findings,
+        cross_source_iocs: &cross_source_iocs,
+        cross_source_hashes: &cross_source_hashes,
+        source_volumes: &source_volumes,
+        scope: opts.scope.clone(),
     };
     let markdown = render_report(
         &meta,
@@ -999,13 +1219,17 @@ fn render_report(
         "# Sea Tool 数字取证与数据恢复报告 — {}\n\n",
         meta.case_name
     ));
+    let is_multi_source = meta.sources.len() > 1;
+    let scope_label = extras
+        .map(|e| e.scope.display_label())
+        .unwrap_or_else(|| ReportScope::All.display_label());
     let mode_label = if concise_only {
         "精简交付版（仅含已验真结论与人工固定证据）"
     } else {
         "完整技术版（含全量异常清单与主机工件）"
     };
     md.push_str(&format!(
-        "> 生成时间：{}  \n> 案件编号：`{}`  \n> 报告视图：{mode_label}  \n> 合规基线：SF/T 0146-2023 · SF/Z JD0400002-2015 · GB/T 29361\n\n",
+        "> 生成时间：{}  \n> 案件编号：`{}`  \n> 报告视图：{mode_label}  \n> 报告范围：{scope_label}  \n> 合规基线：SF/T 0146-2023 · SF/Z JD0400002-2015 · GB/T 29361\n\n",
         Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
         meta.case_id
     ));
@@ -1036,39 +1260,91 @@ fn render_report(
     });
     let total_carved_cnt = totals.map(|t| t.1).unwrap_or(carved.len());
     let host_art_cnt = extras.map(|e| e.host_artifacts.len()).unwrap_or(0);
-    let src_digest_brief = meta
-        .source_image
-        .as_ref()
-        .map(|s| {
-            if let Some(verified) = s.verified_sha256.as_deref().filter(|v| !v.is_empty() && *v != "Pending") {
-                let status = match s.verify_passed {
-                    Some(true) => "已复核一致",
-                    Some(false) => "复核不一致",
-                    None => "已复核",
-                };
-                format!(
-                    "{} / {} 字节（SHA-256 `{}...`，{status}）",
-                    s.container_format,
-                    s.total_bytes,
-                    verified.chars().take(16).collect::<String>()
+    let scoped_sources: Vec<&crate::case_store::SourceEvidenceMeta> = if meta.sources.is_empty() {
+        meta.source_image.iter().collect()
+    } else {
+        let scope_ref = extras.map(|e| &e.scope);
+        meta.sources
+            .iter()
+            .filter(|src| match scope_ref {
+                Some(ReportScope::Source(sid)) => src.source_id == *sid,
+                Some(ReportScope::Group(grp)) => src.group_name == *grp,
+                _ => true,
+            })
+            .collect()
+    };
+    let primary_src = scoped_sources.first().copied().or(meta.source_image.as_ref());
+    let src_digest_brief = if scoped_sources.len() > 1 {
+        let total_bytes_sum: u64 = scoped_sources.iter().map(|s| s.total_bytes).sum();
+        let parsed_cnt = scoped_sources
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.parse_status,
+                    crate::types::SourceParseStatus::ReadyL1
+                        | crate::types::SourceParseStatus::ReadyL2
                 )
-            } else if !s.initial_sha256.is_empty() && s.initial_sha256 != "Pending" {
-                format!(
-                    "{} / {} 字节（初算 SHA-256 `{}...`，待二次复核）",
-                    s.container_format,
-                    s.total_bytes,
-                    s.initial_sha256.chars().take(16).collect::<String>()
-                )
-            } else {
-                format!(
-                    "{} / {} 字节（初算 MD5 `{}`，全盘 SHA-256 待复核）",
-                    s.container_format,
-                    s.total_bytes,
-                    s.initial_md5
-                )
-            }
-        })
-        .unwrap_or_else(|| "未挂载镜像".to_string());
+            })
+            .count();
+        let verified_cnt = scoped_sources
+            .iter()
+            .filter(|s| s.verify_passed == Some(true))
+            .count();
+        let hashed_cnt = scoped_sources
+            .iter()
+            .filter(|s| {
+                s.verify_passed != Some(true)
+                    && !crate::hasher::is_pending_hash(&s.initial_sha256)
+            })
+            .count();
+        let pending_cnt = scoped_sources
+            .len()
+            .saturating_sub(verified_cnt + hashed_cnt);
+        format!(
+            "共 {} 份异构检材（已解析 {} 份），总固定物理规模 {} 字节（SHA-256 已复核 {} / 已初算 {} / 待计算 {}）",
+            scoped_sources.len(),
+            parsed_cnt,
+            format_u64_grouped(total_bytes_sum),
+            verified_cnt,
+            hashed_cnt,
+            pending_cnt
+        )
+    } else {
+        primary_src
+            .map(|s| {
+                let sz_str = format_u64_grouped(s.total_bytes);
+                if let Some(verified) = s
+                    .verified_sha256
+                    .as_deref()
+                    .filter(|v| !crate::hasher::is_pending_hash(v))
+                {
+                    let status = match s.verify_passed {
+                        Some(true) => "已复核一致",
+                        Some(false) => "复核不一致",
+                        None => "已复核",
+                    };
+                    format!(
+                        "{} / {} 字节（SHA-256 `{}...`，{status}）",
+                        s.container_format,
+                        sz_str,
+                        verified.chars().take(16).collect::<String>()
+                    )
+                } else if !crate::hasher::is_pending_hash(&s.initial_sha256) {
+                    format!(
+                        "{} / {} 字节（初算 SHA-256 `{}...`，待二次复核）",
+                        s.container_format,
+                        sz_str,
+                        s.initial_sha256.chars().take(16).collect::<String>()
+                    )
+                } else {
+                    format!(
+                        "{} / {} 字节（初算 MD5 `{}`，全盘 SHA-256 待复核）",
+                        s.container_format, sz_str, s.initial_md5
+                    )
+                }
+            })
+            .unwrap_or_else(|| "未挂载镜像".to_string())
+    };
     let audit_brief = chain
         .map(|c| {
             if c.valid {
@@ -1128,7 +1404,41 @@ fn render_report(
     md.push_str(&format!("| 案件创建时间 | {} |\n", meta.created_at_utc));
     md.push_str(&format!("| 案件物理隔离目录 | `{}` |\n", meta.case_dir));
 
-    if let Some(src) = &meta.source_image {
+    if scoped_sources.len() > 1 {
+        let total_bytes_sum: u64 = scoped_sources.iter().map(|s| s.total_bytes).sum();
+        let verified_cnt = scoped_sources
+            .iter()
+            .filter(|s| s.verify_passed == Some(true))
+            .count();
+        let hashed_cnt = scoped_sources
+            .iter()
+            .filter(|s| {
+                s.verify_passed != Some(true)
+                    && !crate::hasher::is_pending_hash(&s.initial_sha256)
+            })
+            .count();
+        let pending_cnt = scoped_sources
+            .len()
+            .saturating_sub(verified_cnt + hashed_cnt);
+        md.push_str(&format!(
+            "| 纳入报告检材数量 | {} 份异构检材（详见下方多源检材清单） |\n",
+            scoped_sources.len()
+        ));
+        md.push_str(&format!(
+            "| 合计物理规模 | {} 字节 |\n",
+            format_u64_grouped(total_bytes_sum)
+        ));
+        if let Some(first_src) = primary_src {
+            md.push_str(&format!(
+                "| 首检材只读路径 (`{}`) | `{}` |\n",
+                escape_md_cell(&first_src.source_id),
+                first_src.path
+            ));
+        }
+        md.push_str(&format!(
+            "| 全案 SHA-256 固定状态 | 已二次复核 {verified_cnt} 份 · 已初算待复核 {hashed_cnt} 份 · 延迟待算 {pending_cnt} 份 |\n"
+        ));
+    } else if let Some(src) = primary_src {
         let verify_conclusion = match (src.verify_passed, &src.verified_sha256) {
             (Some(true), Some(v)) => format!(
                 "已复核一致（`{v}`，复核时间 {}）",
@@ -1139,12 +1449,16 @@ fn render_report(
                 "**无法完成复核** {}",
                 src.verification_error.as_deref().unwrap_or_default()
             ),
+            _ if crate::hasher::is_pending_hash(&src.initial_sha256) => {
+                "尚未计算初算 SHA-256（延迟哈希，请执行完整性复核以锁定基线）".to_string()
+            }
             _ => "尚未执行二次复核（已锁定初算流式 SHA-256）".to_string(),
         };
         md.push_str(&format!("| 原始证据只读路径 | `{}` |\n", src.path));
         md.push_str(&format!(
             "| 容器格式与已固定物理字节数 | {} / {} 字节 |\n",
-            src.container_format, src.total_bytes
+            src.container_format,
+            format_u64_grouped(src.total_bytes)
         ));
         if src.parts.len() > 1 {
             md.push_str(&format!(
@@ -1156,7 +1470,7 @@ fn render_report(
                     "| 组成文件 {} | `{}` · {} B · SHA-256 `{}` |\n",
                     index + 1,
                     escape_md_cell(&part.path.display().to_string()),
-                    part.size,
+                    format_u64_grouped(part.size),
                     part.sha256
                 ));
             }
@@ -1203,73 +1517,137 @@ fn render_report(
     }
     md.push('\n');
 
-    // 二、卷结构参数
-    md.push_str("## 二、卷结构参数\n\n");
-    if let Some(vol) = volume {
-        md.push_str(&format!(
-            "- **当前激活引导扇区 (DBR)**：`#{}`\n",
-            vol.active_dbr_sector
-        ));
-        md.push_str(&format!(
-            "- **逻辑扇区大小**：{} 字节\n",
-            vol.container.logical_sector_size
-        ));
-        if let Some(vhd_ok) = vol.container.vhd_checksum_valid {
+    if meta.sources.len() > 1 {
+        md.push_str("### 多源异构检材清单 (Multi-Source Evidence Inventory)\n\n");
+        let scope_ref = extras.map(|e| &e.scope);
+        md.push_str("| 检材 ID | 主体分组 | 名称 | 类型 | 解析状态 / 层级 | 时区 | 物理规模 (B) | SHA-256 (前16位) |\n");
+        md.push_str("| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |\n");
+        for src in &meta.sources {
+            let in_scope = match scope_ref {
+                Some(ReportScope::Source(sid)) => src.source_id == *sid,
+                Some(ReportScope::Group(grp)) => src.group_name == *grp,
+                _ => true,
+            };
+            if !in_scope {
+                continue;
+            }
+            let tz_str = src
+                .timezone_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("-");
+            let sha_p: String = if let Some(v) = src
+                .verified_sha256
+                .as_deref()
+                .filter(|s| !crate::hasher::is_pending_hash(s))
+            {
+                v.chars().take(16).collect()
+            } else if crate::hasher::is_pending_hash(&src.initial_sha256) {
+                "Pending".to_string()
+            } else {
+                src.initial_sha256.chars().take(16).collect()
+            };
             md.push_str(&format!(
-                "- **VHD 页脚校验和**：{}\n",
-                if vhd_ok { "有效" } else { "**校验失败**" }
-            ));
-        }
-        if vol.container.vhdx_log_replayed_pages > 0 {
-            md.push_str(&format!(
-                "- **VHDX 内存只读日志回放页数**：{} 页\n",
-                vol.container.vhdx_log_replayed_pages
-            ));
-        }
-        if vol.has_boot_anomaly {
-            md.push_str(&format!("- **引导异常诊断记录**：{}\n", vol.anomaly_message));
-        } else {
-            md.push_str("- **引导异常诊断记录**：未检出 0x1FE 签名抹除或空卷格式化异常\n");
-        }
-        md.push_str(&format!("- **解析引擎**：{}\n", vol.tsk_status));
-        if !vol.candidate_dbrs.is_empty() {
-            let list: Vec<String> = vol.candidate_dbrs.iter().map(|c| c.label.clone()).collect();
-            md.push_str(&format!(
-                "- **探测到的引导扇区候选**：{}\n",
-                list.join("；")
+                "| `{}` | {} | {} | {} | {} ({}) | {} | {} | `{}` |\n",
+                escape_md_cell(&src.source_id),
+                escape_md_cell(&src.group_name),
+                escape_md_cell(&src.display_name),
+                escape_md_cell(src.kind.display_label()),
+                escape_md_cell(src.parse_status.as_str()),
+                escape_md_cell(src.parse_tier.as_str()),
+                escape_md_cell(tz_str),
+                format_u64_grouped(src.total_bytes),
+                escape_md_cell(&sha_p),
             ));
         }
         md.push('\n');
+    }
 
-        if !vol.partitions.is_empty() {
-            md.push_str("| 分区序号 | 起始扇区 | 扇区总数 | 分区类型 | 可引导 |\n");
-            md.push_str("| ---: | ---: | ---: | :--- | :--- |\n");
-            for p in &vol.partitions {
-                md.push_str(&format!(
-                    "| {} | {} | {} | {} | {} |\n",
-                    p.index,
-                    p.start_sector,
-                    p.sector_count,
-                    escape_md_cell(&p.type_desc),
-                    if p.bootable { "是" } else { "否" }
-                ));
+    // 二、卷结构参数
+    md.push_str("## 二、卷结构参数\n\n");
+    if scoped_sources.len() > 1 {
+        let mut vol_by_sid: std::collections::HashMap<&str, &VolumeAnalysis> = extras
+            .map(|e| {
+                e.source_volumes
+                    .iter()
+                    .map(|(sid, v)| (sid.as_str(), v))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if vol_by_sid.is_empty() {
+            if let Some(fallback_vol) = volume {
+                let fallback_sid = meta
+                    .active_source_id
+                    .as_deref()
+                    .or_else(|| scoped_sources.first().map(|s| s.source_id.as_str()));
+                if let Some(sid) = fallback_sid {
+                    vol_by_sid.insert(sid, fallback_vol);
+                }
             }
-            md.push('\n');
         }
-
-        if !vol.struct_params.is_empty() {
-            md.push_str("| 结构参数 | 精确数值 / 扇区偏移 |\n| :--- | :--- |\n");
-            for kv in &vol.struct_params {
+        md.push_str("### 多源卷结构与引导异常总览 (Multi-Source Volume Summary)\n\n");
+        md.push_str("| 检材 ID | 名称 | 激活 DBR | 逻辑扇区 (B) | 分区数 | 引导异常诊断 | 解析引擎 |\n");
+        md.push_str("| :--- | :--- | ---: | ---: | ---: | :--- | :--- |\n");
+        for src in &scoped_sources {
+            if let Some(vol) = vol_by_sid.get(src.source_id.as_str()).copied() {
+                let anomaly_col = if vol.has_boot_anomaly || vol.sector0_sig_wiped {
+                    let msg = if vol.anomaly_message.trim().is_empty() {
+                        "检出 0x1FE 引导签名抹除或卷结构异常".to_string()
+                    } else {
+                        vol.anomaly_message.clone()
+                    };
+                    format!("**异常**：{}", escape_md_cell(&msg))
+                } else {
+                    "正常（无 0x1FE 抹除或空卷异常）".to_string()
+                };
                 md.push_str(&format!(
-                    "| {} | `{}` |\n",
-                    escape_md_cell(&kv.key),
-                    escape_md_cell(&kv.value)
+                    "| `{}` | {} | #{} | {} | {} | {} | {} |\n",
+                    escape_md_cell(&src.source_id),
+                    escape_md_cell(&src.display_name),
+                    vol.active_dbr_sector,
+                    vol.container.logical_sector_size,
+                    vol.partitions.len(),
+                    anomaly_col,
+                    escape_md_cell(&vol.tsk_status),
+                ));
+            } else {
+                md.push_str(&format!(
+                    "| `{}` | {} | - | - | 0 | 尚未解析 ({} / {}) | - |\n",
+                    escape_md_cell(&src.source_id),
+                    escape_md_cell(&src.display_name),
+                    escape_md_cell(src.parse_status.as_str()),
+                    escape_md_cell(src.parse_tier.as_str()),
                 ));
             }
-            md.push('\n');
+        }
+        md.push('\n');
+
+        for src in &scoped_sources {
+            if let Some(vol) = vol_by_sid.get(src.source_id.as_str()).copied() {
+                md.push_str(&format!(
+                    "#### `[{}]` {}\n\n",
+                    escape_md_cell(&src.source_id),
+                    escape_md_cell(&src.display_name)
+                ));
+                render_single_volume_section(&mut md, vol);
+            }
         }
     } else {
-        md.push_str("尚未解析文件系统卷结构。\n\n");
+        let single_vol = primary_src
+            .and_then(|s| {
+                extras.and_then(|e| {
+                    e.source_volumes
+                        .iter()
+                        .find(|(sid, _)| sid == &s.source_id)
+                        .map(|(_, v)| v)
+                })
+            })
+            .or(volume);
+        if let Some(vol) = single_vol {
+            render_single_volume_section(&mut md, vol);
+        } else {
+            md.push_str("尚未解析文件系统卷结构。\n\n");
+        }
     }
 
     // 三、重点与异常证据清单
@@ -1324,13 +1702,18 @@ fn render_report(
                     } else {
                         truncate_cell_chars(f.reviewer_note.trim(), 80)
                     };
+                    let anchor_cell = if is_multi_source && !f.source_id.is_empty() {
+                        format!("[{}] {}", f.source_id, f.evidence_anchor)
+                    } else {
+                        f.evidence_anchor.clone()
+                    };
                     md.push_str(&format!(
                         "| #{} | {} | {} | {} | `{}` | {} | {} | {} |\n",
                         f.id,
                         f.status.display_label(),
                         escape_md_cell(f.category.as_str()),
                         truncate_cell_chars(&f.title, 80),
-                        escape_md_cell(&f.evidence_anchor),
+                        escape_md_cell(&anchor_cell),
                         truncate_cell_chars(&f.raw_excerpt, 140),
                         truncate_cell_chars(&f.reasoning, 160),
                         rev,
@@ -1339,6 +1722,66 @@ fn render_report(
                 md.push('\n');
             } else if concise_only {
                 md.push_str("当前暂无已验真定案线索（请先在「04 报告 · 案件证据篮」完成人工验真或通过「加入证据篮」固定关键文件）。\n\n");
+            }
+        }
+
+        if !ext.cross_source_iocs.is_empty() || !ext.cross_source_hashes.is_empty() {
+            md.push_str("### 跨源关联与碰撞摘要 (Cross-Source Correlation)\n\n");
+            if !ext.cross_source_iocs.is_empty() {
+                md.push_str("#### 跨源敏感线索 (IOC) 碰撞\n\n");
+                md.push_str("| 类别 | IOC 值 | 作用域 | 跨源数 | 关联检材 | 样本路径 |\n");
+                md.push_str("| :--- | :--- | :--- | ---: | :--- | :--- |\n");
+                for c in ext.cross_source_iocs.iter().take(100) {
+                    let sids = c.source_ids.join(", ");
+                    let sample = c
+                        .sample_hits
+                        .iter()
+                        .filter_map(|h| h.file_path.as_deref())
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let scope_label = match c.scope {
+                        crate::types::IocScope::PublicRoutable => "PublicRoutable",
+                        crate::types::IocScope::PrivateOrReserved => "PrivateOrReserved",
+                        crate::types::IocScope::LocalArtifact => "LocalArtifact",
+                        crate::types::IocScope::Unknown => "Unknown",
+                    };
+                    md.push_str(&format!(
+                        "| {} | `{}` | {} | {} | {} | {} |\n",
+                        escape_md_cell(&c.category),
+                        escape_md_cell(&c.value),
+                        escape_md_cell(scope_label),
+                        c.source_count,
+                        escape_md_cell(&sids),
+                        truncate_cell_chars(if sample.is_empty() { "-" } else { &sample }, 120),
+                    ));
+                }
+                md.push('\n');
+            }
+            if !ext.cross_source_hashes.is_empty() {
+                md.push_str("#### 跨源同源物理文件 (SHA-256) 碰撞\n\n");
+                md.push_str("| SHA-256 (前16位) | 大小 (B) | 跨源数 | 关联检材 | 路径样本 |\n");
+                md.push_str("| :--- | ---: | ---: | :--- | :--- |\n");
+                for c in ext.cross_source_hashes.iter().take(100) {
+                    let sha_p: String = c.sha256.chars().take(16).collect();
+                    let sids = c.source_ids.join(", ");
+                    let paths = c
+                        .entries
+                        .iter()
+                        .take(3)
+                        .map(|f| format!("[{}] {}", f.source_id, f.path))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    md.push_str(&format!(
+                        "| `{}` | {} | {} | {} | {} |\n",
+                        escape_md_cell(&sha_p),
+                        format_u64_grouped(c.file_size),
+                        c.source_count,
+                        escape_md_cell(&sids),
+                        truncate_cell_chars(&paths, 140),
+                    ));
+                }
+                md.push('\n');
             }
         }
     }
@@ -1395,11 +1838,16 @@ fn render_report(
             if let Some(orig) = &f.recycle_orig_path {
                 status_detail.push_str(&format!(" [原路径: {orig}]"));
             }
+            let path_cell = if is_multi_source && !f.source_id.is_empty() {
+                format!("[{}] {}", f.source_id, f.path)
+            } else {
+                f.path.clone()
+            };
             let sha_prefix: String = f.sha256.chars().take(16).collect();
             md.push_str(&format!(
                 "| `{}` | {} | {} | {} | {} | {} | `{}` |\n",
-                escape_md_cell(&f.path),
-                f.size,
+                escape_md_cell(&path_cell),
+                format_u64_grouped(f.size),
                 escape_md_cell(&status_detail),
                 f.tag.short_label(),
                 escape_md_cell(gps),
@@ -1435,9 +1883,9 @@ fn render_report(
                 "| {} | {} | {} | {} | {} | {} | `{}` | {} |\n",
                 hit.id,
                 escape_md_cell(&hit.signature_kind),
-                hit.disk_offset,
-                hit.sector,
-                hit.estimated_size,
+                format_u64_grouped(hit.disk_offset),
+                format_u64_grouped(hit.sector),
+                format_u64_grouped(hit.estimated_size),
                 escape_md_cell(&hit.completeness),
                 sha_prefix,
                 escape_md_cell(&hit.note)
@@ -1613,7 +2061,7 @@ fn render_report(
                 "| `{}` | `{}` | {} | `{}` | {} |\n",
                 escape_md_cell(&rec.source_path),
                 escape_md_cell(&rec.export_rel_path),
-                rec.size_bytes,
+                format_u64_grouped(rec.size_bytes),
                 rec.sha256,
                 rec.exported_at_utc
             ));
@@ -1738,11 +2186,26 @@ pub fn export_csv_manifest(
     };
     reject_html_path(&dest)?;
 
-    let mut csv = String::with_capacity(files.len() * 160 + 128);
+    let group_by_sid: HashMap<String, String> = crate::case_store::load_case_meta(case_dir)
+        .map(|m| {
+            m.sources
+                .into_iter()
+                .map(|s| (s.source_id, s.group_name))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut csv = String::with_capacity(files.len() * 176 + 160);
     // 写入 UTF-8 BOM 以便 Windows Excel 直接正确显示中文列名与路径
     csv.push('\u{FEFF}');
-    csv.push_str("文件路径,大小(字节),修改时间(UTC),状态,物理位置,SHA-256,标记,GPS坐标,敏感线索\n");
+    csv.push_str("文件路径,检材ID,分组,大小(字节),修改时间(UTC),状态,物理位置,SHA-256,标记,GPS坐标,敏感线索\n");
     for f in files {
+        let sid = if f.source_id.trim().is_empty() {
+            "src-001"
+        } else {
+            f.source_id.as_str()
+        };
+        let grp = group_by_sid.get(sid).map(String::as_str).unwrap_or("");
         let ioc_str = f
             .iocs
             .iter()
@@ -1751,8 +2214,10 @@ pub fn export_csv_manifest(
             .join("; ");
         let mtime_utc_norm = normalize_csv_utc_timestamp(&f.mtime_utc);
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             escape_csv_cell(&f.path),
+            escape_csv_cell(sid),
+            escape_csv_cell(grp),
             f.size,
             escape_csv_cell(&mtime_utc_norm),
             escape_csv_cell(&f.status_label),
@@ -1860,6 +2325,7 @@ mod tests {
 
         let carved = vec![CarvedHit {
             id: 1,
+            source_id: String::new(),
             signature_kind: "OLE2".to_string(),
             disk_offset: 48640,
             sector: 95,
@@ -2014,15 +2480,9 @@ mod tests {
             path: img_path.to_string_lossy().to_string(),
             container_format: "Raw".to_string(),
             total_bytes: disk.len() as u64,
-            parts: Vec::new(),
-            verification_error: None,
             initial_sha256: "00".repeat(32),
             initial_md5: "00".repeat(16),
-            verified_sha256: None,
-            verified_at_utc: None,
-            verify_passed: None,
-            expected_hash: None,
-            expected_hash_match: None,
+            ..Default::default()
         });
         save_case_meta(&case_dir, &meta).unwrap();
 
@@ -2052,6 +2512,7 @@ mod tests {
             ReportRenderOptions {
                 concise_only: false,
                 backfill_pending_hashes: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2109,6 +2570,7 @@ mod tests {
         store
             .save_host_artifacts(&[HostArtifactRecord {
                 id: 0,
+                source_id: String::new(),
                 os_family: "windows".to_string(),
                 category: "WindowsHost".to_string(),
                 subject: "SYSTEM:TimeZone".to_string(),
@@ -2122,6 +2584,7 @@ mod tests {
         let verified = store
             .insert_finding(&NewFindingDraft {
                 case_id: meta.case_id.clone(),
+                source_id: "src-001".to_string(),
                 title: "已确认恶意文档".to_string(),
                 category: FindingCategory::EvidenceFile,
                 evidence_anchor: "/Users/bob/evidence.docx".to_string(),
@@ -2148,6 +2611,7 @@ mod tests {
         let _pending = store
             .insert_finding(&NewFindingDraft {
                 case_id: meta.case_id.clone(),
+                source_id: "src-001".to_string(),
                 title: "待核验杂项猜测".to_string(),
                 category: FindingCategory::CorrelatedClue,
                 evidence_anchor: "/Windows/Temp/noise_deleted.tmp".to_string(),
@@ -2169,6 +2633,7 @@ mod tests {
             ReportRenderOptions {
                 concise_only: false,
                 backfill_pending_hashes: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2188,6 +2653,7 @@ mod tests {
             ReportRenderOptions {
                 concise_only: true,
                 backfill_pending_hashes: false,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -39,6 +39,7 @@ thiserror = "2.0"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 blake3 = { version = "1", default-features = false, features = ["std"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
+flate2 = "1"
 roaring = "0.10"
 aho-corasick = "1.1"
 crc32fast = "1.5"
@@ -56,12 +57,9 @@ axum = "0.8"
 [build-dependencies]
 slint-build = "=1.18.1"
 
-[dev-dependencies]
-flate2 = "1"
-
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 panic = "abort"
 

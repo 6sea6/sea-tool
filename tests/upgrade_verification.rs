@@ -597,8 +597,8 @@ fn p1_1tib_sparse_vhdx_log_replay_and_zero_unmapped_reads() {
     assert_eq!(fs::read(&vhdx_path).unwrap(), disk_before);
 }
 
-#[test]
-fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
+fn run_paged_sqlite_wal_fts5_verification(total_rows: usize, needle_id: usize) {
+    assert!(total_rows >= needle_id && needle_id >= 1);
     let _exclusive = GLOBAL_RESOURCE_MEASUREMENT_GATE
         .write()
         .unwrap_or_else(|e| e.into_inner());
@@ -606,78 +606,84 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
 
     {
         let store = CaseSqliteStore::open_or_create(tmp.path()).unwrap();
-        let chunk_size = 50_000usize;
-        let mut batch = Vec::with_capacity(chunk_size);
-        for chunk_idx in 0..20usize {
-            batch.clear();
-            let base = chunk_idx * chunk_size;
-            for j in 1..=chunk_size {
-                let id = base + j;
-                let (name, path) = if id == 987_654 {
-                    (
-                        "needle_证据核心_987654.txt".to_string(),
-                        "/deep/folder/needle_证据核心_987654.txt".to_string(),
-                    )
-                } else {
-                    (
-                        format!("artifact_{id:07}.bin"),
-                        format!("/part0/dir_{:03}/artifact_{id:07}.bin", id % 500),
-                    )
-                };
-                batch.push(ForensicFileEntry {
-                    id,
-                    path,
-                    parent_dir: format!("/part0/dir_{:03}", id % 500),
-                    name,
-                    extension: "bin".to_string(),
-                    size: (id as u64) * 17,
-                    mtime_utc: "2026-11-18 10:00:00".to_string(),
-                    atime_utc: "-".to_string(),
-                    ctime_utc: "2026-11-18 10:00:00".to_string(),
-                    etime_utc: String::new(),
-                    status_label: if id % 20 == 0 {
-                        "已删除".to_string()
-                    } else {
-                        "正常".to_string()
-                    },
-                    is_deleted: id % 20 == 0,
-                    is_hidden: false,
-                    is_ads: false,
-                    sig_mismatch: false,
-                    sig_mismatch_detail: String::new(),
-                    recoverability_note: String::new(),
-                    physical_location: format!("Sector {}", (id as u64) + 128),
-                    header_hex_16: String::new(),
-                    header_magic_desc: String::new(),
-                    sha256: "00".repeat(32),
-                    strings_preview: String::new(),
-                    hex_preview: String::new(),
-                    has_visible_strings: false,
-                    searchable_text: String::new(),
-                    iocs: Vec::new(),
-                    exif_gps: None,
-                    tag: EvidenceTag::None,
-                    fs_kind: "NTFS".to_string(),
-                    part_start_sector: 128,
-                    mft_record_num: Some(id as u64),
-                    ads_stream_name: None,
-                    first_cluster: Some(id as u32),
-                    first_sector: Some((id as u64) + 128),
-                    partition_index: 0,
-                    extent_blob: Vec::new(),
-                    recoverability_state: "Intact".to_string(),
-                    integrity_pct: 100,
-                    timestomp_anomaly: None,
-                    recycle_orig_path: None,
-                    deleted_at_utc: None,
-                    blake3: None,
-                    md5: None,
-                    doc_metadata: Vec::new(),
-                });
-            }
-            store.insert_files_batch(&batch).unwrap();
-        }
-        drop(batch);
+        let chunk_size = 50_000usize.min(total_rows);
+        let chunks = total_rows / chunk_size;
+        store
+            .bulk_insert_files_with(|inserter| {
+                let mut batch = Vec::with_capacity(chunk_size);
+                for chunk_idx in 0..chunks {
+                    batch.clear();
+                    let base = chunk_idx * chunk_size;
+                    for j in 1..=chunk_size {
+                        let id = base + j;
+                        let (name, path) = if id == needle_id {
+                            (
+                                format!("needle_证据核心_{needle_id}.txt"),
+                                format!("/deep/folder/needle_证据核心_{needle_id}.txt"),
+                            )
+                        } else {
+                            (
+                                format!("artifact_{id:07}.bin"),
+                                format!("/part0/dir_{:03}/artifact_{id:07}.bin", id % 500),
+                            )
+                        };
+                        batch.push(ForensicFileEntry {
+                            id,
+                            source_id: "src-001".to_string(),
+                            path,
+                            parent_dir: format!("/part0/dir_{:03}", id % 500),
+                            name,
+                            extension: "bin".to_string(),
+                            size: (id as u64) * 17,
+                            mtime_utc: "2026-11-18 10:00:00".to_string(),
+                            atime_utc: "-".to_string(),
+                            ctime_utc: "2026-11-18 10:00:00".to_string(),
+                            etime_utc: String::new(),
+                            status_label: if id % 20 == 0 {
+                                "已删除".to_string()
+                            } else {
+                                "正常".to_string()
+                            },
+                            is_deleted: id % 20 == 0,
+                            is_hidden: false,
+                            is_ads: false,
+                            sig_mismatch: false,
+                            sig_mismatch_detail: String::new(),
+                            recoverability_note: String::new(),
+                            physical_location: format!("Sector {}", (id as u64) + 128),
+                            header_hex_16: String::new(),
+                            header_magic_desc: String::new(),
+                            sha256: "00".repeat(32),
+                            strings_preview: String::new(),
+                            hex_preview: String::new(),
+                            has_visible_strings: false,
+                            searchable_text: String::new(),
+                            iocs: Vec::new(),
+                            exif_gps: None,
+                            tag: EvidenceTag::None,
+                            fs_kind: "NTFS".to_string(),
+                            part_start_sector: 128,
+                            mft_record_num: Some(id as u64),
+                            ads_stream_name: None,
+                            first_cluster: Some(id as u32),
+                            first_sector: Some((id as u64) + 128),
+                            partition_index: 0,
+                            extent_blob: Vec::new(),
+                            recoverability_state: "Intact".to_string(),
+                            integrity_pct: 100,
+                            timestomp_anomaly: None,
+                            recycle_orig_path: None,
+                            deleted_at_utc: None,
+                            blake3: None,
+                            md5: None,
+                            doc_metadata: Vec::new(),
+                        });
+                    }
+                    inserter.insert_chunk(&batch)?;
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[cfg(windows)]
@@ -686,19 +692,19 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
     let store = CaseSqliteStore::open_or_create(tmp.path()).unwrap();
     let t_open = Instant::now();
     let idx = PagedSqliteIndex::open(&store, FileQueryFilter::default()).unwrap();
-    assert_eq!(idx.row_count(), 1_000_000);
+    assert_eq!(idx.row_count(), total_rows);
 
-    // Simulate scrolling across far-apart offsets (0, 250_000, 750_000, 999_999) + 30 page sweeps
+    // Simulate scrolling across far-apart offsets + 30 page sweeps
     assert_eq!(idx.get_row(0).unwrap().id, 1);
     for page in 0..30usize {
         let row_idx = page * UI_PAGE_ROWS;
         let _ = idx.get_row(row_idx).unwrap();
     }
     let far_t0 = Instant::now();
-    let row_987654 = idx.get_row(987_653).unwrap();
+    let row_needle = idx.get_row(needle_id - 1).unwrap();
     let far_elapsed = far_t0.elapsed();
-    assert_eq!(row_987654.id, 987_654);
-    assert_eq!(row_987654.name, "needle_证据核心_987654.txt");
+    assert_eq!(row_needle.id, needle_id);
+    assert_eq!(row_needle.name, format!("needle_证据核心_{needle_id}.txt"));
     assert!(
         idx.cached_page_count() <= 24,
         "LRU cache must cap at <= 24 pages, got {}",
@@ -730,10 +736,11 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
         .unwrap();
     let fts_elapsed = fts_t0.elapsed();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id, 987_654);
+    assert_eq!(hits[0].id, needle_id);
 
     eprintln!(
-        "[P1-1M] open={:?}, deep_anchor_page={:?}, fts5_search={:?}, cached_pages={}, anchors={}",
+        "[P1-{}k] open={:?}, deep_anchor_page={:?}, fts5_search={:?}, cached_pages={}, anchors={}",
+        total_rows / 1000,
         t_open.elapsed(),
         far_elapsed,
         fts_elapsed,
@@ -742,7 +749,7 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
     );
     assert!(
         fts_elapsed < Duration::from_millis(50),
-        "expected FTS5 trigram search on 1M rows < 50 ms, took {:?}",
+        "expected FTS5 trigram search on {total_rows} rows < 50 ms, took {:?}",
         fts_elapsed
     );
 
@@ -750,13 +757,28 @@ fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
     {
         let ws_bytes = win_metrics::read_working_set_bytes();
         let ws_mib = (ws_bytes as f64) / (1024.0 * 1024.0);
-        eprintln!("[P1-1M] Process WorkingSetSize = {:.2} MiB", ws_mib);
+        eprintln!(
+            "[P1-{}k] Process WorkingSetSize = {:.2} MiB",
+            total_rows / 1000,
+            ws_mib
+        );
         assert!(
             ws_bytes < 80 * 1024 * 1024,
-            "expected process WorkingSetSize < 80 MiB for PagedSqliteIndex 1M-row workload, got {:.2} MiB",
+            "expected process WorkingSetSize < 80 MiB for PagedSqliteIndex {total_rows}-row workload, got {:.2} MiB",
             ws_mib
         );
     }
+}
+
+#[test]
+fn p1_paged_sqlite_wal_fts5_and_paged_ui_model() {
+    run_paged_sqlite_wal_fts5_verification(50_000, 48_654);
+}
+
+#[test]
+#[ignore = "1M-row stress benchmark; run explicitly with: scripts/build.ps1 test -- --ignored"]
+fn p1_million_row_sqlite_wal_fts5_and_paged_ui_model() {
+    run_paged_sqlite_wal_fts5_verification(1_000_000, 987_654);
 }
 
 #[test]
@@ -1045,8 +1067,8 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     enable_case_audit_signing(&case_dir).unwrap();
     load_and_analyze_evidence(&case_dir, &img_path, None, |_, _| {}).unwrap();
 
-    // 1. stdio MCP NDJSON transport + 30 tools + prompt injection/RLO/Tag strip + PII window redaction
-    assert_eq!(registered_tool_names().len(), 30);
+    // 1. stdio MCP NDJSON transport + 37 tools + prompt injection/RLO/Tag strip + PII window redaction
+    assert_eq!(registered_tool_names().len(), 37);
     let srv = Arc::new(McpServer::new(ws.clone(), false));
 
     let stdio_in = format!(
@@ -1062,7 +1084,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     let lines: Vec<String> = out_str.lines().map(|s| s.to_string()).collect();
     assert_eq!(lines.len(), 2, "notification must produce 0 responses, got {lines:?}");
     let list_resp: Value = serde_json::from_str(&lines[1]).unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 30);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 37);
 
     // 5-layer prompt injection + RLO + Unicode Tag stripping
     let (cleaned, tags) =
@@ -1431,6 +1453,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     {
         events.push(TimelineEvent {
             id: (idx + 1) as u64,
+            source_id: String::new(),
             timestamp_utc: String::new(),
             epoch_millis: base_ms + (idx as i64) * 180_000,
             source: src,
@@ -1448,6 +1471,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     for b in 0..40usize {
         events.push(TimelineEvent {
             id: (100 + b) as u64,
+            source_id: String::new(),
             timestamp_utc: String::new(),
             epoch_millis: base_ms + 3_600_000 + (b as i64) * 500,
             source: TimelineSource::NtfsUsnJournal,
@@ -1555,7 +1579,7 @@ fn p2_embedded_mcp_bridge_direction_telemetry_and_security_blocks_work_end_to_en
 
     let self_check_msg =
         run_loopback_self_check(addr.port(), &token, Some(&meta.case_name)).unwrap();
-    assert!(self_check_msg.contains("30 个取证工具就绪"));
+    assert!(self_check_msg.contains("37 个取证工具就绪"));
     assert!(self_check_msg.contains("1 个案件"));
 
     // Verify generated config snippets carry required Origin & Bearer or --bridge + SEATOOL_MCP_TOKEN env

@@ -251,26 +251,29 @@ function Invoke-WithBuildEnv {
     }
     New-Item -ItemType Directory -Path $slotHostDir -Force | Out-Null
 
+    $needsSubst = ($ProjectRoot -match '[^\x20-\x7E]')
     $alias = $null
-    $candidates = @('R', 'Q', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'O', 'P', 'N', 'M')
-    $usedDrives = [Environment]::GetLogicalDrives()
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        foreach ($drive in $candidates) {
-            if ($usedDrives -contains ($drive + ':\')) { continue }
-            $tryAlias = $drive + ':'
-            & subst.exe $tryAlias $ProjectRoot 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                $alias = $tryAlias
-                break
+    if ($needsSubst) {
+        $candidates = @('R', 'Q', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'O', 'P', 'N', 'M')
+        $usedDrives = [Environment]::GetLogicalDrives()
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            foreach ($drive in $candidates) {
+                if ($usedDrives -contains ($drive + ':\')) { continue }
+                $tryAlias = $drive + ':'
+                & subst.exe $tryAlias $ProjectRoot 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $alias = $tryAlias
+                    break
+                }
             }
+        } finally {
+            $ErrorActionPreference = $prevEap
         }
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
-    if (-not $alias) {
-        throw 'No free drive letter available for temporary subst mapping.'
+        if (-not $alias) {
+            throw 'No free drive letter available for temporary subst mapping.'
+        }
     }
 
     $saved = @{}
@@ -282,37 +285,60 @@ function Invoke-WithBuildEnv {
         'SEA_TOOL_LINK_ROOT',
         'SEA_TOOL_LINK_ALIAS',
         'SEA_TOOL_GNU_LINKER',
+        'SEA_TOOL_GNU_LLD_DIR',
         'SEA_TOOL_RSP_DIR'
     )
     foreach ($name in $vars) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
 
-    Push-Location ($alias + '\')
+    $workRoot = if ($alias) { $alias + '\' } else { $ProjectRoot }
+    Push-Location $workRoot
     try {
         $env:PATH = $mingwBinDir + ';' + $env:PATH
         $env:RUSTUP_TOOLCHAIN = $gnuToolchain
-        $slotAliasDir = if ($BuildSlot -ne '') {
-            $alias + "\.build\slot-$BuildSlot"
+        $slotWorkDir = if ($alias) {
+            if ($BuildSlot -ne '') {
+                $alias + "\.build\slot-$BuildSlot"
+            } else {
+                $alias + '\.build'
+            }
         } else {
-            $alias + '\.build'
+            $slotHostDir
         }
-        $targetDir = $slotAliasDir + '\cargo-gnu'
+        $targetDir = Join-Path $slotWorkDir 'cargo-gnu'
         $env:CARGO_TARGET_DIR = $targetDir
-        $env:SEA_TOOL_LINK_ROOT = $ProjectRoot
-        $env:SEA_TOOL_LINK_ALIAS = $alias
+        if ($alias) {
+            $env:SEA_TOOL_LINK_ROOT = $ProjectRoot
+            $env:SEA_TOOL_LINK_ALIAS = $alias
+        } else {
+            Remove-Item -LiteralPath 'Env:SEA_TOOL_LINK_ROOT' -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath 'Env:SEA_TOOL_LINK_ALIAS' -ErrorAction SilentlyContinue
+        }
         $env:SEA_TOOL_GNU_LINKER = $mingwGcc
-        $env:SEA_TOOL_RSP_DIR = $slotAliasDir
+        $env:SEA_TOOL_RSP_DIR = $slotWorkDir
 
-        $adapterExe = $slotAliasDir + '\gnu-linker.exe'
-        $adapterSrc = $alias + '\scripts\gnu_linker.rs'
+        $sysroot = (& rustup.exe run $gnuToolchain rustc --print sysroot 2>$null).Trim()
+        $gccLdDir = if (-not [string]::IsNullOrWhiteSpace($sysroot)) {
+            Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\gcc-ld'
+        } else {
+            ''
+        }
+        if (-not [string]::IsNullOrWhiteSpace($gccLdDir) -and (Test-Path -LiteralPath (Join-Path $gccLdDir 'ld.lld.exe')) -and ($env:SEA_TOOL_DISABLE_LLD -ne '1')) {
+            $env:SEA_TOOL_GNU_LLD_DIR = $gccLdDir
+        } else {
+            Remove-Item -LiteralPath 'Env:SEA_TOOL_GNU_LLD_DIR' -ErrorAction SilentlyContinue
+        }
+
+        $adapterExe = Join-Path $slotWorkDir 'gnu-linker.exe'
+        $adapterSrc = if ($alias) { $alias + '\scripts\gnu_linker.rs' } else { Join-Path $ProjectRoot 'scripts\gnu_linker.rs' }
         $adapterSrcHost = Join-Path $ProjectRoot 'scripts\gnu_linker.rs'
         $needAdapter = -not (Test-Path -LiteralPath $adapterExe)
         if (-not $needAdapter) {
             $needAdapter = (Get-Item -LiteralPath $adapterSrcHost).LastWriteTimeUtc -gt (Get-Item -LiteralPath $adapterExe).LastWriteTimeUtc
         }
         if ($needAdapter) {
-            $adapterTmp = $slotAliasDir + "\gnu-linker.$PID.exe"
+            $adapterTmp = Join-Path $slotWorkDir ("gnu-linker.$PID.exe")
             & rustup.exe run $env:RUSTUP_TOOLCHAIN rustc --edition=2021 $adapterSrc -O -o $adapterTmp
             if ($LASTEXITCODE -ne 0) {
                 if (Test-Path -LiteralPath $adapterTmp) { Remove-Item -LiteralPath $adapterTmp -Force -ErrorAction SilentlyContinue }
@@ -322,7 +348,7 @@ function Invoke-WithBuildEnv {
         }
 
         $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $adapterExe
-        & $Body ($alias + '\') $targetDir
+        & $Body $workRoot $targetDir
     } finally {
         Pop-Location
         foreach ($name in $saved.Keys) {
@@ -332,7 +358,9 @@ function Invoke-WithBuildEnv {
                 [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
             }
         }
-        & subst.exe $alias /D
+        if ($alias) {
+            & subst.exe $alias /D
+        }
     }
 }
 

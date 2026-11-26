@@ -6,8 +6,8 @@
 //! - Deleted entry (`0x05`/`0x40`/`0x41`) recovery with bitmap reallocation protection
 
 use crate::fs::{
-    coalesce_extent_runs, format_status_label, inspect_runs_streaming, split_ext_and_parent,
-    u16_le, u32_le, u64_le,
+    coalesce_extent_runs, format_status_label, inspect_runs_streaming_for_path,
+    split_ext_and_parent, u16_le, u32_le, u64_le,
 };
 use crate::types::{
     encode_extents, BpbMetrics, DiskAllocationMap, EvidenceTag, ForensicFileEntry,
@@ -541,8 +541,19 @@ pub fn scan_exfat_volume_full(
 
         let runs = coalesce_extent_runs(raw_runs);
         let extent_blob = encode_extents(&runs);
-        let inspect =
-            inspect_runs_streaming(dev, &runs, item.size, &extension, skip_hash_above_bytes)?;
+        let inspect = if skip_hash_above_bytes == Some(0) {
+            crate::fs::metadata_only_inspect(dev, item.size, &extension)?
+        } else {
+            inspect_runs_streaming_for_path(
+                dev,
+                &runs,
+                item.size,
+                &extension,
+                &item.full_path,
+                item.is_deleted,
+                skip_hash_above_bytes,
+            )?
+        };
 
         let (recoverability_state, integrity_pct) = if !item.is_deleted || item.size == 0 {
             ("Intact".to_string(), 100u8)
@@ -580,6 +591,7 @@ pub fn scan_exfat_volume_full(
 
         entries.push(ForensicFileEntry {
             id: idx + 1,
+            source_id: String::new(),
             path: item.full_path,
             parent_dir,
             name: disp_name,

@@ -1021,6 +1021,7 @@ mod tests {
         let finding = store
             .insert_finding(&NewFindingDraft {
                 case_id: "c1".to_string(),
+                source_id: "src-001".to_string(),
                 title: "外联配置线索".to_string(),
                 category: FindingCategory::EvidenceFile,
                 evidence_anchor: "/Users/Alice/secret.txt".to_string(),

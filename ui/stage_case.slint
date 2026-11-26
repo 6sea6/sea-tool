@@ -1,9 +1,11 @@
 import { ListView } from "std-widgets.slint";
 import {
     LightInput,
+    LightComboBox,
     PrimaryButton,
     SecondaryButton,
     FilterPill,
+    ToggleButton,
     LightProgressBar,
     CopyMicroButton,
 } from "theme_widgets.slint";
@@ -15,6 +17,21 @@ export struct CaseListItem {
     actor: string,
     created-at: string,
     is-fixed: bool,
+}
+
+export struct SourceRowItem {
+    source-id: string,
+    display-name: string,
+    group-name: string,
+    kind-label: string,
+    status-label: string,
+    tier-label: string,
+    size-text: string,
+    tz-label: string,
+    file-count: int,
+    ioc-count: int,
+    is-active: bool,
+    is-error: bool,
 }
 
 export component StageCase inherits Rectangle {
@@ -53,6 +70,21 @@ export component StageCase inherits Rectangle {
     in property <int> verify-state: 0; // 0: 未复核, 1: 通过, 2: 不一致
     in-out property <string> pending-replace-evidence-path: "";
 
+    // 多检材证据池与队列调度属性
+    in property <[SourceRowItem]> source-rows: [];
+    in-out property <string> selected-source-id: "";
+    in property <bool> ingest-queue-running: false;
+    in property <bool> ingest-queue-paused: false;
+    in property <float> ingest-queue-progress: 0.0;
+    in property <string> ingest-queue-status: "";
+    in-out property <bool> show-composite-panel: false;
+    in-out property <int> composite-layout-index: 0;
+    in-out property <string> composite-stripe-kb: "64";
+    in-out property <string> composite-group-name: "阵列组";
+    in property <string> composite-members-summary: "";
+    in property <[string]> source-tz-options: ["UTC+00:00", "UTC+08:00", "UTC+09:00", "UTC-05:00", "UTC-08:00"];
+    in-out property <int> source-tz-select-index: 1;
+
     callback pick-workspace-dir();
     callback create-case-clicked();
     callback case-filter-changed();
@@ -60,6 +92,16 @@ export component StageCase inherits Rectangle {
     callback open-case-at(int);
     callback switch-case-clicked();
     callback pick-evidence-clicked();
+    callback add-single-source-clicked();
+    callback import-folder-sources-clicked();
+    callback pick-composite-members-clicked();
+    callback create-composite-source-clicked();
+    callback start-batch-ingest-clicked();
+    callback toggle-pause-ingest-clicked();
+    callback cancel-ingest-clicked();
+    callback select-source-clicked(string);
+    callback calibrate-source-tz-clicked(string, int);
+    callback remove-source-clicked(string);
     callback pick-replace-evidence-clicked();
     callback confirm-replace-evidence();
     callback cancel-replace-evidence();
@@ -540,6 +582,7 @@ export component StageCase inherits Rectangle {
                                     HorizontalLayout {
                                         alignment: center;
                                         padding-top: 4px;
+                                        spacing: 10px;
                                         PrimaryButton {
                                             width: 168px;
                                             height: 38px;
@@ -547,6 +590,14 @@ export component StageCase inherits Rectangle {
                                             text: "选择镜像文件...";
                                             enabled: !root.is-busy;
                                             clicked => { root.pick-evidence-clicked(); }
+                                        }
+                                        SecondaryButton {
+                                            width: 196px;
+                                            height: 38px;
+                                            font-size: 13.5px;
+                                            text: "导入证据目录 (多源)...";
+                                            enabled: !root.is-busy;
+                                            clicked => { root.import-folder-sources-clicked(); }
                                         }
                                     }
 
@@ -849,7 +900,265 @@ export component StageCase inherits Rectangle {
                     }
                 }
 
-                Rectangle { vertical-stretch: 1; }
+                // 多检材证据池与队列调度面板
+                Rectangle { height: 1px; background: #E2E8F0; }
+
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "多检材证据池 (" + root.source-rows.length + ")";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: #0F172A;
+                            vertical-alignment: center;
+                        }
+                        PrimaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: "+ 添加单检材";
+                            enabled: !root.is-busy;
+                            clicked => { root.add-single-source-clicked(); }
+                        }
+                        SecondaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: "导入目录";
+                            enabled: !root.is-busy;
+                            clicked => { root.import-folder-sources-clicked(); }
+                        }
+                        ToggleButton {
+                            height: 28px;
+                            label: "组建阵列";
+                            active: root.show-composite-panel;
+                            clicked => { root.show-composite-panel = !root.show-composite-panel; }
+                        }
+                        SecondaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: "批量入库";
+                            enabled: !root.is-busy && root.source-rows.length > 0;
+                            clicked => { root.start-batch-ingest-clicked(); }
+                        }
+                        if root.ingest-queue-running : SecondaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: root.ingest-queue-paused ? "继续队列" : "暂停队列";
+                            clicked => { root.toggle-pause-ingest-clicked(); }
+                        }
+                        if root.ingest-queue-running : SecondaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: "取消队列";
+                            clicked => { root.cancel-ingest-clicked(); }
+                        }
+                        LightComboBox {
+                            width: 112px;
+                            height: 28px;
+                            model: root.source-tz-options;
+                            current-index <=> root.source-tz-select-index;
+                        }
+                        SecondaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: "校准时区";
+                            enabled: root.selected-source-id != "" && !root.is-busy;
+                            clicked => { root.calibrate-source-tz-clicked(root.selected-source-id, root.source-tz-select-index); }
+                        }
+                        SecondaryButton {
+                            height: 28px;
+                            font-size: 12px;
+                            text: "移除选中";
+                            enabled: root.selected-source-id != "" && !root.is-busy;
+                            clicked => { root.remove-source-clicked(root.selected-source-id); }
+                        }
+                    }
+
+                    if root.show-composite-panel : Rectangle {
+                        background: #F8FAFC;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #CBD5E1;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            LightComboBox {
+                                width: 98px;
+                                height: 28px;
+                                model: ["JBOD", "RAID0", "RAID5"];
+                                current-index <=> root.composite-layout-index;
+                            }
+                            Text { text: "条带KB:"; font-size: 12px; color: #475569; vertical-alignment: center; }
+                            LightInput {
+                                width: 64px;
+                                height: 28px;
+                                font-family: "Consolas";
+                                text <=> root.composite-stripe-kb;
+                            }
+                            LightInput {
+                                width: 120px;
+                                height: 28px;
+                                text <=> root.composite-group-name;
+                                placeholder-text: "分组名称";
+                            }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "选择成员盘...";
+                                clicked => { root.pick-composite-members-clicked(); }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.composite-members-summary == "" ? "尚未选择成员镜像" : root.composite-members-summary;
+                                font-size: 12px;
+                                font-family: "Consolas";
+                                color: #334155;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            PrimaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "创建阵列源";
+                                clicked => { root.create-composite-source-clicked(); }
+                            }
+                        }
+                    }
+
+                    if root.ingest-queue-running : VerticalLayout {
+                        spacing: 4px;
+                        LightProgressBar {
+                            progress: root.ingest-queue-progress;
+                        }
+                        Text {
+                            text: root.ingest-queue-status;
+                            font-size: 11.5px;
+                            font-family: "Consolas";
+                            color: #0A4F4A;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 120px;
+                        background: #F8FAFC;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #E2E8F0;
+                        clip: true;
+
+                        if root.source-rows.length == 0 : Text {
+                            text: "当前案件尚未登记证据源，请点击「+ 添加单检材」或「导入目录」";
+                            font-size: 12.5px;
+                            color: #64748B;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.source-rows.length > 0 : ListView {
+                            for src in root.source-rows : Rectangle {
+                                height: 42px;
+                                background: src.is-active || src.source-id == root.selected-source-id
+                                    ? #E6F7F5
+                                    : (src-ta.has-hover ? #F1F5F9 : #FFFFFF);
+                                src-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-source-clicked(src.source-id); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+                                    Text {
+                                        width: 72px;
+                                        text: src.source-id;
+                                        font-family: "Consolas";
+                                        font-size: 11.5px;
+                                        font-weight: 700;
+                                        color: #0F766E;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        width: 96px;
+                                        text: src.group-name;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: #334155;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: src.display-name;
+                                        font-size: 12.5px;
+                                        font-weight: src.is-active ? 700 : 500;
+                                        color: #0F172A;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        width: 88px;
+                                        text: src.kind-label;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #475569;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        width: 74px;
+                                        text: src.size-text;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #475569;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        width: 78px;
+                                        text: src.tz-label;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #64748B;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        width: 116px;
+                                        text: src.file-count + " 文件 / " + src.ioc-count + " IOC";
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        color: #334155;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 72px;
+                                        height: 22px;
+                                        y: 10px;
+                                        border-radius: 11px;
+                                        background: src.is-error ? #FEF2F2 : (src.is-active ? #DFF5F2 : #F1F5F9);
+                                        border-width: 1px;
+                                        border-color: src.is-error ? #FECACA : (src.is-active ? #99F6E4 : #CBD5E1);
+                                        Text {
+                                            text: src.status-label;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            color: src.is-error ? #B91C1C : (src.is-active ? #0A4F4A : #334155);
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #E2E8F0; }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

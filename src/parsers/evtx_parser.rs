@@ -67,6 +67,7 @@ pub fn parse_evtx_bytes(bytes: &[u8]) -> Result<Vec<TimelineEvent>, String> {
         };
         events.push(TimelineEvent {
             id: (idx + 1) as u64,
+            source_id: String::new(),
             timestamp_utc: rec.timestamp_utc,
             epoch_millis: rec.epoch_millis,
             source: TimelineSource::WindowsEvtx,

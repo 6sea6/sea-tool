@@ -308,6 +308,7 @@ pub fn parse_prefetch_to_forensic_records(
 
     arts.push(HostArtifactRecord {
         id: 0,
+        source_id: String::new(),
         os_family: "windows".to_string(),
         category: "WindowsPrefetch".to_string(),
         subject: subject.clone(),
@@ -320,6 +321,7 @@ pub fn parse_prefetch_to_forensic_records(
     for (utc, ms) in pf.last_run_times {
         events.push(TimelineEvent {
             id: 0,
+            source_id: String::new(),
             timestamp_utc: utc,
             epoch_millis: ms,
             source: TimelineSource::WindowsPrefetch,

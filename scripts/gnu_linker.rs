@@ -32,15 +32,28 @@ fn remap(value: &str, root: &str, alias: &str) -> String {
 }
 
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
-    let root = env::var("SEA_TOOL_LINK_ROOT")?;
-    let alias = env::var("SEA_TOOL_LINK_ALIAS")?;
+    let root = env::var("SEA_TOOL_LINK_ROOT").ok().unwrap_or_default();
+    let alias = env::var("SEA_TOOL_LINK_ALIAS").ok().unwrap_or_default();
+    let do_remap = !root.is_empty() && !alias.is_empty() && root != alias;
     let linker = env::var("SEA_TOOL_GNU_LINKER")?;
+    let lld_dir = env::var("SEA_TOOL_GNU_LLD_DIR").ok().unwrap_or_default();
     let rsp_dir = env::var("SEA_TOOL_RSP_DIR").unwrap_or_else(|_| format!("{alias}\\.build"));
     let mut arguments = Vec::new();
     let mut temporary = Vec::<PathBuf>::new();
 
+    if !lld_dir.is_empty() {
+        arguments.push("-B".to_string());
+        arguments.push(lld_dir);
+        arguments.push("-fuse-ld=lld".to_string());
+        arguments.push("-fno-use-linker-plugin".to_string());
+    }
+
     let result = (|| {
         for argument in env::args().skip(1) {
+            if !do_remap {
+                arguments.push(argument);
+                continue;
+            }
             let response = argument
                 .strip_prefix('@')
                 .map(|path| ("@", path))

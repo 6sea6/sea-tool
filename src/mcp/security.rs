@@ -15,7 +15,7 @@ use crate::types::{
     ERR_FILE_NOT_FOUND, ERR_HTML_EXPORT_FORBIDDEN, ERR_HUMAN_APPROVAL_REQUIRED,
     ERR_INVALID_ARGUMENT, ERR_INVALID_CURSOR, ERR_ISOLATION_BLOCK, ERR_OFFSET_OUT_OF_RANGE,
     ERR_PATH_TRAVERSAL_BLOCKED, ERR_POLICY_RAW_PII_FORBIDDEN, ERR_READ_LIMIT_EXCEEDED,
-    ERR_WORKSPACE_UNAVAILABLE,
+    ERR_SOURCE_NOT_FOUND, ERR_WORKSPACE_UNAVAILABLE,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
@@ -66,6 +66,10 @@ impl McpError {
 
     pub fn file_not_found(msg: impl Into<String>) -> Self {
         Self::new(ERR_FILE_NOT_FOUND, msg)
+    }
+
+    pub fn source_not_found(msg: impl Into<String>) -> Self {
+        Self::new(ERR_SOURCE_NOT_FOUND, msg)
     }
 
     pub fn invalid_cursor(msg: impl Into<String>) -> Self {
@@ -266,7 +270,7 @@ pub fn parse_redaction_mode(
             }
         }
         other => Err(McpError::invalid_argument(format!(
-            "Invalid redaction_mode '{other}': expected 'masked', 'hashed', or 'raw'."
+            "Invalid redaction_mode '{other}': when allow_raw_pii=false, allowed values are 'masked' or 'hashed' (re-run with 'raw' only when allow_raw_pii=true on this server)."
         ))),
     }?;
     record_call_redaction_policy(parsed);
@@ -1482,6 +1486,54 @@ pub fn validate_evidence_path_sandbox(
     }
     check_physical_isolation(case_dir, evidence_path)
         .map_err(McpError::isolation_block)
+}
+
+/// Validates physical isolation and path safety for any heterogeneous `SourceEvidenceMeta`
+/// (including `CompositeDisk` whose primary path is a virtual `composite://` URI while
+/// individual physical members reside in `composite_config.member_paths`).
+pub fn validate_source_sandbox(
+    case_dir: &Path,
+    src: &crate::case_store::SourceEvidenceMeta,
+) -> Result<(), McpError> {
+    if src.kind == crate::types::EvidenceKind::CompositeDisk {
+        if let Some(cfg) = src.composite_config.as_ref() {
+            for mp in &cfg.member_paths {
+                if !mp.trim().is_empty() {
+                    validate_evidence_path_sandbox(case_dir, Path::new(mp))?;
+                }
+            }
+            return Ok(());
+        }
+        return Err(McpError::evidence_unavailable(format!(
+            "Composite disk {} has no member configuration",
+            src.source_id
+        )));
+    }
+    if !src.path.trim().is_empty() {
+        let ev_path = Path::new(&src.path);
+        if let Some(parent_sid) = src
+            .parent_source_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::case_store::is_path_inside_case_exports(case_dir, ev_path) {
+                let raw = ev_path.to_string_lossy();
+                check_raw_path_safety(&raw)?;
+                if is_symlink_or_reparse_point(ev_path) {
+                    return Err(McpError::isolation_block(format!(
+                        "Symlink/junction derived export path blocked: {}",
+                        ev_path.display()
+                    )));
+                }
+                crate::case_store::check_derived_export_isolation(case_dir, ev_path, parent_sid)
+                    .map_err(McpError::isolation_block)?;
+                return Ok(());
+            }
+        }
+        validate_evidence_path_sandbox(case_dir, ev_path)?;
+    }
+    Ok(())
 }
 
 /// Best-effort audit logger for every MCP call (success, warning, or blocked error).

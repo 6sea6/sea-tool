@@ -399,12 +399,50 @@ fn is_extended_mbr_type(part_type: u8) -> bool {
     matches!(part_type, 0x05 | 0x0F | 0x85)
 }
 
-fn parse_mbr_partitions(stream: &dyn ImageStream, sector0: &[u8; 512]) -> Vec<PartitionInfo> {
-    if sector0[510] != 0x55 || sector0[511] != 0xAA {
-        return Vec::new();
+fn probe_zfs_vdev_label(stream: &dyn ImageStream, start_sector: u64) -> Option<crate::fs::zfs::ZfsPoolSummary> {
+    crate::fs::zfs::probe_zfs_pool_summary(stream, start_sector)
+}
+
+fn detect_special_partition_kind(stream: &dyn ImageStream, start_sector: u64) -> Option<&'static str> {
+    let base = start_sector.saturating_mul(SECTOR_SIZE);
+    let mut head = [0u8; 2048];
+    let n = stream.read_at(base, &mut head).ok()?;
+    if n >= 11 && &head[3..11] == b"-FVE-FS-" {
+        return Some("BitLocker 加密卷");
     }
+    if n >= 6 && &head[0..6] == b"LUKS\xba\xbe" {
+        return Some("LUKS 加密卷");
+    }
+    // LVM2 PV label can sit in sector 0..=3 at offset +24 (commonly sector 1 + 0x18 = 0x218)
+    for sec_off in [0usize, 512, 1024, 1536] {
+        if sec_off + 32 <= n
+            && &head[sec_off..sec_off + 8] == b"LABELONE"
+            && &head[sec_off + 24..sec_off + 32] == b"LVM2 001"
+        {
+            return Some("LVM2 物理卷 (PV)");
+        }
+    }
+    if probe_zfs_vdev_label(stream, start_sector).is_some() {
+        return Some("ZFS 存储池成员卷");
+    }
+    None
+}
+
+fn parse_mbr_partitions(stream: &dyn ImageStream, sector0: &[u8; 512]) -> Vec<PartitionInfo> {
+    let sig_valid = sector0[510] == 0x55 && sector0[511] == 0xAA;
     let total_sectors = stream.logical_size() / SECTOR_SIZE;
     let mut parts = Vec::new();
+
+    if !sig_valid {
+        // When 0x55AA is wiped, reject if any non-zero partition entry has an invalid boot flag
+        for idx in 0..4 {
+            let off = 0x1BE + idx * 16;
+            let entry = &sector0[off..off + 16];
+            if entry.iter().any(|&b| b != 0) && entry[0] != 0x00 && entry[0] != 0x80 {
+                return Vec::new();
+            }
+        }
+    }
 
     for idx in 0..4 {
         let off = 0x1BE + idx * 16;
@@ -420,6 +458,17 @@ fn parse_mbr_partitions(stream: &dyn ImageStream, sector0: &[u8; 512]) -> Vec<Pa
         }
         if start_lba >= total_sectors {
             continue;
+        }
+        if !sig_valid {
+            // Require plausible non-overlapping bounds when MBR signature is wiped
+            let end_lba = start_lba.saturating_add(count).min(total_sectors);
+            let overlaps = parts.iter().any(|p: &PartitionInfo| {
+                let p_end = p.start_sector.saturating_add(p.sector_count);
+                start_lba < p_end && p.start_sector < end_lba
+            });
+            if overlaps {
+                continue;
+            }
         }
 
         if is_extended_mbr_type(part_type) {
@@ -473,6 +522,17 @@ fn parse_mbr_partitions(stream: &dyn ImageStream, sector0: &[u8; 512]) -> Vec<Pa
             bootable: boot_flag == 0x80,
         });
     }
+
+    if !sig_valid && !parts.is_empty() {
+        // Confirm at least one recovered MBR partition entry maps to real on-disk filesystem or volume metadata
+        let has_real_target = parts.iter().any(|p| {
+            probe_volume_geometry(stream, p.start_sector).is_some()
+                || detect_special_partition_kind(stream, p.start_sector).is_some()
+        });
+        if !has_real_target {
+            return Vec::new();
+        }
+    }
     parts
 }
 
@@ -511,12 +571,36 @@ fn gpt_type_desc(guid: &[u8]) -> String {
         0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
         0xE4,
     ];
+    const OPENZFS_MEMBER: [u8; 16] = [
+        0xC3, 0x8C, 0x89, 0x6A, 0xD2, 0x1D, 0xB2, 0x11, 0x99, 0xA6, 0x08, 0x00, 0x20, 0x73, 0x66,
+        0x31,
+    ];
+    const FREEBSD_ZFS: [u8; 16] = [
+        0xBA, 0x7C, 0x6E, 0x51, 0xCF, 0x6E, 0xD6, 0x11, 0x8F, 0xF8, 0x00, 0x02, 0x2D, 0x09, 0x71,
+        0x2B,
+    ];
+    const LINUX_LVM: [u8; 16] = [
+        0x79, 0xD3, 0xD6, 0xE6, 0x07, 0xF5, 0xC2, 0x44, 0xA2, 0x3C, 0x23, 0x8F, 0x2A, 0x3D, 0xF9,
+        0x28,
+    ];
+    const LINUX_SWAP: [u8; 16] = [
+        0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F,
+        0x4F,
+    ];
     if guid == EFI_SYSTEM {
         "EFI 系统分区".to_string()
     } else if guid == MS_BASIC_DATA {
         "GPT 基本数据分区".to_string()
     } else if guid == LINUX_FS {
         "GPT Linux 分区".to_string()
+    } else if guid == OPENZFS_MEMBER {
+        "ZFS 存储池成员分区".to_string()
+    } else if guid == FREEBSD_ZFS {
+        "FreeBSD ZFS 分区".to_string()
+    } else if guid == LINUX_LVM {
+        "GPT Linux LVM 分区".to_string()
+    } else if guid == LINUX_SWAP {
+        "Linux Swap 分区".to_string()
     } else {
         "GPT 分区".to_string()
     }
@@ -776,6 +860,24 @@ pub fn build_structure_presentation(
             sector_count:bpb.total_sectors, color_hex:"#DBEAFE".into(),border_color_hex:"#93C5FD".into() });
         params.push(KeyValuePair {key:"文件系统".into(),value:"EXT4".into()});
         params.push(KeyValuePair {key:"块大小".into(),value:format!("{} B", bpb.sectors_per_cluster * bpb.bytes_per_sector)});
+    } else if matches!(bpb.fs_kind.as_str(), "SquashFS" | "CramFS" | "RomFS") {
+        segments.push(SectorSegment {
+            name: format!("{} 卷", bpb.fs_kind),
+            start_sector: vol_start,
+            sector_count: bpb.total_sectors.max(1),
+            color_hex: "#EDE9FE".to_string(),
+            border_color_hex: "#C4B5FD".to_string(),
+        });
+        params.push(KeyValuePair {
+            key: "文件系统".to_string(),
+            value: bpb.fs_kind.clone(),
+        });
+        if !bpb.oem_or_label.is_empty() {
+            params.push(KeyValuePair {
+                key: "卷标/压缩信息".to_string(),
+                value: bpb.oem_or_label.clone(),
+            });
+        }
     } else {
         if vol_start > 0 {
             segments.push(SectorSegment {
@@ -1419,6 +1521,9 @@ fn probe_volume_geometry(stream: &dyn ImageStream, sector: u64) -> Option<BpbMet
             ..Default::default()
         });
     }
+    if let Some(bpb) = crate::fs::embedded_ro::probe_embedded_ro_bpb(&dev, sector) {
+        return Some(bpb);
+    }
     probe_orphan_fat32_at_fat1(stream, sector)
 }
 
@@ -1451,6 +1556,35 @@ pub fn probe_volume_with_candidates(
         None
     };
 
+    let mut direct_partition_cands: Vec<CandidateDbr> = Vec::new();
+    let mut has_recognized_partition = false;
+    if precomputed_candidates.is_none() && override_dbr_sector.is_none() && !partitions.is_empty() {
+        for p in &partitions {
+            let mut probe_secs = vec![p.start_sector];
+            if p.sector_count > 16 {
+                probe_secs.push(p.start_sector.saturating_add(6));
+                probe_secs.push(p.start_sector.saturating_add(p.sector_count - 1));
+            }
+            for sec in probe_secs {
+                if direct_partition_cands.iter().any(|c| c.sector == sec) {
+                    continue;
+                }
+                if let Some(bpb) = probe_volume_geometry(stream, sec) {
+                    has_recognized_partition = true;
+                    direct_partition_cands.push(CandidateDbr {
+                        sector: sec,
+                        label: format!("#{sec} · {}", bpb.fs_kind),
+                        fs_kind: bpb.fs_kind,
+                        is_primary_active: default_hint == Some(sec),
+                    });
+                }
+            }
+            if detect_special_partition_kind(stream, p.start_sector).is_some() {
+                has_recognized_partition = true;
+            }
+        }
+    }
+
     let mut candidate_dbrs = match precomputed_candidates {
         Some(mut cands) => {
             for c in &mut cands {
@@ -1466,12 +1600,15 @@ pub fn probe_volume_with_candidates(
             }
             cands
         }
+        None if override_dbr_sector.is_some() => Vec::new(),
+        None if has_recognized_partition => direct_partition_cands,
         None => scan_candidate_dbrs(stream, default_hint),
     };
 
     for sector in partitions
         .iter()
         .map(|p| p.start_sector)
+        .chain(override_dbr_sector.into_iter())
         .chain(std::iter::once(0))
     {
         if candidate_dbrs.iter().any(|c| c.sector == sector) {
@@ -1486,12 +1623,104 @@ pub fn probe_volume_with_candidates(
             });
         }
     }
-    if candidate_dbrs.is_empty() {
+    if candidate_dbrs.is_empty() && override_dbr_sector.is_none() && !has_recognized_partition {
         let orphan_cands = scan_orphan_fat_tables(stream, &candidate_dbrs);
         candidate_dbrs.extend(orphan_cands);
     }
-    if candidate_dbrs.is_empty() {
-        return Err("未在镜像内探测到支持的文件系统卷或引导扇区：请确认该文件为有效磁盘取证镜像。".to_string());
+    if partitions.is_empty() && candidate_dbrs.is_empty() && override_dbr_sector.is_none() {
+        if let Some(kind_note) = detect_special_partition_kind(stream, 0) {
+            partitions.push(PartitionInfo {
+                index: 0,
+                start_sector: 0,
+                sector_count: stream.logical_size() / SECTOR_SIZE,
+                type_desc: kind_note.to_string(),
+                bootable: false,
+            });
+        }
+    }
+    let mut special_notes = Vec::new();
+    let mut special_struct_params: Vec<KeyValuePair> = Vec::new();
+    let mut first_special_sector: Option<u64> = None;
+    for part in &mut partitions {
+        if let Some(kind_note) = detect_special_partition_kind(stream, part.start_sector) {
+            if first_special_sector.is_none() {
+                first_special_sector = Some(part.start_sector);
+            }
+            if !part.type_desc.contains(kind_note) {
+                part.type_desc = format!("{} [{}]", part.type_desc, kind_note);
+            }
+            let zfs_pool_suffix = if kind_note.contains("ZFS") {
+                if let Some(zfs_sum) = probe_zfs_vdev_label(stream, part.start_sector) {
+                    for (idx, n) in zfs_sum.format_diagnostic_notes().into_iter().enumerate() {
+                        special_struct_params.push(KeyValuePair {
+                            key: format!("ZFS 分区 #{} 诊断[{}]", part.index, idx + 1),
+                            value: n,
+                        });
+                    }
+                    if !zfs_sum.pool_name.is_empty() {
+                        format!("（池名: {}）", zfs_sum.pool_name)
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            special_notes.push(format!(
+                "分区 #{} (LBA #{}) 检测到 {}{} 容器签名，{}。",
+                part.index,
+                part.start_sector,
+                kind_note,
+                zfs_pool_suffix,
+                if kind_note.contains("LVM2") {
+                    "已交由原生 LVM2 VG/LV 解析器挂载逻辑卷"
+                } else if kind_note.contains("ZFS") {
+                    "已提取只读 vdev/MOS 元数据（数据集文件树暂需 ZFS 池重组工具）"
+                } else {
+                    "需专用密钥/卷管理解析"
+                }
+            ));
+        }
+    }
+
+    let part_active_sector = if override_dbr_sector.is_none() && !partitions.is_empty() {
+        partitions
+            .iter()
+            .find(|p| candidate_dbrs.iter().any(|c| c.sector == p.start_sector))
+            .map(|p| p.start_sector)
+    } else {
+        None
+    };
+
+    if candidate_dbrs.is_empty()
+        || (override_dbr_sector.is_none()
+            && !partitions.is_empty()
+            && part_active_sector.is_none()
+            && first_special_sector.is_some())
+    {
+        if override_dbr_sector.is_none() {
+            if let Some(spec_sec) = first_special_sector {
+                return Ok(VolumeAnalysis {
+                    container: stream.container_info().clone(),
+                    sector0_sig_wiped,
+                    empty_volume_detected: false,
+                    has_boot_anomaly: sector0_sig_wiped,
+                    anomaly_message: special_notes.join(" "),
+                    partitions,
+                    candidate_dbrs,
+                    active_dbr_sector: spec_sec,
+                    bpb: None,
+                    sector_segments: Vec::new(),
+                    struct_params: special_struct_params,
+                    tsk_status,
+                });
+            }
+        }
+        if candidate_dbrs.is_empty() {
+            return Err("未在镜像内探测到支持的文件系统卷或引导扇区：请确认该文件为有效磁盘取证镜像。".to_string());
+        }
     }
 
     let active_dbr_sector = if let Some(forced) = override_dbr_sector {
@@ -1500,6 +1729,8 @@ pub fn probe_volume_with_candidates(
         } else {
             return Err(format!("指定重定位扇区 #{forced} 不是有效的引导扇区。"));
         }
+    } else if let Some(part_sec) = part_active_sector {
+        part_sec
     } else if let Some(hint) = default_hint {
         if candidate_dbrs.iter().any(|c| c.sector == hint) {
             hint
@@ -1510,19 +1741,49 @@ pub fn probe_volume_with_candidates(
         candidate_dbrs[0].sector
     };
 
+    for c in &mut candidate_dbrs {
+        c.is_primary_active = c.sector == active_dbr_sector;
+        if !c.label.contains("孤儿FAT") {
+            let role = if c.is_primary_active {
+                "主引导扇区"
+            } else {
+                "备份/候选 DBR"
+            };
+            c.label = format!("#{} · {} ({role})", c.sector, c.fs_kind);
+        }
+    }
+    candidate_dbrs.sort_by_key(|c| {
+        let is_part = partitions.iter().any(|p| p.start_sector == c.sector);
+        (!c.is_primary_active, !is_part, c.sector)
+    });
+
     let bpb = probe_volume_geometry(stream, active_dbr_sector)
         .ok_or_else(|| format!("解析扇区 #{active_dbr_sector} 的 BPB 参数失败。"))?;
-    let (sector_segments, struct_params) =
+    let (sector_segments, mut struct_params) =
         build_structure_presentation(stream.container_info(), &bpb);
 
-    let sector0_sig_wiped = sector0_sig_wiped && !(active_dbr_sector == 0 && bpb.fs_kind == "EXT4");
+    let sector0_sig_wiped = sector0_sig_wiped
+        && !(active_dbr_sector == 0
+            && matches!(
+                bpb.fs_kind.as_str(),
+                "EXT4" | "SquashFS" | "CramFS" | "RomFS"
+            ));
     let mut anomaly_msgs = Vec::new();
     if sector0_sig_wiped {
         anomaly_msgs.push(format!(
-            "检测到 0 号扇区 0x1FE..0x1FF 引导签名抹除（当前为 {:02X} {:02X}），已自动扫描并定位有效引导扇区 #{}。",
-            sector0[510], sector0[511], active_dbr_sector
+            "检测到 0 号扇区 0x1FE..0x1FF 引导签名抹除（当前为 {:02X} {:02X}），已自动{}有效引导扇区 #{}。",
+            sector0[510],
+            sector0[511],
+            if partitions.is_empty() {
+                "扫描并定位"
+            } else {
+                "从保留分区表恢复并定位"
+            },
+            active_dbr_sector
         ));
     }
+    anomaly_msgs.extend(special_notes);
+    struct_params.extend(special_struct_params);
 
     Ok(VolumeAnalysis {
         container: stream.container_info().clone(),
@@ -1775,5 +2036,101 @@ mod tests {
         assert_eq!(vol.active_dbr_sector, 128);
         assert_eq!(vol.candidate_dbrs.len(), 1);
         assert!(vol.candidate_dbrs[0].is_primary_active);
+    }
+
+    #[test]
+    fn multipartition_bios_grub_plus_ext4_ignores_stray_mid_disk_fat_dbr() {
+        let tmp = TempDir::new().unwrap();
+        let mut disk = vec![0u8; 4096 * 512];
+        // MBR P1: bios_grub (zeroed sector 128)
+        disk[0x1BE + 4] = 0xEF;
+        disk[0x1BE + 8..0x1BE + 12].copy_from_slice(&128u32.to_le_bytes());
+        disk[0x1BE + 12..0x1BE + 16].copy_from_slice(&128u32.to_le_bytes());
+        // MBR P2: Linux EXT4 starting at sector 256
+        disk[0x1CE + 4] = 0x83;
+        disk[0x1CE + 8..0x1CE + 12].copy_from_slice(&256u32.to_le_bytes());
+        disk[0x1CE + 12..0x1CE + 16].copy_from_slice(&2048u32.to_le_bytes());
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+
+        // EXT4 superblock at P2 + 1024 bytes (sector 256 * 512 + 1024)
+        let sb_off = 256 * 512 + 1024;
+        disk[sb_off..sb_off + 4].copy_from_slice(&64u32.to_le_bytes()); // inodes_count
+        disk[sb_off + 0x04..sb_off + 0x08].copy_from_slice(&256u32.to_le_bytes()); // blocks_lo
+        disk[sb_off + 0x18..sb_off + 0x1C].copy_from_slice(&2u32.to_le_bytes()); // log_block_size (4096)
+        disk[sb_off + 0x20..sb_off + 0x24].copy_from_slice(&256u32.to_le_bytes()); // blocks_per_group
+        disk[sb_off + 0x28..sb_off + 0x2C].copy_from_slice(&64u32.to_le_bytes()); // inodes_per_group
+        disk[sb_off + 0x38..sb_off + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes()); // magic
+        disk[sb_off + 0x58..sb_off + 0x5A].copy_from_slice(&256u16.to_le_bytes()); // inode_size
+
+        // Stray mid-disk FAT32 DBR at sector 1000 (55 AA hits first during scan_candidate_dbrs!)
+        let stray_dbr = make_fat32_dbr(32, 30, 1000, 1000, 6);
+        disk[1000 * 512..1001 * 512].copy_from_slice(&stray_dbr);
+
+        let p = tmp.path().join("bios_grub_ext4_stray.dd");
+        fs::write(&p, &disk).unwrap();
+        let stream = open_image_stream(&p).unwrap();
+
+        let vol = probe_volume_with_candidates(stream.as_ref(), None, None, "builtin".to_string())
+            .unwrap();
+        assert_eq!(
+            vol.active_dbr_sector, 256,
+            "P1 bios_grub must fall through to P2 EXT4 #256 instead of stray mid-disk DBR #1000"
+        );
+        assert_eq!(vol.bpb.as_ref().unwrap().fs_kind, "EXT4");
+        assert_eq!(vol.candidate_dbrs[0].sector, 256);
+        assert!(vol.candidate_dbrs[0].is_primary_active);
+        assert!(vol.candidate_dbrs.iter().skip(1).all(|c| !c.is_primary_active));
+    }
+
+    #[test]
+    fn gpt_zfs_vdev_label_detected_with_pool_name() {
+        let tmp = TempDir::new().unwrap();
+        let mut disk = vec![0u8; 4096 * 512];
+        // Protective MBR
+        disk[0x1BE + 4] = 0xEE;
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        // GPT Header at LBA 1
+        {
+            let hdr = &mut disk[512..512 + 92];
+            hdr[0..8].copy_from_slice(b"EFI PART");
+            hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+            hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+            hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+            hdr[80..84].copy_from_slice(&4u32.to_le_bytes());
+            hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+            let crc = crc32_ieee(&hdr[0..92]);
+            hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        }
+        // Entry 0 at LBA 2 (1024): OpenZFS member GUID, LBA 2048..4000
+        let ent = &mut disk[1024..1024 + 128];
+        ent[0..16].copy_from_slice(&[
+            0xC3, 0x8C, 0x89, 0x6A, 0xD2, 0x1D, 0xB2, 0x11, 0x99, 0xA6, 0x08, 0x00, 0x20, 0x73,
+            0x66, 0x31,
+        ]);
+        ent[32..40].copy_from_slice(&2048u64.to_le_bytes());
+        ent[40..48].copy_from_slice(&4000u64.to_le_bytes());
+
+        // ZFS vdev label at partition base (2048*512) + 0x4000 (nvlist) and + 0x20000 (uberblock)
+        let part_base = 2048 * 512;
+        let nv_off = part_base + 0x4000;
+        let nv_sample = b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x24\x00\x00\x00\x20\x00\x00\x00\x07version\x00\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x13\x88\x00\x00\x00\x2c\x00\x00\x00\x28\x00\x00\x00\x04name\x00\x00\x00\x09\x00\x00\x00\x01\x00\x00\x00\x0dpgscup2026-js\x00\x00\x00";
+        disk[nv_off..nv_off + nv_sample.len()].copy_from_slice(nv_sample);
+        let ub_off = part_base + 0x20000;
+        disk[ub_off..ub_off + 4].copy_from_slice(&0x00BA_B10Cu32.to_le_bytes());
+
+        let p = tmp.path().join("zfs_pool.dd");
+        fs::write(&p, &disk).unwrap();
+        let stream = open_image_stream(&p).unwrap();
+
+        let vol = probe_volume_with_candidates(stream.as_ref(), None, None, "builtin".to_string())
+            .unwrap();
+        assert!(vol.bpb.is_none());
+        assert_eq!(vol.active_dbr_sector, 2048);
+        assert!(vol.partitions[0].type_desc.contains("ZFS"));
+        assert!(vol.anomaly_message.contains("ZFS"));
+        assert!(vol.anomaly_message.contains("pgscup2026-js"));
     }
 }

@@ -310,6 +310,7 @@ impl RulesBundle {
             let id = (out.len() + 1) as u64;
             out.push(IocHitRecord {
                 id,
+                source_id: String::new(),
                 file_id,
                 category: category.to_string(),
                 value,
@@ -961,7 +962,7 @@ fn validator_regexes() -> &'static ValidatorRegexes {
         jwt: Regex::new(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
             .unwrap(),
         aksk: Regex::new(
-            r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,24}|gh[pousr]_[A-Za-z0-9_]{36,})\b",
+            r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,24}|gh[pousr]_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|cp-|live-|test-)?[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
         )
         .unwrap(),
         pem: Regex::new(
@@ -1339,6 +1340,84 @@ pub fn abbreviate_sensitive_token(raw: &str) -> String {
     }
 }
 
+/// 判断 `[start..end)` 范围内的 11 位连续数字是否处于磁盘字节大小、扇区或物理偏移语境中，
+/// 避免把诸如 `16231199162 字节`、`size=16231199162` 误脱敏为国内手机号。
+fn is_numeric_measurement_context(text: &str, start: usize, end: usize) -> bool {
+    let suffix = &text[end..];
+    let trimmed_suffix = suffix.trim_start_matches(' ');
+    let has_space_after = suffix.len() > trimmed_suffix.len();
+
+    if trimmed_suffix.starts_with("字节") || trimmed_suffix.starts_with("扇区") {
+        return true;
+    }
+
+    let suffix_lower = trimmed_suffix
+        .chars()
+        .take(10)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    for unit in [
+        "bytes", "byte", "sectors", "sector", "kib", "mib", "gib", "tib", "kb", "mb", "gb", "tb",
+    ] {
+        if let Some(rest) = suffix_lower.strip_prefix(unit) {
+            if rest.chars().next().is_none_or(|c| !c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    if has_space_after && trimmed_suffix.starts_with('B') {
+        if trimmed_suffix
+            .as_bytes()
+            .get(1)
+            .is_none_or(|b| !b.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+
+    let prefix = &text[..start];
+    let after_sep = prefix.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '=' | ':' | '#'));
+    if after_sep.len() < prefix.len() {
+        let key_tail = after_sep
+            .trim_end_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+            .to_ascii_lowercase();
+        for kw in [
+            "total_bytes",
+            "logical_size",
+            "size_bytes",
+            "file_size",
+            "byte_offset",
+            "disk_offset",
+            "start_sector",
+            "sector_count",
+            "sectors",
+            "sector",
+            "lba",
+            "offset",
+            "bytes",
+            "size",
+            "字节数",
+            "字节",
+            "物理规模",
+            "大小",
+            "偏移",
+            "扇区",
+        ] {
+            if let Some(head_len) = key_tail.len().checked_sub(kw.len()) {
+                if key_tail.ends_with(kw) {
+                    let prev_ok = head_len == 0
+                        || !key_tail.as_bytes()[head_len - 1].is_ascii_alphanumeric();
+                    if prev_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// 对任意输出文本执行 PII、凭据、RFC1918 私网 IP 及公网 URL 脱敏，返回脱敏文本与规则计数及对比摘要
 pub fn redact_pii_text_with_audit(
     text: &str,
@@ -1446,7 +1525,11 @@ pub fn redact_pii_text_with_audit(
         }
         let run = &text[start..i];
         let rb = run.as_bytes();
-        if rb.len() == 11 && rb[0] == b'1' && (b'3'..=b'9').contains(&rb[1]) {
+        if rb.len() == 11
+            && rb[0] == b'1'
+            && (b'3'..=b'9').contains(&rb[1])
+            && !is_numeric_measurement_context(text, start, i)
+        {
             let rep = match mode {
                 RedactionMode::Masked => format!("{}****{}", &run[..3], &run[7..]),
                 RedactionMode::Hashed => hash_token(run),
@@ -1486,7 +1569,11 @@ pub fn redact_pii_text_with_audit(
             None => (raw_ip_port, ""),
         };
         if let Ok(ip) = Ipv4Addr::from_str(ip_only) {
-            if classify_ipv4_scope(ip) == IocScope::PrivateOrReserved {
+            let o = ip.octets();
+            let is_special_non_host_ip = ip.is_unspecified()
+                || ip.is_broadcast()
+                || matches!(o, [255, 0, 0, 0] | [255, 255, 0, 0] | [255, 255, 255, 0]);
+            if !is_special_non_host_ip && classify_ipv4_scope(ip) == IocScope::PrivateOrReserved {
                 let rep = match mode {
                     RedactionMode::Masked => format!("[RFC1918_PRIVATE]{port_suffix}"),
                     RedactionMode::Hashed => {
@@ -2779,5 +2866,19 @@ mod tests {
         assert!(!hashed.contains("13812345678"));
 
         assert_eq!(redact_pii_text(raw, RedactionMode::Raw), raw);
+
+        // Numeric byte sizes / offsets must NOT be falsely masked as 11-digit CN mobile numbers
+        let size_ctx = "物理规模 16231199162 字节 | size=16231199162 | 16231199162 B | phone=13800138000 | 13812345678";
+        let masked_size = redact_pii_text(size_ctx, RedactionMode::Masked);
+        assert!(masked_size.contains("16231199162 字节"), "{masked_size}");
+        assert!(masked_size.contains("size=16231199162"), "{masked_size}");
+        assert!(masked_size.contains("16231199162 B"), "{masked_size}");
+        assert!(!masked_size.contains("162****9162"), "{masked_size}");
+        assert!(masked_size.contains("138****8000"), "{masked_size}");
+        assert!(masked_size.contains("138****5678"), "{masked_size}");
+
+        let sk_raw = "token_hdr=Bearer sk-cp-AbCdEf1234567890XyZ987";
+        let sk_masked = redact_pii_text(sk_raw, RedactionMode::Masked);
+        assert!(!sk_masked.contains("sk-cp-AbCdEf1234567890XyZ987"), "{sk_masked}");
     }
 }

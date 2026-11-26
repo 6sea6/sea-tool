@@ -156,6 +156,7 @@ pub fn parse_browser_history_sqlite(
                     let ts_str = ts.as_ref().map(|(s, _)| s.clone());
                     out.artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "BrowserHistory".to_string(),
                         subject: format!("[{browser}] {clean_url}"),
@@ -167,6 +168,7 @@ pub fn parse_browser_history_sqlite(
                     if let Some((utc, ms)) = ts {
                         out.timeline_events.push(TimelineEvent {
                             id: 0,
+                            source_id: String::new(),
                             timestamp_utc: utc,
                             epoch_millis: ms,
                             source: TimelineSource::BrowserHistory,
@@ -236,6 +238,7 @@ pub fn parse_browser_history_sqlite(
                     let clean_url = sanitize_inline(&tab_url, 180);
                     out.artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "BrowserDownload".to_string(),
                         subject: format!("[{browser}] {clean_target}"),
@@ -247,6 +250,7 @@ pub fn parse_browser_history_sqlite(
                     if let Some((utc, ms)) = ts {
                         out.timeline_events.push(TimelineEvent {
                             id: 0,
+                            source_id: String::new(),
                             timestamp_utc: utc,
                             epoch_millis: ms,
                             source: TimelineSource::BrowserHistory,
@@ -303,6 +307,7 @@ pub fn parse_browser_history_sqlite(
                     let clean_title = sanitize_inline(&title, 120);
                     out.artifacts.push(HostArtifactRecord {
                         id: 0,
+                        source_id: String::new(),
                         os_family: "windows".to_string(),
                         category: "BrowserHistory".to_string(),
                         subject: format!("[{browser}] {clean_url}"),
@@ -314,6 +319,7 @@ pub fn parse_browser_history_sqlite(
                     if let Some((utc, ms)) = ts {
                         out.timeline_events.push(TimelineEvent {
                             id: 0,
+                            source_id: String::new(),
                             timestamp_utc: utc,
                             epoch_millis: ms,
                             source: TimelineSource::BrowserHistory,
@@ -364,6 +370,7 @@ fn collect_bookmark_nodes(
         let clean_name = sanitize_inline(name, 120);
         out.artifacts.push(HostArtifactRecord {
             id: 0,
+            source_id: String::new(),
             os_family: "windows".to_string(),
             category: "BrowserBookmark".to_string(),
             subject: format!("[{browser}] {clean_url}"),
@@ -375,6 +382,7 @@ fn collect_bookmark_nodes(
         if let Some((utc, ms)) = ts {
             out.timeline_events.push(TimelineEvent {
                 id: 0,
+                source_id: String::new(),
                 timestamp_utc: utc,
                 epoch_millis: ms,
                 source: TimelineSource::BrowserHistory,

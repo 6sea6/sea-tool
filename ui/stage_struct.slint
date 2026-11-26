@@ -91,6 +91,8 @@ export component StageStruct inherits Rectangle {
     in property <[KeyValueItem]> struct-params: [];
     in property <string> tsk-status: "";
     in property <string> active-fs-family: "";
+    in property <[string]> struct-source-options: [];
+    in-out property <int> struct-source-index: 0;
 
     // 底层扇区工作台状态
     in-out property <string> sector-jump-input: "0";
@@ -135,6 +137,7 @@ export component StageStruct inherits Rectangle {
     property <length> hex-pane-width: clamp(root.width * root.hex-pane-share, 320px, root.hex-max-width);
 
     callback relocate-dbr(int);
+    callback struct-source-changed(int);
     callback partition-clicked(int);
     callback jump-partition-workbench(int);
     callback template-field-clicked(int);
@@ -186,6 +189,14 @@ export component StageStruct inherits Rectangle {
                             root.struct-subview = 1;
                             root.open-sector-workbench();
                         }
+                    }
+                    if root.struct-source-options.length > 1 : LightComboBox {
+                        y: 7px;
+                        height: 26px;
+                        width: 220px;
+                        model: root.struct-source-options;
+                        current-index <=> root.struct-source-index;
+                        selected => { root.struct-source-changed(root.struct-source-index); }
                     }
                 }
 

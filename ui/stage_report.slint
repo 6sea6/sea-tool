@@ -1,6 +1,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import {
     LightInput,
+    LightComboBox,
     PrimaryButton,
     SecondaryButton,
     FilterPill,
@@ -269,6 +270,8 @@ export component StageReport inherits Rectangle {
     in property <[MdBlockItem]> markdown-blocks: [];
     in-out property <bool> markdown-raw-mode: false;
     in-out property <bool> report-concise-mode: false;
+    in property <[string]> report-scope-options: ["整案报告"];
+    in-out property <int> report-scope-index: 0;
     in property <[AuditRowItem]> audit-rows: [];
     in property <[FindingRowItem]> finding-rows: [];
     in property <int> finding-pending-count: 0;
@@ -282,6 +285,7 @@ export component StageReport inherits Rectangle {
     in property <string> chain-badge-text: "";
 
     callback refresh-report();
+    callback report-scope-changed(int);
     callback report-concise-mode-changed(bool);
     callback verify-chain-clicked();
     callback export-logs-clicked();
@@ -365,6 +369,14 @@ export component StageReport inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 8px;
+                    if root.report-scope-options.length > 1 : LightComboBox {
+                        y: 9px;
+                        height: 28px;
+                        width: 210px;
+                        model: root.report-scope-options;
+                        current-index <=> root.report-scope-index;
+                        selected => { root.report-scope-changed(root.report-scope-index); }
+                    }
                     SecondaryButton {
                         y: 7px;
                         text: "一键验真";

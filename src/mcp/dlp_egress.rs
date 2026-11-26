@@ -116,8 +116,9 @@ fn contains_l3_pii_or_secrets(s: &str) -> Option<&'static str> {
     let re_jwt = RE_JWT
         .get_or_init(|| Regex::new(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").unwrap());
     let re_pem = RE_PEM.get_or_init(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap());
-    let re_aksk =
-        RE_AKSK.get_or_init(|| Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bghp_[A-Za-z0-9]{20,}\b").unwrap());
+    let re_aksk = RE_AKSK.get_or_init(|| {
+        Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bsk-(?:proj-|ant-|cp-|live-|test-)?[A-Za-z0-9_-]{16,}\b|\bglpat-[A-Za-z0-9_-]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap()
+    });
     let re_phone = RE_PHONE.get_or_init(|| Regex::new(r"(?:^|\D)(1[3-9]\d{9})(?:\D|$)").unwrap());
     let re_card = RE_CARD_OR_ID.get_or_init(|| Regex::new(r"(?:^|\D)(\d{16,19}|\d{17}[0-9Xx])(?:\D|$)").unwrap());
 
@@ -473,5 +474,16 @@ mod tests {
         assert!(logs
             .iter()
             .all(|e| e.action == "EGRESS_DLP_BLOCK" && e.status == "BLOCKED"));
+
+        let sk_res = evaluate_egress_payload(
+            Some(tmp.path()),
+            "mcp_test",
+            ExternalMcpTarget::VirusTotal,
+            "sk-cp-AbCdEf1234567890XyZ987",
+            None,
+        )
+        .unwrap();
+        assert!(!sk_res.allowed);
+        assert_eq!(sk_res.tier, DataClassificationTier::L3RawEvidence);
     }
 }

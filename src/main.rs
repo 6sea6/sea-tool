@@ -5,17 +5,20 @@ use i_slint_backend_winit::{winit, EventResult, WinitWindowAccessor};
 use sea_tool::audit_logger::{
     append_log, export_logs_jsonl, read_logs_desc, AuditStatus,
 };
-use sea_tool::block_dev::open_image_device;
+use sea_tool::block_dev::{open_image_device, DevicePool};
 use sea_tool::case_sqlite::{
     read_entry_window, CaseSqliteStore, FileFilterCounts, FileFilterPill, FileQueryFilter,
     FileSortBy, MagicCategoryCounts, NewFindingDraft, TimelineQueryFilter,
 };
 use sea_tool::case_store::{
-    create_case_with_code, default_config_path, list_cases, load_case_meta, load_config,
-    load_legacy_json_manifest, resolve_default_workspace_root, save_config, save_manifest,
-    unload_source, update_manifest_tag, update_source_meta, AppConfig, CaseMeta, CaseSummary,
-    ExportRecord, ManifestCache,
+    create_case_with_code, default_config_path, discover_directory_sources, list_cases,
+    load_case_meta, load_config, load_legacy_json_manifest, register_composite_source,
+    register_source, register_sources_batch, remove_source, resolve_default_workspace_root,
+    save_case_meta, save_config, save_manifest, set_source_timezone, unload_source,
+    update_manifest_tag, update_source_meta, AppConfig, CaseMeta, CaseSummary, ExportRecord,
+    ManifestCache,
 };
+use sea_tool::ingest_queue::{IngestQueueEvent, IngestQueueManager, SourceIngestOptions};
 use sea_tool::evidence_graph::capture_sector_anchor;
 use sea_tool::fs_scanner::{
     export_entry_copy_from_device, stage_readonly_preview_copy, validate_safe_open_entry,
@@ -41,7 +44,7 @@ use sea_tool::mcp::telemetry::{
 };
 use sea_tool::md_reporter::{
     export_bodyfile_report, export_markdown_report, generate_case_report_with_options,
-    inspect_and_persist_file_id, parse_markdown_blocks, ReportRenderOptions,
+    inspect_and_persist_file_id, parse_markdown_blocks, ReportRenderOptions, ReportScope,
 };
 use sea_tool::rules_engine::RulesEngine;
 use sea_tool::sector_workbench::{
@@ -54,12 +57,13 @@ use sea_tool::strings_ioc::{
 };
 use sea_tool::timeline::TimelineBucket;
 use sea_tool::types::{
-    decode_extents, CausalEdgeKind, EvidenceBookmark, EvidenceTag, FindingCategory, FindingRecord,
-    FindingStatus, ForensicFileEntry, TimelineSource, VirtualBlockDevice, VolumeAnalysis,
+    decode_extents, CausalEdgeKind, CompositeDiskConfig, CompositeLayout, EvidenceBookmark,
+    EvidenceKind, EvidenceTag, FindingCategory, FindingRecord, FindingStatus, ForensicFileEntry,
+    IngestTier, SourceParseStatus, TimelineSource, VirtualBlockDevice, VolumeAnalysis,
     SPARSE_EXTENT_DISK_OFFSET,
 };
 use sea_tool::{
-    load_and_analyze_evidence_cancellable, relocate_virtual_dbr, verify_case_expected_hash,
+    load_and_analyze_evidence_cancellable, relocate_source_virtual_dbr, verify_case_expected_hash,
     MagicCategory,
 };
 use md5::Md5;
@@ -90,7 +94,9 @@ use async_search::{
 };
 #[cfg(test)]
 pub(crate) use ui_support::dir_tree::build_visible_dir_tree_nodes;
-pub(crate) use ui_support::dir_tree::{shorten_recycle_dir, sync_dir_tree_ui_from_state};
+pub(crate) use ui_support::dir_tree::{
+    shorten_recycle_dir, sync_dir_tree_ui_from_state, tree_node_expand_key,
+};
 use ui_support::graph_inspector::{
     clear_graph_quick_inspect_ui, parse_anchor_physical_offset, request_graph_node_preview,
     resolve_graph_quick_inspect,
@@ -113,6 +119,16 @@ pub(crate) struct AppState {
     active_case: Option<CaseMeta>,
     active_volume: Option<VolumeAnalysis>,
     active_device: Option<Arc<dyn VirtualBlockDevice>>,
+    pub(crate) device_pool: Arc<DevicePool>,
+    ingest_queue: Option<IngestQueueManager>,
+    ingest_event_rx: Option<std::sync::mpsc::Receiver<IngestQueueEvent>>,
+    scope_choices: Vec<(Option<String>, Option<String>)>,
+    pub(crate) active_scope_source_id: Option<String>,
+    pub(crate) active_scope_group: Option<String>,
+    struct_source_ids: Vec<String>,
+    report_scope_choices: Vec<ReportScope>,
+    report_scope: ReportScope,
+    composite_draft_paths: Vec<PathBuf>,
     query_runtime: Option<Arc<CaseQueryRuntime>>,
     selected_entry: Option<ForensicFileEntry>,
     preview_offset: u64,
@@ -516,9 +532,13 @@ fn build_file_query_filter(win: &MainWindow, state: &AppState) -> FileQueryFilte
         _ => FileSortBy::Hierarchy,
     };
     FileQueryFilter {
+        source_id: state.active_scope_source_id.clone(),
+        group_name: state.active_scope_group.clone(),
         pill,
         partition_index,
         parent_dir,
+        path_prefix: None,
+        name_pattern: None,
         extension,
         magic_category,
         search_query: win.get_file_search_query().trim().to_string(),
@@ -859,6 +879,7 @@ fn sync_audit_count_and_report_ui(win: &MainWindow, state: &AppState) {
         ReportRenderOptions {
             concise_only,
             backfill_pending_hashes: false,
+            scope: state.report_scope.clone(),
         },
     ) {
             Ok(snapshot) => snapshot,
@@ -1258,6 +1279,8 @@ fn build_timeline_query_filter(win: &MainWindow, state: &AppState) -> TimelineQu
         None => (None, None),
     };
     TimelineQueryFilter {
+        source_id: state.active_scope_source_id.clone(),
+        group_name: state.active_scope_group.clone(),
         source,
         start_ms,
         end_ms,
@@ -1463,6 +1486,380 @@ pub(crate) fn apply_detail_bundle_ui(
     win.set_sel_pinned_finding_id(pinned_id);
 }
 
+fn source_parse_status_label(st: SourceParseStatus) -> &'static str {
+    match st {
+        SourceParseStatus::Registered => "已登记",
+        SourceParseStatus::Queued => "排队中",
+        SourceParseStatus::Parsing => "解析中",
+        SourceParseStatus::ReadyL1 => "L1就绪",
+        SourceParseStatus::ReadyL2 => "L2就绪",
+        SourceParseStatus::ReadyL3 => "L3就绪",
+        SourceParseStatus::Error => "异常",
+        SourceParseStatus::Detached => "已卸载",
+    }
+}
+
+fn tz_index_to_offset_secs(idx: i32) -> i32 {
+    match idx {
+        0 => 0,
+        2 => 9 * 3600,
+        3 => -5 * 3600,
+        4 => -8 * 3600,
+        _ => 8 * 3600,
+    }
+}
+
+fn ensure_case_ingest_queue(state: &mut AppState, case_dir: &Path) {
+    if state.ingest_queue.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<IngestQueueEvent>();
+    let rules = Arc::new(RulesEngine::new_default());
+    state.ingest_queue = Some(IngestQueueManager::new(
+        case_dir.to_path_buf(),
+        rules,
+        Some(tx),
+    ));
+    state.ingest_event_rx = Some(rx);
+}
+
+/// Registers one or more user-selected evidence files into the active case pool and enqueues them.
+fn register_and_enqueue_picked_files(
+    win: &MainWindow,
+    st_rc: &Arc<Mutex<AppState>>,
+    paths: Vec<PathBuf>,
+    allow_carver_single: bool,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let run_carver = allow_carver_single && paths.len() == 1;
+    let mut st = st_rc.lock().unwrap();
+    let Some(case_dir) = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)) else {
+        show_toast(win, "请先新建或打开取证案件", true);
+        return;
+    };
+
+    let mut added_ids: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut isolation_err: Option<String> = None;
+
+    for path in &paths {
+        match register_source(&case_dir, path, None, None, None, None) {
+            Ok((meta, src)) => {
+                added_ids.push(src.source_id.clone());
+                st.active_case = Some(meta);
+            }
+            Err(e) => {
+                if e.contains("物理隔离") && isolation_err.is_none() {
+                    isolation_err = Some(e.clone());
+                }
+                errors.push(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+
+    if let Some(iso) = isolation_err {
+        win.set_isolation_error(SharedString::from(&iso));
+    }
+
+    if added_ids.is_empty() {
+        let msg = errors
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "未能登记所选证据文件".to_string());
+        show_toast(win, &msg, true);
+        return;
+    }
+
+    let jobs: Vec<(String, SourceIngestOptions)> = added_ids
+        .iter()
+        .map(|sid| {
+            (
+                sid.clone(),
+                SourceIngestOptions {
+                    tier: IngestTier::L2Artifacts,
+                    run_rules: true,
+                    run_carver,
+                    compute_sha256: false,
+                },
+            )
+        })
+        .collect();
+    ensure_case_ingest_queue(&mut st, &case_dir);
+    if let Some(ref q) = st.ingest_queue {
+        q.enqueue_batch(jobs);
+    }
+
+    let status_msg = if added_ids.len() == 1 {
+        format!("已加入入库队列: {}", added_ids[0])
+    } else {
+        format!("批量入库排队中：共 {} 个检材", added_ids.len())
+    };
+    win.set_ingest_queue_running(true);
+    win.set_ingest_queue_paused(false);
+    win.set_ingest_queue_status(SharedString::from(&status_msg));
+    win.set_case_state(2);
+    sync_multi_source_ui(win, &mut st);
+
+    let toast_msg = if errors.is_empty() {
+        format!("已登记 {} 个检材并启动后台队列解析", added_ids.len())
+    } else {
+        format!(
+            "已登记 {} 个检材（{} 个失败：{}）",
+            added_ids.len(),
+            errors.len(),
+            errors[0]
+        )
+    };
+    show_toast(win, &toast_msg, !errors.is_empty());
+}
+
+fn sync_multi_source_ui(win: &MainWindow, state: &mut AppState) {
+    let Some(meta) = state.active_case.clone() else {
+        state.scope_choices = vec![(None, None)];
+        state.struct_source_ids.clear();
+        state.report_scope_choices = vec![ReportScope::All];
+        state.active_scope_source_id = None;
+        state.active_scope_group = None;
+        state.report_scope = ReportScope::All;
+        win.set_source_rows(ModelRc::new(VecModel::default()));
+        win.set_selected_source_id(SharedString::from(""));
+        win.set_scope_options(ModelRc::new(VecModel::from(vec![SharedString::from("全部检材")])));
+        win.set_scope_index(0);
+        win.set_struct_source_options(ModelRc::new(VecModel::default()));
+        win.set_struct_source_index(0);
+        win.set_report_scope_options(ModelRc::new(VecModel::from(vec![SharedString::from("整案报告")])));
+        win.set_report_scope_index(0);
+        if let Some(m) = win.get_file_rows().as_any().downcast_ref::<AsyncFileListModel>() {
+            m.set_multi_source(false);
+        }
+        return;
+    };
+
+    let active_sid = meta
+        .active_source_id
+        .clone()
+        .or_else(|| meta.sources.first().map(|s| s.source_id.clone()))
+        .unwrap_or_default();
+    let multi_src = meta.sources.len() > 1;
+    if let Some(m) = win.get_file_rows().as_any().downcast_ref::<AsyncFileListModel>() {
+        m.set_multi_source(multi_src);
+    }
+
+    let rows: Vec<SourceRowItem> = meta
+        .sources
+        .iter()
+        .map(|s| {
+            let dname = if s.display_name.trim().is_empty() {
+                Path::new(&s.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&s.path)
+                    .to_string()
+            } else {
+                s.display_name.clone()
+            };
+            let tz_label = s
+                .timezone_label
+                .clone()
+                .unwrap_or_else(|| "自动".to_string());
+            SourceRowItem {
+                source_id: SharedString::from(&s.source_id),
+                display_name: SharedString::from(dname),
+                group_name: SharedString::from(&s.group_name),
+                kind_label: SharedString::from(s.kind.display_label()),
+                status_label: SharedString::from(source_parse_status_label(s.parse_status)),
+                tier_label: SharedString::from(s.parse_tier.as_str()),
+                size_text: SharedString::from(format_human_bytes(s.total_bytes)),
+                tz_label: SharedString::from(tz_label),
+                file_count: s.file_count as i32,
+                ioc_count: s.ioc_count as i32,
+                is_active: s.source_id == active_sid,
+                is_error: matches!(s.parse_status, SourceParseStatus::Error),
+            }
+        })
+        .collect();
+    win.set_source_rows(ModelRc::new(VecModel::from(rows)));
+    win.set_selected_source_id(SharedString::from(&active_sid));
+
+    let groups = meta.groups();
+    let mut scope_opts = vec![SharedString::from("全部检材")];
+    let mut scope_choices: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
+    for g in &groups {
+        scope_opts.push(SharedString::from(format!("分组: {g}")));
+        scope_choices.push((None, Some(g.clone())));
+    }
+    for s in &meta.sources {
+        let name = if s.display_name.trim().is_empty() {
+            s.source_id.as_str()
+        } else {
+            s.display_name.as_str()
+        };
+        scope_opts.push(SharedString::from(format!("检材: {} · {}", s.source_id, name)));
+        scope_choices.push((Some(s.source_id.clone()), None));
+    }
+    let scope_sel = scope_choices
+        .iter()
+        .position(|(sid, grp)| *sid == state.active_scope_source_id && *grp == state.active_scope_group)
+        .unwrap_or(0);
+    if scope_sel == 0 {
+        state.active_scope_source_id = None;
+        state.active_scope_group = None;
+    }
+    state.scope_choices = scope_choices;
+    win.set_scope_options(ModelRc::new(VecModel::from(scope_opts)));
+    win.set_scope_index(scope_sel as i32);
+
+    let mut struct_opts = Vec::new();
+    let mut struct_ids = Vec::new();
+    for s in &meta.sources {
+        if matches!(s.kind, EvidenceKind::DiskImage | EvidenceKind::CompositeDisk) {
+            let name = if s.display_name.trim().is_empty() {
+                s.source_id.as_str()
+            } else {
+                s.display_name.as_str()
+            };
+            struct_opts.push(SharedString::from(format!("{} · {}", s.source_id, name)));
+            struct_ids.push(s.source_id.clone());
+        }
+    }
+    let struct_idx = struct_ids
+        .iter()
+        .position(|sid| sid == &active_sid)
+        .unwrap_or(0);
+    state.struct_source_ids = struct_ids;
+    win.set_struct_source_options(ModelRc::new(VecModel::from(struct_opts)));
+    win.set_struct_source_index(struct_idx as i32);
+
+    let mut rpt_opts = vec![SharedString::from("整案报告")];
+    let mut rpt_choices = vec![ReportScope::All];
+    for g in &groups {
+        rpt_opts.push(SharedString::from(format!("按分组: {g}")));
+        rpt_choices.push(ReportScope::Group(g.clone()));
+    }
+    for s in &meta.sources {
+        let name = if s.display_name.trim().is_empty() {
+            s.source_id.as_str()
+        } else {
+            s.display_name.as_str()
+        };
+        rpt_opts.push(SharedString::from(format!("按检材: {} · {}", s.source_id, name)));
+        rpt_choices.push(ReportScope::Source(s.source_id.clone()));
+    }
+    let rpt_idx = rpt_choices
+        .iter()
+        .position(|r| r == &state.report_scope)
+        .unwrap_or(0);
+    if rpt_idx == 0 {
+        state.report_scope = ReportScope::All;
+    }
+    state.report_scope_choices = rpt_choices;
+    win.set_report_scope_options(ModelRc::new(VecModel::from(rpt_opts)));
+    win.set_report_scope_index(rpt_idx as i32);
+}
+
+fn sync_cross_collisions_ui(
+    win: &MainWindow,
+    case_dir: Option<&Path>,
+    group_filter: Option<&str>,
+) {
+    let Some(cdir) = case_dir else {
+        win.set_cross_ioc_collisions(ModelRc::new(VecModel::default()));
+        win.set_cross_hash_collisions(ModelRc::new(VecModel::default()));
+        return;
+    };
+    let Ok(store) = CaseSqliteStore::open_or_create(cdir) else {
+        win.set_cross_ioc_collisions(ModelRc::new(VecModel::default()));
+        win.set_cross_hash_collisions(ModelRc::new(VecModel::default()));
+        return;
+    };
+
+    let (_, ioc_cols) = store
+        .query_cross_source_ioc_collisions(None, false, 2, group_filter, 0, 200)
+        .unwrap_or_default();
+    let ioc_rows: Vec<CrossCollisionItem> = ioc_cols
+        .into_iter()
+        .map(|c| {
+            let first = c.sample_hits.first();
+            let sample_paths: String = c
+                .sample_hits
+                .iter()
+                .filter_map(|h| h.file_path.as_deref())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("; ");
+            CrossCollisionItem {
+                kind_label: SharedString::from(c.category),
+                key_text: SharedString::from(c.value),
+                detail_text: SharedString::from(if sample_paths.is_empty() {
+                    format!("{:?}", c.scope)
+                } else {
+                    sample_paths
+                }),
+                source_count: c.source_count as i32,
+                hit_count: c.hit_count as i32,
+                sources_text: SharedString::from(c.source_ids.join(", ")),
+                jump_file_id: first.and_then(|h| h.file_id).map(|id| id as i32).unwrap_or(-1),
+                jump_source_id: SharedString::from(
+                    first.map(|h| h.source_id.as_str()).unwrap_or(""),
+                ),
+            }
+        })
+        .collect();
+    win.set_cross_ioc_collisions(ModelRc::new(VecModel::from(ioc_rows)));
+
+    let (_, hash_cols) = store
+        .query_cross_source_hash_collisions(2, 0, None, group_filter, 0, 200)
+        .unwrap_or_default();
+    let hash_rows: Vec<CrossCollisionItem> = hash_cols
+        .into_iter()
+        .map(|c| {
+            let first = c.entries.first();
+            let sample_paths: String = c
+                .entries
+                .iter()
+                .map(|e| format!("{}:{}", e.source_id, e.path))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            CrossCollisionItem {
+                kind_label: SharedString::from("SHA256"),
+                key_text: SharedString::from(c.sha256),
+                detail_text: SharedString::from(format!(
+                    "{} ({})",
+                    sample_paths,
+                    format_human_bytes(c.file_size)
+                )),
+                source_count: c.source_count as i32,
+                hit_count: c.entry_count as i32,
+                sources_text: SharedString::from(c.source_ids.join(", ")),
+                jump_file_id: first.map(|e| e.file_id as i32).unwrap_or(-1),
+                jump_source_id: SharedString::from(
+                    first.map(|e| e.source_id.as_str()).unwrap_or(""),
+                ),
+            }
+        })
+        .collect();
+    win.set_cross_hash_collisions(ModelRc::new(VecModel::from(hash_rows)));
+}
+
+fn restart_case_query_runtime(
+    win: &MainWindow,
+    state_rc: &Arc<Mutex<AppState>>,
+    state: &mut AppState,
+    case_dir: &Path,
+) {
+    let rt = CaseQueryRuntime::start(case_dir.to_path_buf(), win.as_weak(), Arc::clone(state_rc));
+    if let Some(fm) = win.get_file_rows().as_any().downcast_ref::<AsyncFileListModel>() {
+        fm.attach_page_sender(Some(rt.file_page_sender()));
+    }
+    if let Some(tm) = win.get_timeline_rows().as_any().downcast_ref::<AsyncTimelineModel>() {
+        tm.attach_page_sender(Some(rt.timeline_page_sender()));
+    }
+    state.query_runtime = Some(Arc::new(rt));
+}
+
 fn sync_filter_badges_and_dropdowns(
     win: &MainWindow,
     case_dir: Option<&Path>,
@@ -1495,7 +1892,12 @@ fn sync_filter_badges_and_dropdowns(
         state.magic_cat_choices = vec![None];
         return;
     };
-    let counts: FileFilterCounts = store.get_filter_counts().unwrap_or_default();
+    let counts: FileFilterCounts = store
+        .get_filter_counts_scoped(
+            state.active_scope_source_id.as_deref(),
+            state.active_scope_group.as_deref(),
+        )
+        .unwrap_or_default();
     win.set_count_all(counts.all as i32);
     win.set_count_ioc(counts.has_iocs as i32);
     win.set_count_deleted(counts.deleted as i32);
@@ -1505,11 +1907,20 @@ fn sync_filter_badges_and_dropdowns(
     win.set_count_tagged(counts.tagged as i32);
     win.set_count_timeline_all(
         store
-            .query_timeline_count(None, None, None, "", false)
+            .query_timeline_count_with_filter(&TimelineQueryFilter {
+                source_id: state.active_scope_source_id.clone(),
+                group_name: state.active_scope_group.clone(),
+                ..Default::default()
+            })
             .unwrap_or(0) as i32,
     );
 
-    let mcounts: MagicCategoryCounts = store.get_magic_category_counts().unwrap_or_default();
+    let mcounts: MagicCategoryCounts = store
+        .get_magic_category_counts_scoped(
+            state.active_scope_source_id.as_deref(),
+            state.active_scope_group.as_deref(),
+        )
+        .unwrap_or_default();
     let mut magic_opts = vec![SharedString::from("全部类型")];
     let mut magic_choices: Vec<Option<MagicCategory>> = vec![None];
     for (cat, cnt) in [
@@ -1545,21 +1956,44 @@ fn sync_filter_badges_and_dropdowns(
         win.set_active_pill(0);
     }
 
-    let tree_entries = store.list_partition_dir_tree().unwrap_or_default();
+    let tree_entries = store.list_partition_dir_tree_scoped(None, None).unwrap_or_default();
     let mut part_set: BTreeSet<usize> = BTreeSet::new();
+    let mut src_set: BTreeSet<String> = BTreeSet::new();
+    let mut grp_set: BTreeSet<String> = BTreeSet::new();
     for item in &tree_entries {
         part_set.insert(item.partition_index);
+        if !item.source_id.trim().is_empty() {
+            src_set.insert(item.source_id.clone());
+        }
+        if !item.group_name.trim().is_empty() {
+            grp_set.insert(item.group_name.clone());
+        }
     }
     let multi_partition = part_set.len() > 1;
+    let multi_source = src_set.len() > 1
+        || state
+            .active_case
+            .as_ref()
+            .is_some_and(|m| m.sources.len() > 1);
     let model_rc = win.get_file_rows();
     if let Some(m) = model_rc.as_any().downcast_ref::<AsyncFileListModel>() {
         m.set_multi_partition(multi_partition);
+        m.set_multi_source(multi_source);
     }
 
     if reset_dropdowns {
         state.expanded_tree_keys.clear();
-        for pidx in &part_set {
-            state.expanded_tree_keys.insert((*pidx as i32, String::new()));
+        if src_set.len() <= 1 {
+            for pidx in &part_set {
+                state.expanded_tree_keys.insert((*pidx as i32, String::new()));
+            }
+        } else {
+            for grp in &grp_set {
+                state.expanded_tree_keys.insert((-2, grp.clone()));
+            }
+            for sid in &src_set {
+                state.expanded_tree_keys.insert((-1, sid.clone()));
+            }
         }
         win.set_selected_tree_index(0);
         win.set_selected_partition_filter(-1);
@@ -1583,7 +2017,12 @@ fn sync_filter_badges_and_dropdowns(
     };
 
     if reset_dropdowns {
-        let (mut dirs, exts) = store.list_distinct_dirs_and_exts().unwrap_or_default();
+        let (mut dirs, exts) = store
+            .list_distinct_dirs_and_exts_scoped(
+                state.active_scope_source_id.as_deref(),
+                state.active_scope_group.as_deref(),
+            )
+            .unwrap_or_default();
         if dirs.len() > 500 {
             dirs.sort_by(|a, b| {
                 let pa = is_priority_dir(a);
@@ -1776,12 +2215,12 @@ fn dispatch_file_search_async(win: &MainWindow, state: &AppState, clear_selectio
     let Some(rt) = state.query_runtime.as_ref() else {
         return;
     };
-    let multi_partition = win
+    let (multi_partition, multi_source) = win
         .get_file_rows()
         .as_any()
         .downcast_ref::<AsyncFileListModel>()
-        .map(|m| m.is_multi_partition())
-        .unwrap_or(false);
+        .map(|m| (m.is_multi_partition(), m.is_multi_source()))
+        .unwrap_or((false, false));
     let filter = build_file_query_filter(win, state);
     let gen = rt.cancel_file_search();
     win.set_file_list_status(SharedString::from("检索中…"));
@@ -1789,6 +2228,7 @@ fn dispatch_file_search_async(win: &MainWindow, state: &AppState, clear_selectio
         gen,
         filter,
         multi_partition,
+        multi_source,
         state.tz_override_secs,
         clear_selection,
     );
@@ -1814,6 +2254,18 @@ fn apply_loaded_case_ui(
         win.set_active_fs_family(SharedString::from(""));
         win.set_timezone_badge(SharedString::from("UTC+08:00"));
         state.query_runtime = None;
+        state.ingest_queue = None;
+        state.ingest_event_rx = None;
+        state.active_scope_source_id = None;
+        state.active_scope_group = None;
+        state.report_scope = ReportScope::All;
+        state.composite_draft_paths.clear();
+        win.set_ingest_queue_running(false);
+        win.set_ingest_queue_paused(false);
+        win.set_ingest_queue_progress(0.0);
+        win.set_ingest_queue_status(SharedString::from(""));
+        sync_multi_source_ui(win, state);
+        sync_cross_collisions_ui(win, None, None);
         if let Some(fm) = win.get_file_rows().as_any().downcast_ref::<AsyncFileListModel>() {
             fm.attach_page_sender(None);
         }
@@ -1861,7 +2313,8 @@ fn apply_loaded_case_ui(
     win.set_active_case_dir(SharedString::from(&meta.case_dir));
     win.set_isolation_error(SharedString::from(""));
 
-    if let Some(src) = &meta.source_image {
+    let has_sources = !meta.sources.is_empty() || meta.source_image.is_some();
+    if let Some(src) = meta.active_source().or(meta.source_image.as_ref()) {
         let fname = Path::new(&src.path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -1871,8 +2324,9 @@ fn apply_loaded_case_ui(
         win.set_source_filename(SharedString::from(fname));
         win.set_source_path(SharedString::from(&src.path));
         win.set_source_format_size(SharedString::from(format!(
-            "{} · {} ({} B)",
+            "{} ({}) · {} ({} B)",
             src.container_format,
+            src.kind.display_label(),
             format_human_bytes(src.total_bytes),
             src.total_bytes
         )));
@@ -1893,6 +2347,8 @@ fn apply_loaded_case_ui(
         win.set_verify_status_text(SharedString::from(""));
     }
 
+    sync_multi_source_ui(win, state);
+
     if let Some(vol) = state.active_volume.clone() {
         sync_struct_ui(win, &vol);
         if state.workbench_sector == 0 && vol.active_dbr_sector > 0 && win.get_struct_subview() == 0
@@ -1909,16 +2365,9 @@ fn apply_loaded_case_ui(
     win.set_selected_carved_id(-1);
     win.set_carved_preview_text(SharedString::from(""));
 
-    if meta.source_image.is_some() {
+    if has_sources {
         sync_filter_badges_and_dropdowns(win, Some(&case_dir), true, state);
-        let rt = CaseQueryRuntime::start(case_dir.clone(), win.as_weak(), Arc::clone(state_rc));
-        if let Some(fm) = win.get_file_rows().as_any().downcast_ref::<AsyncFileListModel>() {
-            fm.attach_page_sender(Some(rt.file_page_sender()));
-        }
-        if let Some(tm) = win.get_timeline_rows().as_any().downcast_ref::<AsyncTimelineModel>() {
-            tm.attach_page_sender(Some(rt.timeline_page_sender()));
-        }
-        state.query_runtime = Some(Arc::new(rt));
+        restart_case_query_runtime(win, state_rc, state, &case_dir);
         dispatch_file_search_async(win, state, false);
         if let Some(rt) = state.query_runtime.as_ref() {
             rt.request_timeline_bursts();
@@ -1926,8 +2375,21 @@ fn apply_loaded_case_ui(
         trigger_timeline_search_async(win, state);
         sync_carved_ui_only(win, &case_dir);
         sync_artifacts_and_graph_ui(win, Some(&case_dir));
+        sync_cross_collisions_ui(win, Some(&case_dir), state.active_scope_group.as_deref());
     } else {
         state.query_runtime = None;
+        state.ingest_queue = None;
+        state.ingest_event_rx = None;
+        state.active_scope_source_id = None;
+        state.active_scope_group = None;
+        state.report_scope = ReportScope::All;
+        state.composite_draft_paths.clear();
+        win.set_ingest_queue_running(false);
+        win.set_ingest_queue_paused(false);
+        win.set_ingest_queue_progress(0.0);
+        win.set_ingest_queue_status(SharedString::from(""));
+        sync_multi_source_ui(win, state);
+        sync_cross_collisions_ui(win, None, None);
         if let Some(fm) = win.get_file_rows().as_any().downcast_ref::<AsyncFileListModel>() {
             fm.attach_page_sender(None);
         }
@@ -2103,10 +2565,14 @@ fn run_relocate_dbr_async(
     if win.get_is_busy() {
         return;
     }
-    let case_dir = {
+    let (case_dir, active_sid) = {
         let st = state_rc.lock().unwrap();
         let Some(meta) = &st.active_case else { return };
-        PathBuf::from(&meta.case_dir)
+        let sid = meta
+            .active_source_id
+            .clone()
+            .unwrap_or_else(|| "src-001".to_string());
+        (PathBuf::from(&meta.case_dir), sid)
     };
     win.set_is_busy(true);
     win.set_progress_value(0.2);
@@ -2117,7 +2583,7 @@ fn run_relocate_dbr_async(
     let weak = win.as_weak();
     let st_bg = state_rc.clone();
     std::thread::spawn(move || {
-        let res = relocate_virtual_dbr(&case_dir, target_sector);
+        let res = relocate_source_virtual_dbr(&case_dir, &active_sid, target_sector);
         let _ = weak.upgrade_in_event_loop(move |w| {
             w.set_is_busy(false);
             if !showing_case(&w, &case_dir) {
@@ -2128,10 +2594,6 @@ fn run_relocate_dbr_async(
                     let count = new_files.len();
                     let mut st = st_bg.lock().unwrap();
                     let Ok(meta) = load_case_meta(&case_dir) else { return };
-                    if meta.active_dbr_sector != Some(target_sector) || !meta.source_image.as_ref()
-                        .is_some_and(|src| showing_source(&w, &case_dir, src)) {
-                        return;
-                    }
                     st.active_case = Some(meta);
                     st.active_volume = Some(new_vol);
                     st.selected_entry = None;
@@ -2191,10 +2653,13 @@ fn open_case_from_dir(
     let meta = load_case_meta(case_dir)?;
     let has_sqlite = case_dir.join("case_index.db").is_file();
     let vol_opt = if has_sqlite {
-        CaseSqliteStore::open_or_create(case_dir)
-            .ok()
-            .and_then(|s| s.load_volume_state().ok().flatten())
-            .map(|(_, _, v)| v)
+        CaseSqliteStore::open_or_create(case_dir).ok().and_then(|s| {
+            meta.active_source_id
+                .as_deref()
+                .and_then(|sid| s.load_source_volume(sid).ok().flatten())
+                .map(|(_, v)| v)
+                .or_else(|| s.load_volume_state().ok().flatten().map(|(_, _, v)| v))
+        })
     } else if let Ok(Some(legacy)) = load_legacy_json_manifest(case_dir) {
         let _ = save_manifest(
             case_dir,
@@ -2209,23 +2674,30 @@ fn open_case_from_dir(
         None
     };
 
-    let cached_dev = meta
-        .source_image
-        .as_ref()
-        .and_then(|s| open_image_device(Path::new(&s.path)).ok());
-
     let mut st = state_rc.lock().unwrap();
+    st.device_pool.clear();
+    let cached_dev = meta
+        .active_source()
+        .or(meta.source_image.as_ref())
+        .and_then(|s| st.device_pool.get_or_open(case_dir, s).ok());
+    st.ingest_queue = None;
+    st.ingest_event_rx = None;
+    st.active_scope_source_id = None;
+    st.active_scope_group = None;
+    st.report_scope = ReportScope::All;
+    st.composite_draft_paths.clear();
     st.active_case = Some(meta.clone());
     st.active_device = cached_dev;
     st.selected_entry = None;
     st.preview_offset = 0;
     st.verify_report_chain = false;
+    let has_any_source = !meta.sources.is_empty() || meta.source_image.is_some();
     if let Some(vol) = vol_opt {
         let has_anomaly = vol.has_boot_anomaly;
         st.active_volume = Some(vol);
         apply_loaded_case_ui(win, state_rc, &mut st);
         if jump_to_default_stage {
-            if meta.source_image.is_some() {
+            if has_any_source {
                 win.set_active_stage(if has_anomaly { 1 } else { 2 });
             } else {
                 win.set_active_stage(0);
@@ -2235,11 +2707,11 @@ fn open_case_from_dir(
         st.active_volume = None;
         apply_loaded_case_ui(win, state_rc, &mut st);
         if jump_to_default_stage {
-            win.set_active_stage(0);
+            win.set_active_stage(if !meta.sources.is_empty() { 2 } else { 0 });
         }
     }
     let should_max = jump_to_default_stage
-        && meta.source_image.is_some()
+        && has_any_source
         && should_auto_maximize_workspace(&mut st);
     drop(st);
     if should_max {
@@ -5089,6 +5561,16 @@ fn main() -> Result<(), slint::PlatformError> {
         active_case: None,
         active_volume: None,
         active_device: None,
+        device_pool: Arc::new(DevicePool::default()),
+        ingest_queue: None,
+        ingest_event_rx: None,
+        scope_choices: vec![(None, None)],
+        active_scope_source_id: None,
+        active_scope_group: None,
+        struct_source_ids: Vec::new(),
+        report_scope_choices: vec![ReportScope::All],
+        report_scope: ReportScope::All,
+        composite_draft_paths: Vec::new(),
         selected_entry: None,
         preview_offset: 0,
         verify_report_chain: false,
@@ -5770,23 +6252,34 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 浏览选择只读镜像文件
+    // 浏览选择只读镜像或多种取证证据（支持单选或多选）
     {
         let weak = win.as_weak();
         let st_rc = state.clone();
         win.on_pick_evidence_clicked(move || {
             let Some(w) = weak.upgrade() else { return };
             let picked = rfd::FileDialog::new()
-                .set_title("选择只读原始磁盘镜像")
+                .set_title("选择只读原始证据文件（支持单选或多选）")
                 .add_filter(
-                    "取证镜像文件",
-                    &["dd", "raw", "img", "vhd", "vhdx", "e01", "E01", "ex01", "bin"],
+                    "数字取证证据",
+                    &["dd", "raw", "img", "vhd", "vhdx", "e01", "E01", "ex01", "bin", "zip", "lime", "dmp", "apk", "tar", "gz"],
                 )
                 .add_filter("所有文件", &["*"])
-                .pick_file();
-            if let Some(path) = picked {
-                run_load_evidence_async(&w, st_rc.clone(), path);
+                .pick_files();
+            let Some(paths) = picked else { return };
+            if paths.len() == 1 {
+                let p = &paths[0];
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(ext.as_str(), "zip" | "lime" | "dmp" | "apk" | "tar" | "gz") {
+                    run_load_evidence_async(&w, st_rc.clone(), p.clone());
+                    return;
+                }
             }
+            register_and_enqueue_picked_files(&w, &st_rc, paths, false);
         });
     }
 
@@ -6567,6 +7060,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 offset_rem,
                 start_offset: 0,
                 max_hits: 500,
+                max_scan_bytes: None,
+                context_bytes: None,
             };
             let weak_bg = w.as_weak();
             let st_bg = st_rc.clone();
@@ -6720,17 +7215,18 @@ fn main() -> Result<(), slint::PlatformError> {
                         if rt.current_file_search_gen() != my_gen {
                             return;
                         }
-                        let multi_partition = w
+                        let (multi_partition, multi_source) = w
                             .get_file_rows()
                             .as_any()
                             .downcast_ref::<AsyncFileListModel>()
-                            .map(|m| m.is_multi_partition())
-                            .unwrap_or(false);
+                            .map(|m| (m.is_multi_partition(), m.is_multi_source()))
+                            .unwrap_or((false, false));
                         let filter = build_file_query_filter(&w, &st);
                         rt.submit_file_search(
                             my_gen,
                             filter,
                             multi_partition,
+                            multi_source,
                             st.tz_override_secs,
                             true,
                         );
@@ -6757,16 +7253,63 @@ fn main() -> Result<(), slint::PlatformError> {
             w.set_selected_dir_filter(node.dir_filter.clone());
             w.set_dir_index(0);
             let scope = match node.node_kind {
-                1 => node.label.to_string(),
-                2 => format!("P{} · {}", node.partition_filter.max(1), node.dir_filter),
+                -2 => format!("分组 · {}", node.group_filter),
+                -1 => format!("检材 · {}", node.source_filter),
+                1 => {
+                    if node.source_filter.is_empty() {
+                        node.label.to_string()
+                    } else {
+                        format!("{} · {}", node.source_filter, node.label)
+                    }
+                }
+                2 => {
+                    if node.source_filter.is_empty() {
+                        format!("P{} · {}", node.partition_filter.max(1), node.dir_filter)
+                    } else {
+                        format!(
+                            "{} P{} · {}",
+                            node.source_filter,
+                            node.partition_filter.max(1),
+                            node.dir_filter
+                        )
+                    }
+                }
                 _ => String::new(),
             };
             w.set_active_scope_label(SharedString::from(scope));
-            if node.has_children && !node.is_expanded {
+            {
                 let mut st = st_rc.lock().unwrap();
-                st.expanded_tree_keys
-                    .insert((node.partition_filter, node.dir_filter.to_string()));
-                sync_dir_tree_ui_from_state(&w, &st);
+                match node.node_kind {
+                    0 => {
+                        st.active_scope_source_id = None;
+                        st.active_scope_group = None;
+                    }
+                    -2 => {
+                        st.active_scope_source_id = None;
+                        st.active_scope_group = (!node.group_filter.is_empty())
+                            .then(|| node.group_filter.to_string());
+                    }
+                    _ => {
+                        st.active_scope_source_id = (!node.source_filter.is_empty())
+                            .then(|| node.source_filter.to_string());
+                        st.active_scope_group = if st.active_scope_source_id.is_none()
+                            && !node.group_filter.is_empty()
+                        {
+                            Some(node.group_filter.to_string())
+                        } else {
+                            None
+                        };
+                    }
+                }
+                if let Some(pos) = st.scope_choices.iter().position(|(sid, grp)| {
+                    *sid == st.active_scope_source_id && *grp == st.active_scope_group
+                }) {
+                    w.set_scope_index(pos as i32);
+                }
+                if node.has_children && !node.is_expanded {
+                    st.expanded_tree_keys.insert(tree_node_expand_key(&node));
+                    sync_dir_tree_ui_from_state(&w, &st);
+                }
             }
             w.invoke_file_filter_changed();
         });
@@ -6786,7 +7329,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if !node.has_children {
                 return;
             }
-            let key = (node.partition_filter, node.dir_filter.to_string());
+            let key = tree_node_expand_key(&node);
             let mut st = st_rc.lock().unwrap();
             if st.expanded_tree_keys.contains(&key) {
                 st.expanded_tree_keys.remove(&key);
@@ -6799,13 +7342,20 @@ fn main() -> Result<(), slint::PlatformError> {
 
     {
         let weak = win.as_weak();
+        let st_rc = state.clone();
         win.on_clear_scope_clicked(move || {
             let Some(w) = weak.upgrade() else { return };
             w.set_selected_tree_index(0);
             w.set_selected_partition_filter(-1);
             w.set_selected_dir_filter(SharedString::from(""));
             w.set_dir_index(0);
+            w.set_scope_index(0);
             w.set_active_scope_label(SharedString::from(""));
+            {
+                let mut st = st_rc.lock().unwrap();
+                st.active_scope_source_id = None;
+                st.active_scope_group = None;
+            }
             w.invoke_file_filter_changed();
         });
     }
@@ -7285,6 +7835,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ReportRenderOptions {
                     concise_only,
                     backfill_pending_hashes: true,
+                    scope: st.report_scope.clone(),
                 },
             ) {
                 Ok(md) => md,
@@ -7596,6 +8147,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let draft = NewFindingDraft {
                 case_id: meta.case_id.clone(),
+                source_id: entry.source_id.clone(),
                 title: format!("人工固定证据：{}", entry.name),
                 category: FindingCategory::EvidenceFile,
                 evidence_anchor: entry.path.clone(),
@@ -9262,6 +9814,588 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // 多检材证据池、目录发现、阵列组建、后台队列调度、跨源碰撞、作用域切换与报告范围切换回调
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_add_single_source_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let picked = rfd::FileDialog::new()
+                .set_title("添加证据源（支持多选：磁盘镜像 / ZIP归档 / 内存转储 / 独立安装包）")
+                .add_filter(
+                    "数字取证证据",
+                    &["dd", "raw", "img", "vhd", "vhdx", "e01", "E01", "ex01", "bin", "zip", "lime", "dmp", "apk", "tar", "gz"],
+                )
+                .add_filter("所有文件", &["*"])
+                .pick_files();
+            let Some(paths) = picked else { return };
+            register_and_enqueue_picked_files(&w, &st_rc, paths, true);
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_import_folder_sources_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let picked = rfd::FileDialog::new()
+                .set_title("选择包含多个嫌疑人/服务器证据目录的根文件夹")
+                .pick_folder();
+            let Some(root_dir) = picked else { return };
+            let cands = match discover_directory_sources(&root_dir) {
+                Ok(c) => c,
+                Err(e) => {
+                    show_toast(&w, &e, true);
+                    return;
+                }
+            };
+            if cands.is_empty() {
+                show_toast(&w, "该目录下未发现可识别的取证证据文件", true);
+                return;
+            }
+            let mut st = st_rc.lock().unwrap();
+            let Some(case_dir) = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)) else {
+                return;
+            };
+            match register_sources_batch(&case_dir, &cands) {
+                Ok((meta, added)) => {
+                    let count = added.len();
+                    let jobs: Vec<(String, SourceIngestOptions)> = added
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.source_id.clone(),
+                                SourceIngestOptions {
+                                    tier: IngestTier::L2Artifacts,
+                                    run_rules: true,
+                                    run_carver: false,
+                                    compute_sha256: false,
+                                },
+                            )
+                        })
+                        .collect();
+                    st.active_case = Some(meta);
+                    ensure_case_ingest_queue(&mut st, &case_dir);
+                    if let Some(ref q) = st.ingest_queue {
+                        q.enqueue_batch(jobs);
+                    }
+                    w.set_case_state(2);
+                    w.set_ingest_queue_running(count > 0);
+                    w.set_ingest_queue_paused(false);
+                    w.set_ingest_queue_status(SharedString::from(format!("批量入库排队中：共 {count} 个检材")));
+                    sync_multi_source_ui(&w, &mut st);
+                    show_toast(&w, &format!("已登记 {count} 个检材并启动队列解析"), false);
+                }
+                Err(e) => show_toast(&w, &e, true),
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_pick_composite_members_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let picked = rfd::FileDialog::new()
+                .set_title("按磁盘顺序多选组成 JBOD / RAID 阵列的磁盘镜像")
+                .add_filter("磁盘镜像", &["dd", "raw", "img", "bin", "001", "e01", "E01"])
+                .add_filter("所有文件", &["*"])
+                .pick_files();
+            let Some(paths) = picked else { return };
+            let mut st = st_rc.lock().unwrap();
+            let summary = format!("{} 个成员盘: {}", paths.len(), paths.iter().filter_map(|p| p.file_name()?.to_str()).collect::<Vec<_>>().join(" + "));
+            st.composite_draft_paths = paths;
+            w.set_composite_members_summary(SharedString::from(summary));
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_create_composite_source_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let layout = match w.get_composite_layout_index() {
+                1 => CompositeLayout::Raid0,
+                2 => CompositeLayout::Raid5LeftSymmetric,
+                _ => CompositeLayout::Jbod,
+            };
+            let stripe_kb = w.get_composite_stripe_kb().trim().parse::<u64>().unwrap_or(64).max(1);
+            let group_name = w.get_composite_group_name().trim().to_string();
+            let mut st = st_rc.lock().unwrap();
+            if st.composite_draft_paths.len() < 2 {
+                show_toast(&w, "请先选择至少 2 个成员磁盘镜像", true);
+                return;
+            }
+            let Some(case_dir) = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)) else {
+                return;
+            };
+            let member_paths: Vec<String> = st
+                .composite_draft_paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let cfg = CompositeDiskConfig {
+                layout,
+                stripe_size_bytes: stripe_kb * 1024,
+                data_offset_bytes: 0,
+                member_paths,
+                member_source_ids: Vec::new(),
+            };
+            let display = format!("{}-阵列({}盘)", layout.display_label(), cfg.member_paths.len());
+            match register_composite_source(
+                &case_dir,
+                &display,
+                (!group_name.is_empty()).then_some(group_name.as_str()),
+                cfg,
+            ) {
+                Ok((meta, src)) => {
+                    let sid = src.source_id.clone();
+                    st.composite_draft_paths.clear();
+                    st.active_case = Some(meta);
+                    w.set_composite_members_summary(SharedString::from(""));
+                    w.set_show_composite_panel(false);
+                    ensure_case_ingest_queue(&mut st, &case_dir);
+                    if let Some(ref q) = st.ingest_queue {
+                        q.enqueue(
+                            sid.clone(),
+                            SourceIngestOptions {
+                                tier: IngestTier::L2Artifacts,
+                                run_rules: true,
+                                run_carver: false,
+                                compute_sha256: false,
+                            },
+                        );
+                    }
+                    w.set_ingest_queue_running(true);
+                    sync_multi_source_ui(&w, &mut st);
+                    show_toast(&w, &format!("已组建逻辑阵列源 {sid} 并加入入库队列"), false);
+                }
+                Err(e) => show_toast(&w, &e, true),
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_start_batch_ingest_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let mut st = st_rc.lock().unwrap();
+            let Some(meta) = st.active_case.clone() else { return };
+            let case_dir = PathBuf::from(&meta.case_dir);
+            let pending: Vec<(String, SourceIngestOptions)> = meta
+                .sources
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.parse_status,
+                        SourceParseStatus::Registered | SourceParseStatus::Queued | SourceParseStatus::Error
+                    )
+                })
+                .map(|s| {
+                    (
+                        s.source_id.clone(),
+                        SourceIngestOptions {
+                            tier: IngestTier::L2Artifacts,
+                            run_rules: true,
+                            run_carver: false,
+                            compute_sha256: false,
+                        },
+                    )
+                })
+                .collect();
+            let target_jobs = if pending.is_empty() {
+                meta.sources
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.source_id.clone(),
+                            SourceIngestOptions {
+                                tier: IngestTier::L3DeepFull,
+                                run_rules: true,
+                                run_carver: true,
+                                compute_sha256: false,
+                            },
+                        )
+                    })
+                    .collect()
+            } else {
+                pending
+            };
+            if target_jobs.is_empty() {
+                return;
+            }
+            let n = target_jobs.len();
+            ensure_case_ingest_queue(&mut st, &case_dir);
+            if let Some(ref q) = st.ingest_queue {
+                q.enqueue_batch(target_jobs);
+            }
+            w.set_ingest_queue_running(true);
+            w.set_ingest_queue_paused(false);
+            w.set_ingest_queue_status(SharedString::from(format!("已启动批量队列 ({n} 个检材)")));
+            show_toast(&w, &format!("已提交 {n} 个检材入库"), false);
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_toggle_pause_ingest_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let st = st_rc.lock().unwrap();
+            if let Some(ref q) = st.ingest_queue {
+                let paused = w.get_ingest_queue_paused();
+                if paused {
+                    q.resume();
+                    w.set_ingest_queue_paused(false);
+                } else {
+                    q.pause();
+                    w.set_ingest_queue_paused(true);
+                }
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_cancel_ingest_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let st = st_rc.lock().unwrap();
+            if let Some(ref q) = st.ingest_queue {
+                q.cancel_all();
+                w.set_ingest_queue_status(SharedString::from("正在取消剩余入库任务..."));
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        let switch_active = move |sid: String, stay_on_struct: bool| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut st = st_rc.lock().unwrap();
+            let Some(mut meta) = st.active_case.clone() else { return };
+            if meta.set_active_source(&sid).is_err() {
+                return;
+            }
+            let case_dir = PathBuf::from(&meta.case_dir);
+            let _ = save_case_meta(&case_dir, &meta);
+            let src_opt = meta.active_source().cloned();
+            let cached_dev = src_opt
+                .as_ref()
+                .and_then(|s| st.device_pool.get_or_open(&case_dir, s).ok());
+            let vol_opt = CaseSqliteStore::open_or_create(&case_dir)
+                .ok()
+                .and_then(|s| s.load_source_volume(&sid).ok().flatten())
+                .map(|(_, v)| v);
+            st.active_case = Some(meta.clone());
+            st.active_device = cached_dev;
+            st.active_volume = vol_opt.clone();
+            st.workbench_sector = 0;
+            if let Some(src) = src_opt.as_ref() {
+                let fname = Path::new(&src.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&src.path);
+                let prefix: String = src.initial_sha256.chars().take(16).collect();
+                w.set_source_filename(SharedString::from(fname));
+                w.set_source_path(SharedString::from(&src.path));
+                w.set_source_format_size(SharedString::from(format!(
+                    "{} ({}) · {} ({} B)",
+                    src.container_format,
+                    src.kind.display_label(),
+                    format_human_bytes(src.total_bytes),
+                    src.total_bytes
+                )));
+                w.set_source_sha256(SharedString::from(&src.initial_sha256));
+                w.set_source_md5(SharedString::from(&src.initial_md5));
+                w.set_sha256_prefix(SharedString::from(prefix));
+                sync_verification_ui(&w, src);
+            }
+            if let Some(vol) = vol_opt {
+                sync_struct_ui(&w, &vol);
+                refresh_sector_workbench_ui(&w, &mut st);
+            }
+            sync_multi_source_ui(&w, &mut st);
+            if stay_on_struct {
+                w.set_active_stage(1);
+            }
+            show_toast(&w, &format!("已切换当前检材为 {sid}"), false);
+        };
+        let sw1 = switch_active.clone();
+        win.on_select_source_clicked(move |sid| {
+            sw1(sid.to_string(), false);
+        });
+        let st_rc2 = state.clone();
+        let weak2 = win.as_weak();
+        win.on_struct_source_changed(move |idx| {
+            let sid_opt = {
+                let st = st_rc2.lock().unwrap();
+                st.struct_source_ids.get(idx.max(0) as usize).cloned()
+            };
+            if let Some(sid) = sid_opt {
+                switch_active(sid, true);
+            } else if let Some(w) = weak2.upgrade() {
+                show_toast(&w, "未找到所选磁盘检材", true);
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_calibrate_source_tz_clicked(move |sid, tz_idx| {
+            let Some(w) = weak.upgrade() else { return };
+            let offset_secs = tz_index_to_offset_secs(tz_idx);
+            let mut st = st_rc.lock().unwrap();
+            let Some(case_dir) = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)) else {
+                return;
+            };
+            match set_source_timezone(&case_dir, sid.as_str(), Some(offset_secs)) {
+                Ok(meta) => {
+                    st.active_case = Some(meta);
+                    sync_multi_source_ui(&w, &mut st);
+                    sync_filter_badges_and_dropdowns(&w, Some(&case_dir), false, &mut st);
+                    restart_case_query_runtime(&w, &st_rc, &mut st, &case_dir);
+                    dispatch_file_search_async(&w, &st, false);
+                    trigger_timeline_search_async(&w, &st);
+                    sync_audit_count_and_report_ui(&w, &st);
+                    show_toast(&w, &format!("已校准检材 {} 时区偏移", sid.as_str()), false);
+                }
+                Err(e) => show_toast(&w, &e, true),
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_remove_source_clicked(move |sid| {
+            let Some(w) = weak.upgrade() else { return };
+            let sid_str = sid.to_string();
+            let mut st = st_rc.lock().unwrap();
+            let Some(case_dir) = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)) else {
+                return;
+            };
+            if let Some(ref q) = st.ingest_queue {
+                q.cancel_source(&sid_str);
+            }
+            if st
+                .active_case
+                .as_ref()
+                .is_some_and(|m| m.find_source(&sid_str).is_some())
+            {
+                st.device_pool.invalidate_source(&sid_str);
+            }
+            match remove_source(&case_dir, &sid_str) {
+                Ok(meta) => {
+                    st.active_case = Some(meta.clone());
+                    let new_active = meta.active_source().cloned();
+                    st.active_device = new_active
+                        .as_ref()
+                        .and_then(|s| st.device_pool.get_or_open(&case_dir, s).ok());
+                    st.active_volume = new_active.as_ref().and_then(|s| {
+                        CaseSqliteStore::open_or_create(&case_dir)
+                            .ok()
+                            .and_then(|db| db.load_source_volume(&s.source_id).ok().flatten())
+                            .map(|(_, v)| v)
+                    });
+                    apply_loaded_case_ui(&w, &st_rc, &mut st);
+                    show_toast(&w, &format!("已从案件移除检材 {sid_str}"), false);
+                }
+                Err(e) => show_toast(&w, &e, true),
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_scope_changed(move |idx| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut st = st_rc.lock().unwrap();
+            let (sid_opt, grp_opt) = st
+                .scope_choices
+                .get(idx.max(0) as usize)
+                .cloned()
+                .unwrap_or((None, None));
+            st.active_scope_source_id = sid_opt.clone();
+            st.active_scope_group = grp_opt.clone();
+            w.set_selected_partition_filter(-1);
+            w.set_selected_dir_filter(SharedString::from(""));
+            w.set_dir_index(0);
+            let lbl = match (sid_opt.as_deref(), grp_opt.as_deref()) {
+                (Some(s), _) => format!("检材 · {s}"),
+                (None, Some(g)) => format!("分组 · {g}"),
+                (None, None) => String::new(),
+            };
+            w.set_active_scope_label(SharedString::from(lbl));
+            let cdir = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir));
+            sync_filter_badges_and_dropdowns(&w, cdir.as_deref(), true, &mut st);
+            dispatch_file_search_async(&w, &st, true);
+            trigger_timeline_search_async(&w, &st);
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_refresh_collisions_clicked(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let st = st_rc.lock().unwrap();
+            let cdir = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir));
+            sync_cross_collisions_ui(&w, cdir.as_deref(), st.active_scope_group.as_deref());
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_jump_collision_file(move |fid| {
+            let Some(w) = weak.upgrade() else { return };
+            if fid <= 0 {
+                return;
+            }
+            w.set_files_subview(0);
+            w.set_show_detail_pane(true);
+            w.set_selected_file_id(fid);
+            let enc = current_file_encoding(&w);
+            let st = st_rc.lock().unwrap();
+            if let Some(rt) = st.query_runtime.as_ref() {
+                rt.request_file_detail(fid as usize, st.active_device.clone(), enc);
+            }
+        });
+    }
+
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        win.on_report_scope_changed(move |idx| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut st = st_rc.lock().unwrap();
+            if let Some(scope) = st.report_scope_choices.get(idx.max(0) as usize).cloned() {
+                st.report_scope = scope;
+                sync_audit_count_and_report_ui(&w, &st);
+            }
+        });
+    }
+
+    let ingest_poll_timer = Timer::default();
+    {
+        let weak = win.as_weak();
+        let st_rc = state.clone();
+        ingest_poll_timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+            let Some(w) = weak.upgrade() else { return };
+            let mut events = Vec::new();
+            let snap_opt;
+            let case_dir_opt;
+            {
+                let st = st_rc.lock().unwrap();
+                case_dir_opt = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir));
+                if let Some(ref rx) = st.ingest_event_rx {
+                    while let Ok(ev) = rx.try_recv() {
+                        events.push(ev);
+                    }
+                }
+                snap_opt = st.ingest_queue.as_ref().map(|q| q.snapshot());
+            }
+            if events.is_empty() {
+                return;
+            }
+            let mut needs_source_refresh = false;
+            let mut queue_drained = false;
+            for ev in events {
+                match ev {
+                    IngestQueueEvent::Started { source_id, tier } => {
+                        w.set_ingest_queue_running(true);
+                        w.set_ingest_queue_progress(0.05);
+                        w.set_ingest_queue_status(SharedString::from(format!(
+                            "正在解析 {source_id} ({})...",
+                            tier.as_str()
+                        )));
+                        needs_source_refresh = true;
+                    }
+                    IngestQueueEvent::Progress { source_id, pct, stage } => {
+                        w.set_ingest_queue_running(true);
+                        w.set_ingest_queue_progress((pct as f32) / 100.0);
+                        w.set_ingest_queue_status(SharedString::from(format!("{source_id}: {stage}")));
+                    }
+                    IngestQueueEvent::Completed { source_id, summary } => {
+                        w.set_ingest_queue_progress(1.0);
+                        w.set_ingest_queue_status(SharedString::from(format!(
+                            "{source_id} 完成：{} 文件 / {} IOC",
+                            summary.file_count, summary.ioc_count
+                        )));
+                        needs_source_refresh = true;
+                    }
+                    IngestQueueEvent::Failed { source_id, error } => {
+                        w.set_ingest_queue_status(SharedString::from(format!("{source_id} 失败：{error}")));
+                        needs_source_refresh = true;
+                    }
+                    IngestQueueEvent::Cancelled { source_id } => {
+                        w.set_ingest_queue_status(SharedString::from(format!("{source_id} 已取消")));
+                        needs_source_refresh = true;
+                    }
+                    IngestQueueEvent::QueueDrained => {
+                        queue_drained = true;
+                        needs_source_refresh = true;
+                    }
+                }
+            }
+            if let Some(snap) = snap_opt {
+                let busy = snap.active_source_id.is_some() || !snap.queued_source_ids.is_empty();
+                w.set_ingest_queue_running(busy);
+                w.set_ingest_queue_paused(snap.paused);
+            } else if queue_drained {
+                w.set_ingest_queue_running(false);
+            }
+            if needs_source_refresh {
+                if let Some(cdir) = case_dir_opt {
+                    if let Ok(fresh_meta) = load_case_meta(&cdir) {
+                        let mut st = st_rc.lock().unwrap();
+                        if st
+                            .active_case
+                            .as_ref()
+                            .is_some_and(|m| m.case_dir == fresh_meta.case_dir)
+                        {
+                            st.active_case = Some(fresh_meta.clone());
+                            if st.active_volume.is_none() {
+                                if let Some(sid) = fresh_meta.active_source_id.as_deref() {
+                                    st.active_volume = CaseSqliteStore::open_or_create(&cdir)
+                                        .ok()
+                                        .and_then(|db| db.load_source_volume(sid).ok().flatten())
+                                        .map(|(_, v)| v);
+                                    if let Some(vol) = st.active_volume.clone() {
+                                        sync_struct_ui(&w, &vol);
+                                    }
+                                }
+                            }
+                            sync_multi_source_ui(&w, &mut st);
+                            sync_filter_badges_and_dropdowns(&w, Some(&cdir), false, &mut st);
+                            if queue_drained {
+                                restart_case_query_runtime(&w, &st_rc, &mut st, &cdir);
+                                dispatch_file_search_async(&w, &st, false);
+                                if let Some(rt) = st.query_runtime.as_ref() {
+                                    rt.request_timeline_bursts();
+                                }
+                                trigger_timeline_search_async(&w, &st);
+                                sync_cross_collisions_ui(
+                                    &w,
+                                    Some(&cdir),
+                                    st.active_scope_group.as_deref(),
+                                );
+                                sync_audit_count_and_report_ui(&w, &st);
+                                w.set_ingest_queue_running(false);
+                                w.set_ingest_queue_status(SharedString::from("多检材队列入库已完成"));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     let run_res = if smoke_check {
         let timer = Timer::default();
         let weak = win.as_weak();
@@ -9337,6 +10471,16 @@ mod tests {
             active_case: Some(meta),
             active_volume: None,
             active_device: None,
+            device_pool: Arc::new(DevicePool::default()),
+            ingest_queue: None,
+            ingest_event_rx: None,
+            scope_choices: vec![(None, None)],
+            active_scope_source_id: None,
+            active_scope_group: None,
+            struct_source_ids: Vec::new(),
+            report_scope_choices: vec![ReportScope::All],
+            report_scope: ReportScope::All,
+            composite_draft_paths: Vec::new(),
             selected_entry: None,
             preview_offset: 0,
             verify_report_chain: true,
@@ -9508,6 +10652,9 @@ mod tests {
     fn collapsible_dir_tree_handles_virtual_ancestors_and_expansion() {
         let raw = vec![
             sea_tool::DirTreeEntry {
+                source_id: "src-001".to_string(),
+                source_name: "disk".to_string(),
+                group_name: "默认".to_string(),
                 partition_index: 2,
                 fs_kind: "NTFS".to_string(),
                 part_start_sector: 2048,
@@ -9516,6 +10663,9 @@ mod tests {
                 anomaly_count: 0,
             },
             sea_tool::DirTreeEntry {
+                source_id: "src-001".to_string(),
+                source_name: "disk".to_string(),
+                group_name: "默认".to_string(),
                 partition_index: 2,
                 fs_kind: "NTFS".to_string(),
                 part_start_sector: 2048,
@@ -9524,6 +10674,9 @@ mod tests {
                 anomaly_count: 1,
             },
             sea_tool::DirTreeEntry {
+                source_id: "src-001".to_string(),
+                source_name: "disk".to_string(),
+                group_name: "默认".to_string(),
                 partition_index: 2,
                 fs_kind: "NTFS".to_string(),
                 part_start_sector: 2048,
@@ -9669,6 +10822,16 @@ mod tests {
                 active_case: None,
                 active_volume: None,
                 active_device: None,
+                device_pool: Arc::new(DevicePool::default()),
+                ingest_queue: None,
+                ingest_event_rx: None,
+                scope_choices: vec![(None, None)],
+                active_scope_source_id: None,
+                active_scope_group: None,
+                struct_source_ids: Vec::new(),
+                report_scope_choices: vec![ReportScope::All],
+                report_scope: ReportScope::All,
+                composite_draft_paths: Vec::new(),
                 query_runtime: None,
                 selected_entry: None,
                 preview_offset: 0,
