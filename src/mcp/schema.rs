@@ -291,7 +291,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_list_cases",
             "title": "List Isolated Forensic Cases",
-            "description": "Paginated listing of forensic cases inside the configured read-only workspace. Use this first to discover valid case_id values.",
+            "description": "Read-only listing of forensic cases in the configured workspace. Use this first to discover valid case_id values. An empty result includes the next step for case setup or adjusting filters.",
             "annotations": tool_annotations(true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -465,6 +465,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "properties": {
                     "case_id": { "type": "string" },
                     "total_matching": { "type": "integer", "minimum": 0 },
+                    "warning": { "type": "string", "description": "Present when sources in the query scope have incomplete index coverage." },
                     "counts": { "type": "object" },
                     "items": {
                         "type": "array",

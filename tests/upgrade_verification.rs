@@ -947,6 +947,9 @@ fn build_minimal_fat16_image(file_payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn partitions_keep_annotations_and_failed_rebuild_keeps_last_snapshot() {
+    let _shared = GLOBAL_RESOURCE_MEASUREMENT_GATE
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     use sea_tool::case_store::{load_case_meta, unload_source, update_source_meta};
     let temp = TempDir::new().unwrap();
     let mut disk = build_minimal_fat16_image(b"AAAA");

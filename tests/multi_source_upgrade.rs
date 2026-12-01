@@ -3191,3 +3191,80 @@ fn derived_child_mount_and_embedded_ro_filesystems_e2e() {
         assert_eq!(fs::read(exp_path).unwrap(), full_payload, "{label} export mismatch");
     }
 }
+
+#[test]
+fn source_registration_and_snapshot_publication_share_the_case_lock() {
+    use sea_tool::ingest_queue::ingest_source_tiered;
+
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("cases");
+    fs::create_dir(&workspace).unwrap();
+    let meta = create_case(&workspace, "concurrent", "tester").unwrap();
+    let case_dir = PathBuf::from(&meta.case_dir);
+    let first = tmp.path().join("first.zip");
+    let second = tmp.path().join("second.zip");
+    fs::write(&first, build_zip_bytes(&[("sample.txt", b"sample")])).unwrap();
+    fs::write(&second, build_zip_bytes(&[("other.txt", b"other")])).unwrap();
+    let (_, source) = register_source(&case_dir, &first, None, None, None, None).unwrap();
+    let (at_publish_tx, at_publish_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let directory = case_dir.clone();
+    let worker = std::thread::spawn(move || {
+        let opts = SourceIngestOptions {
+            tier: IngestTier::L1FastStructure,
+            compute_sha256: false,
+            ..Default::default()
+        };
+        ingest_source_tiered(&directory, &source.source_id, opts, None, None, |event| {
+            if matches!(event, IngestQueueEvent::Progress { pct: 92, .. }) {
+                at_publish_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            }
+        })
+    });
+
+    at_publish_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let db = rusqlite::Connection::open(case_dir.join("case_index.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    continue_tx.send(()).unwrap();
+
+    // While the publisher waits for SQLite, another registrar must wait at the case lock.
+    let file = fs::OpenOptions::new().read(true).write(true)
+        .open(case_dir.join("case_meta.lock")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut blocked_since = None;
+    let mut coordinated = false;
+    while Instant::now() < deadline {
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock().unwrap();
+                blocked_since = None;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if blocked_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(40) {
+                    coordinated = true;
+                    break;
+                }
+            }
+            Err(err) => panic!("unexpected lock error: {err}"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let directory = case_dir.clone();
+    let registrar = std::thread::spawn(move || {
+        register_source(&directory, &second, None, None, None, None)
+    });
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(worker.join().unwrap().unwrap().parse_status, SourceParseStatus::ReadyL1);
+    let (_, registered) = registrar.join().unwrap().unwrap();
+    assert!(coordinated, "publisher bypassed the case metadata lock while waiting for SQLite");
+    let published = load_case_meta(&case_dir).unwrap();
+    let mirror: sea_tool::case_store::CaseMeta = serde_json::from_slice(
+        &fs::read(case_dir.join("case_meta.json")).unwrap()
+    ).unwrap();
+    for meta in [published, mirror] {
+        assert_eq!(meta.sources.len(), 2);
+        assert!(meta.find_source(&registered.source_id).is_some());
+        assert_eq!(meta.sources[0].parse_status, SourceParseStatus::ReadyL1);
+    }
+}

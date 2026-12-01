@@ -165,22 +165,16 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 
 fn mark_source_status(
     case_dir: &Path,
-    store: &CaseSqliteStore,
     source_id: &str,
     status: SourceParseStatus,
     tier: IngestTier,
     err_opt: Option<String>,
-) {
-    let _ = update_case_source_entry(case_dir, source_id, |s| {
+) -> Result<(), String> {
+    update_case_source_entry(case_dir, source_id, |s| {
         s.parse_status = status;
         s.parse_tier = tier;
-        s.parse_error = err_opt.clone();
-    });
-    if let Ok(meta) = load_case_meta(case_dir) {
-        if let Some(src) = meta.find_source(source_id) {
-            let _ = store.upsert_evidence_source(src, None);
-        }
-    }
+        s.parse_error = err_opt;
+    }).map(|_| ())
 }
 
 fn acquire_case_ingest_lock(case_dir: &Path) -> Arc<Mutex<()>> {
@@ -231,16 +225,7 @@ where
             &source.path,
             AuditStatus::Blocked,
         );
-        if let Ok(store) = CaseSqliteStore::open_or_create(case_dir) {
-            mark_source_status(
-                case_dir,
-                &store,
-                source_id,
-                SourceParseStatus::Error,
-                opts.tier,
-                Some(err.clone()),
-            );
-        }
+        let _ = mark_source_status(case_dir, source_id, SourceParseStatus::Error, opts.tier, Some(err.clone()));
         on_event(IngestQueueEvent::Failed {
             source_id: source_id.to_string(),
             error: err.clone(),
@@ -256,14 +241,7 @@ where
     };
 
     let store = CaseSqliteStore::open_or_create(case_dir)?;
-    mark_source_status(
-        case_dir,
-        &store,
-        source_id,
-        parsing_status,
-        opts.tier,
-        None,
-    );
+    mark_source_status(case_dir, source_id, parsing_status, opts.tier, None)?;
     on_event(IngestQueueEvent::Started {
         source_id: source_id.to_string(),
         tier: opts.tier,
@@ -311,9 +289,8 @@ where
 
     if let Err(ref err_msg) = res {
         if is_cancelled(cancel) {
-            mark_source_status(
+            let _ = mark_source_status(
                 case_dir,
-                &store,
                 source_id,
                 SourceParseStatus::Registered,
                 source.parse_tier,
@@ -323,9 +300,8 @@ where
                 source_id: source_id.to_string(),
             });
         } else {
-            mark_source_status(
+            let _ = mark_source_status(
                 case_dir,
-                &store,
                 source_id,
                 SourceParseStatus::Error,
                 opts.tier,
@@ -845,8 +821,10 @@ fn run_ingest_inner(
     let host_artifact_count = host_artifacts.len();
 
     let dbr_val = active_dbr_opt.unwrap_or(volume.active_dbr_sector);
-    let pre_meta = {
-        let _guard = lock_case(case_dir)?;
+    // All metadata writers take the case lock before opening a write transaction.
+    // Keep the snapshot and its JSON mirror in the same publication order.
+    let publication_guard = lock_case(case_dir)?;
+    let mut published_meta = {
         let mut latest = load_case_meta(case_dir)?;
         let eff_fmt = if volume.container.format_name.trim().is_empty() {
             source.container_format.clone()
@@ -889,52 +867,25 @@ fn run_ingest_inner(
         &mut carved,
         &mut timeline,
         &mut host_artifacts,
-        &pre_meta,
+        &published_meta,
     )?;
 
-    if let Ok(counts_map) = store.source_entry_counts() {
-        if let Some(&(db_files, db_iocs)) = counts_map.get(source_id) {
-            ioc_count = ioc_count.max(db_iocs);
-            let _ = db_files;
+    if ioc_count == 0 {
+        // The index can synthesize IOC rows from file clues when no explicit hits were supplied.
+        if let Ok((_, count, _, _, _)) = store.source_artifact_counts(source_id) {
+            if count > 0 {
+                ioc_count = count;
+                if let Some(s) = published_meta.find_source_mut(source_id) {
+                    s.ioc_count = count;
+                    store.upsert_evidence_source(s, None)?;
+                }
+                published_meta.normalize_sources();
+                store.save_published_meta(&published_meta)?;
+            }
         }
     }
-    let updated_meta = {
-        let _guard = lock_case(case_dir)?;
-        let mut latest = load_case_meta(case_dir)?;
-        if let Some(s) = latest.find_source_mut(source_id) {
-            s.container_format = pre_meta
-                .find_source(source_id)
-                .map(|p| p.container_format.clone())
-                .unwrap_or_else(|| s.container_format.clone());
-            s.total_bytes = total_bytes;
-            s.initial_sha256 = sha256_str.clone();
-            s.initial_md5 = md5_str.clone();
-            if let Some(pm_src) = pre_meta.find_source(source_id) {
-                s.parts = pm_src.parts.clone();
-                if !pm_src.added_at_utc.is_empty() {
-                    s.added_at_utc = pm_src.added_at_utc.clone();
-                }
-            }
-            s.parse_status = ready_status;
-            s.parse_tier = opts.tier;
-            s.parse_error = None;
-            s.active_dbr_sector = active_dbr_opt;
-            s.bitlocker_info = unlocked_bitlocker_spec.clone();
-            s.file_count = file_count;
-            s.ioc_count = ioc_count;
-        }
-        if latest.active_source_id.as_deref() == Some(source_id) {
-            latest.active_dbr_sector = active_dbr_opt;
-            latest.source_image = latest.find_source(source_id).cloned();
-        }
-        latest.normalize_sources();
-        crate::case_store::save_meta_locked(case_dir, &latest)?;
-        if let Some(s) = latest.find_source(source_id) {
-            let _ = store.upsert_evidence_source(s, None);
-        }
-        latest
-    };
-    write_meta_mirror(case_dir, &updated_meta)?;
+    write_meta_mirror(case_dir, &published_meta)?;
+    drop(publication_guard);
 
     let _ = append_log(
         case_dir,

@@ -7,7 +7,7 @@ use crate::case_sqlite::{
 };
 use crate::case_store::{
     discover_directory_sources_with_group, list_cases, load_case_meta, load_legacy_json_manifest,
-    register_source, register_sources_batch, update_case_source_entry, update_source_meta,
+    register_source, register_sources_batch, update_source_meta,
     CaseMeta, ExportRecord, SourceEvidenceMeta,
 };
 use crate::evidence_graph::{capture_sector_anchor, verify_sector_anchor};
@@ -130,8 +130,15 @@ struct CaseSessionHistory {
     byte_ranges: VecDeque<(u64, u64)>,
 }
 
+#[derive(Clone)]
+struct BackgroundIngest {
+    tier: IngestTier,
+    unpublished_error: Option<String>,
+}
+
 /// Core Sea Tool MCP server dispatcher shared across `stdio`, `--bridge`, and `127.0.0.1` Streamable HTTP.
 pub struct McpServer {
+    background_ingests: Arc<Mutex<BTreeMap<(PathBuf, String), BackgroundIngest>>>,
     workspace_root: Arc<ArcSwap<PathBuf>>,
     allow_raw_pii: Arc<AtomicBool>,
     active_case_id: Arc<ArcSwap<Option<String>>>,
@@ -154,6 +161,7 @@ impl McpServer {
         observer: Option<Arc<dyn McpActivityObserver>>,
     ) -> Self {
         Self {
+            background_ingests: Arc::default(),
             workspace_root: Arc::new(ArcSwap::from_pointee(workspace_root)),
             allow_raw_pii: Arc::new(AtomicBool::new(allow_raw_pii)),
             active_case_id: Arc::new(ArcSwap::from_pointee(None)),
@@ -164,6 +172,28 @@ impl McpServer {
             session_ledger: Mutex::new(BTreeMap::new()),
             device_pool: Arc::new(DevicePool::new(16)),
         }
+    }
+
+    fn source_meta_for_poll(&self, case_dir: &Path) -> Result<CaseMeta, McpError> {
+        // Snapshot before reading durable state so completion cannot expose an older status.
+        let jobs: Vec<_> = self.background_ingests.lock().unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|((dir, _), _)| dir == case_dir)
+            .map(|((_, id), job)| (id.clone(), job.clone()))
+            .collect();
+        let mut meta = load_case_meta(case_dir).map_err(McpError::case_not_found)?;
+        for (id, job) in jobs {
+            if let Some(source) = meta.find_source_mut(&id) {
+                source.parse_status = if job.unpublished_error.is_some() {
+                    SourceParseStatus::Error
+                } else {
+                    SourceParseStatus::Parsing
+                };
+                source.parse_tier = job.tier;
+                source.parse_error = job.unpublished_error;
+            }
+        }
+        Ok(meta)
     }
 
     pub fn workspace_root_path(&self) -> PathBuf {
@@ -440,11 +470,19 @@ impl McpServer {
                 })
             },
             |kept, page_info| {
-                json!({
+                let mut result = json!({
                     "total_matching": cases.len(),
                     "cases": kept,
                     "page_info": page_info,
-                })
+                });
+                if cases.is_empty() {
+                    result["next_step"] = json!(if search_query.trim().is_empty() && time_filter.trim().is_empty() {
+                        "No readable cases were found. Check that this is the intended workspace. To start a new investigation, obtain operator approval for case creation, then use seatool_create_case with target_object. Its case_id is used by seatool_register_evidence_source and seatool_ingest_source, which also require operator approval."
+                    } else {
+                        "No cases match these filters. Retry seatool_list_cases without search_query or time_filter to see the available cases."
+                    });
+                }
+                result
             },
         )?;
 
@@ -640,12 +678,36 @@ impl McpServer {
         let resp_fmt = parse_response_format(opt_str(args, "response_format")?)?;
 
         let res: Result<Value, McpError> = (|| {
-            let meta = load_case_meta(&case_dir).map_err(McpError::case_not_found)?;
+            let meta = self.source_meta_for_poll(&case_dir)?;
             let source_id = validate_optional_source_filter(&meta, opt_str(args, "source_id")?)?;
             let group_name = opt_str(args, "group_name")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let mut scope_size = 0;
+            let mut incomplete = 0;
+            for source in &meta.sources {
+                if source_id.as_ref().is_some_and(|id| id != &source.source_id) {
+                    continue;
+                }
+                if let Some(group) = group_name.as_deref() {
+                    let group = group.trim_end_matches('/');
+                    // Group filters use exact equality or SQLite LIKE for descendants.
+                    let descendant = source.group_name.get(..group.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(group))
+                        && source.group_name.as_bytes().get(group.len()) == Some(&b'/');
+                    if source.group_name != group && !descendant {
+                        continue;
+                    }
+                }
+                scope_size += 1;
+                if !source.parse_status.is_ready() {
+                    incomplete += 1;
+                }
+            }
+            let warning = (incomplete > 0).then(|| format!(
+                "File index coverage is incomplete for {incomplete} of {scope_size} scoped sources. Results reflect currently indexed rows. Check seatool_list_sources for status. For ongoing ingestion, poll seatool_get_source_detail and repeat the query when ready."
+            ));
             let policy = parse_redaction_mode(opt_str(args, "redaction_mode")?, self.allow_raw_pii())?;
             let req_file_id = opt_usize(args, "file_id")?;
             if req_file_id == Some(0) {
@@ -778,8 +840,10 @@ impl McpServer {
                         &[],
                     );
                 } else {
-                    return Err(McpError::evidence_unavailable(
+                    return Err(McpError::with_data(
+                        crate::types::ERR_EVIDENCE_UNAVAILABLE,
                         "Case has no indexed volume or files yet.",
+                        json!({"recovery_hint": "Check seatool_list_sources. Poll seatool_get_source_detail for ongoing ingestion. For registered sources, start seatool_ingest_source with operator approval."}),
                     ));
                 }
             }
@@ -982,6 +1046,9 @@ impl McpServer {
                         "items": kept,
                         "page_info": page_info,
                     });
+                    if let Some(message) = &warning {
+                        obj["warning"] = json!(message);
+                    }
                     if let Some(fc) = &filtered_counts {
                         obj["filtered_counts"] = json!(fc);
                     }
@@ -6813,7 +6880,7 @@ impl McpServer {
                 validate_page_params(opt_usize(args, "limit")?, opt_usize(args, "max_bytes")?)?;
             let offset = opt_usize(args, "offset")?.unwrap_or(0);
 
-            let meta = load_case_meta(&case_dir).map_err(McpError::case_not_found)?;
+            let meta = self.source_meta_for_poll(&case_dir)?;
             let db_counts = CaseSqliteStore::open_or_create(&case_dir)
                 .ok()
                 .and_then(|s| s.source_entry_counts().ok())
@@ -6893,7 +6960,7 @@ impl McpServer {
             }
             let returned_count = packed_sources.len();
 
-            Ok(json!({
+            let mut result = json!({
                 "case_id": meta.case_id,
                 "active_source_id": meta.active_source_id,
                 "groups": groups,
@@ -6902,7 +6969,15 @@ impl McpServer {
                 "offset": offset,
                 "has_more": has_more_db || (offset + returned_count < total_matching),
                 "sources": packed_sources,
-            }))
+            });
+            if total_matching == 0 {
+                result["next_step"] = json!(if group_filter.is_some() || kind_filter.is_some() || status_filter.is_some() {
+                    "No registered sources match these filters. Retry seatool_list_sources with only case_id."
+                } else {
+                    "No registered sources were found. With operator approval, use seatool_register_evidence_source with this case_id and the evidence path. Use its source_id with seatool_ingest_source to build an index."
+                });
+            }
+            Ok(result)
         })();
 
         audit_case_err_only(&case_dir, actor, "MCP_TOOL_LIST_SOURCES", &res);
@@ -6931,7 +7006,7 @@ impl McpServer {
 
         let res: Result<Value, McpError> = (|| {
             let req_sid = opt_str(args, "source_id")?;
-            let meta = load_case_meta(&case_dir).map_err(McpError::case_not_found)?;
+            let meta = self.source_meta_for_poll(&case_dir)?;
             let src = resolve_case_source(&meta, req_sid)?;
 
             let store_opt = CaseSqliteStore::open_or_create(&case_dir).ok();
@@ -7700,6 +7775,14 @@ impl McpServer {
             let meta = load_case_meta(&case_dir).map_err(McpError::case_not_found)?;
             let src = resolve_case_source(&meta, Some(req_sid))?;
             validate_source_sandbox(&case_dir, src)?;
+            let job_key = (case_dir.clone(), src.source_id.clone());
+            let mut jobs = self.background_ingests.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.get(&job_key).is_some_and(|job| job.unpublished_error.is_none()) {
+                return Err(McpError::evidence_unavailable(
+                    "Background ingestion is already active for this source. Poll seatool_get_source_detail before retrying.",
+                ));
+            }
+            let retry_failed = jobs.remove(&job_key).is_some();
             if let Some(cred) = bl_cred {
                 self.device_pool.invalidate_source(&src.source_id);
                 crate::block_dev::register_bitlocker_credential(&case_dir, &src.source_id, cred);
@@ -7718,7 +7801,8 @@ impl McpServer {
                 IngestTier::L3DeepFull => 3u8,
             };
 
-            if !force_reingest && current_rank >= target_rank && target_rank > 0 {
+            if !retry_failed && !force_reingest && current_rank >= target_rank && target_rank > 0 {
+                drop(jobs);
                 let store_opt = CaseSqliteStore::open_or_create(&case_dir).ok();
                 let (db_files, db_iocs, db_tl, db_ha, db_carved) = store_opt
                     .as_ref()
@@ -7761,34 +7845,37 @@ impl McpServer {
             };
 
             if background {
-                let sid_owned = src.source_id.clone();
-                let cdir_owned = case_dir.clone();
-                let _ = update_case_source_entry(&case_dir, &sid_owned, |s| {
-                    s.parse_status = SourceParseStatus::Parsing;
-                    s.parse_tier = tier;
-                    s.parse_error = None;
-                });
-                if let Ok(store) = CaseSqliteStore::open_or_create(&case_dir) {
-                    if let Ok(latest_meta) = load_case_meta(&case_dir) {
-                        if let Some(updated_src) = latest_meta.find_source(&sid_owned) {
-                            let _ = store.upsert_evidence_source(updated_src, None);
-                        }
-                    }
-                }
-                std::thread::Builder::new()
-                    .name(format!("mcp-ingest-{sid_owned}"))
+                jobs.insert(job_key.clone(), BackgroundIngest { tier, unpublished_error: None });
+                drop(jobs);
+                let active = Arc::clone(&self.background_ingests);
+                let (dir, sid) = job_key.clone();
+                let spawn = std::thread::Builder::new()
+                    .name(format!("mcp-ingest-{sid}"))
                     .spawn(move || {
-                        let rules = RulesEngine::new_default();
-                        let _ = ingest_source_tiered(
-                            &cdir_owned,
-                            &sid_owned,
-                            opts,
-                            Some(&rules),
-                            None,
-                            |_| {},
-                        );
-                    })
-                    .map_err(|e| McpError::evidence_unavailable(format!("Failed to spawn background ingest thread: {e}")))?;
+                        let result = std::panic::catch_unwind(|| {
+                            ingest_source_tiered(&dir, &sid, opts, None, None, |_| {})
+                        }).unwrap_or_else(|_| Err("Background ingestion terminated unexpectedly.".into()));
+                        let error = result.err().filter(|message| {
+                            // Normally the worker persists this error. Retain it for polling if
+                            // initialization or status publication itself failed.
+                            !load_case_meta(&dir).ok().and_then(|meta| meta.find_source(&sid).cloned())
+                                .is_some_and(|s| s.parse_status == SourceParseStatus::Error
+                                    && s.parse_error.as_ref() == Some(message))
+                        });
+                        let key = (dir, sid);
+                        let mut jobs = active.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(message) = error {
+                            if let Some(job) = jobs.get_mut(&key) {
+                                job.unpublished_error = Some(message);
+                            }
+                        } else {
+                            jobs.remove(&key);
+                        }
+                    });
+                if let Err(err) = spawn {
+                    self.background_ingests.lock().unwrap_or_else(|e| e.into_inner()).remove(&job_key);
+                    return Err(McpError::evidence_unavailable(format!("Failed to spawn background ingest thread: {err}")));
+                }
 
                 return Ok(json!({
                     "case_id": meta.case_id,
@@ -7801,6 +7888,7 @@ impl McpServer {
                 }));
             }
 
+            drop(jobs);
             let rules = RulesEngine::new_default();
             let tok = progress_token.unwrap_or_else(|| json!("ingest_source"));
             let summary = ingest_source_tiered(
@@ -10760,6 +10848,9 @@ where
 
 fn render_cases_markdown(sc: &Value) -> String {
     let total = sc["total_matching"].as_u64().unwrap_or(0);
+    if let Some(next_step) = sc["next_step"].as_str() {
+        return format!("### Forensic Cases ({total} matching)\n\n{next_step}\n");
+    }
     let cases = sc["cases"].as_array();
     let mut out = format!("### Forensic Cases ({total} matching)\n\n| # | case_id | case_name | target_object | created_at_utc | indexed |\n|---|---|---|---|---|---|\n");
     if let Some(arr) = cases {
@@ -10873,6 +10964,9 @@ fn render_files_markdown(sc: &Value) -> String {
             fc["ads"].as_u64().unwrap_or(0),
             fc["has_iocs"].as_u64().unwrap_or(0),
         ));
+    }
+    if let Some(warning) = sc["warning"].as_str() {
+        out.push_str(&format!("\n\n{warning}"));
     }
     append_page_info_md(&mut out, &sc["page_info"]);
     out
@@ -11426,6 +11520,9 @@ fn audit_case_err_only<T>(
 fn render_sources_markdown(sc: &Value) -> String {
     let cid = sc["case_id"].as_str().unwrap_or("");
     let total = sc["total_matching"].as_u64().unwrap_or(0);
+    if let Some(next_step) = sc["next_step"].as_str() {
+        return format!("### Multi-Source Evidence Inventory: `{cid}` ({total} sources)\n\n{next_step}\n");
+    }
     let mut out = format!(
         "### Multi-Source Evidence Inventory: `{cid}` ({total} sources)\n\n| source_id | group | display_name | kind | status | tier | total_bytes | files | iocs |\n|---|---|---|---|---|---|---:|---:|---:|\n"
     );
@@ -12395,6 +12492,32 @@ mod tests {
         res["structuredContent"]["error_code"]
             .as_i64()
             .expect("expected structuredContent.error_code") as i32
+    }
+
+
+    #[test]
+    fn empty_inventory_guides_case_setup_without_changing_approval() {
+        let workspace = TempDir::new().unwrap();
+        let server = McpServer::new(workspace.path().to_path_buf(), false);
+        let call = |name: &str, args: Value| tool_call(&server, 1, name, args).result.unwrap();
+        let empty = call("seatool_list_cases", json!({}));
+        let hint = empty["structuredContent"]["next_step"].as_str().unwrap();
+        assert!(hint.contains("seatool_create_case"));
+        assert!(empty["content"][0]["text"].as_str().unwrap().contains(hint));
+
+        let denied = call("seatool_create_case", json!({"target_object": "Sample"}));
+        assert_eq!(denied["isError"], true);
+        let created = call("seatool_create_case", json!({"target_object": "Sample", "human_approved": true}));
+        let case_id = created["structuredContent"]["case_id"].as_str().unwrap();
+        let all = call("seatool_list_cases", json!({}));
+        assert_eq!(all["structuredContent"]["total_matching"], 1);
+        assert!(all["structuredContent"].get("next_step").is_none());
+        let filtered = call("seatool_list_cases", json!({"search_query": "absent", "response_format": "json"}));
+        assert!(filtered["structuredContent"]["next_step"].as_str().unwrap().contains("filters"));
+        let inventory = call("seatool_list_sources", json!({"case_id": case_id}));
+        assert!(inventory["content"][0]["text"].as_str().unwrap().contains("seatool_register_evidence_source"));
+        let missing = call("seatool_list_sources", json!({"case_id": case_id, "group_name": "absent"}));
+        assert!(missing["structuredContent"]["next_step"].as_str().unwrap().contains("filters"));
     }
 
     #[test]
@@ -14172,6 +14295,31 @@ mod tests {
         );
         assert_eq!(r3.result.as_ref().unwrap()["isError"], false, "{r3:?}");
 
+        // The same no-match query has different evidentiary value before indexing.
+        for (id, source, needs_warning) in [(65, "src-001", false), (66, "src-002", true)] {
+            let listing = tool_call(&srv, id, "seatool_list_files", json!({
+                "case_id": case_id, "source_id": source, "name_pattern": "absent-filename",
+            }));
+            let reply = listing.result.unwrap();
+            let sc = &reply["structuredContent"];
+            assert_eq!(sc["total_matching"], 0);
+            assert_eq!(sc["warning"].is_string(), needs_warning);
+            assert_eq!(render_files_markdown(sc).contains("coverage is incomplete"), needs_warning);
+        }
+
+        let db = PathBuf::from(cc.result.as_ref().unwrap()["structuredContent"]["case_dir"].as_str().unwrap())
+            .join("case_index.db");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            let acknowledged = release_rx.recv_timeout(Duration::from_secs(8)).is_ok();
+            conn.execute_batch("ROLLBACK").unwrap();
+            acknowledged
+        });
+        locked_rx.recv().unwrap();
         let bg = tool_call(
             &srv,
             7,
@@ -14186,6 +14334,14 @@ mod tests {
         );
         assert_eq!(bg.result.as_ref().unwrap()["isError"], false, "{bg:?}");
         assert_eq!(bg.result.as_ref().unwrap()["structuredContent"]["background"], true);
+
+        let pending = tool_call(
+            &srv, 62, "seatool_get_source_detail",
+            json!({ "case_id": case_id, "source_id": "src-002" }),
+        );
+        let _ = release_tx.send(());
+        assert!(writer.join().unwrap(), "background dispatch or status polling waited for a database writer");
+        assert_eq!(pending.result.unwrap()["structuredContent"]["source"]["parse_status"], "parsing");
 
         let sync3 = tool_call(
             &srv,
