@@ -188,6 +188,8 @@ fn scan_zip_or_ooxml(
 
     let mut is_ooxml = false;
     let mut is_apk = false;
+    let mut has_xlsx_sheets = false;
+    let mut shared_strings_idx: Option<usize> = None;
     let mut manifest_lines: Vec<String> = Vec::new();
     let total_entries = archive.len();
     for idx in 0..total_entries {
@@ -195,10 +197,17 @@ fn scan_zip_or_ooxml(
             let lower = name.to_ascii_lowercase().replace('\\', "/");
             if lower == "word/document.xml"
                 || lower == "xl/sharedstrings.xml"
+                || lower.starts_with("xl/worksheets/")
                 || lower.starts_with("ppt/slides/")
                 || lower == "[content_types].xml"
             {
                 is_ooxml = true;
+            }
+            if lower == "xl/sharedstrings.xml" {
+                shared_strings_idx = Some(idx);
+            }
+            if lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml") {
+                has_xlsx_sheets = true;
             }
             if lower == "androidmanifest.xml" || lower == "classes.dex" {
                 is_apk = true;
@@ -236,6 +245,19 @@ fn scan_zip_or_ooxml(
     let archive_budget = limits.max_member_bytes.saturating_mul(4);
     let mut total_archive_bytes = 0u64;
     let mut extra_text_budget = 2 * 1024 * 1024usize;
+    let mut xlsx_shared_strings: Vec<String> = Vec::new();
+    if let Some(ss_idx) = shared_strings_idx {
+        if let Ok(mut ss_entry) = archive.by_index(ss_idx) {
+            let is_comp = ss_entry.compression() != CompressionMethod::Stored;
+            let dsz = ss_entry.size();
+            let csz = ss_entry.compressed_size();
+            if let Ok(ss_bytes) = read_bounded(&mut ss_entry, Some(dsz), Some(csz), is_comp, limits)
+            {
+                total_archive_bytes = total_archive_bytes.saturating_add(ss_bytes.len() as u64);
+                xlsx_shared_strings = parse_xlsx_shared_strings(&String::from_utf8_lossy(&ss_bytes));
+            }
+        }
+    }
 
     for idx in 0..archive.len() {
         let mut entry = archive
@@ -351,16 +373,32 @@ fn scan_zip_or_ooxml(
         }
 
         if is_ooxml_target {
+            if lower == "xl/sharedstrings.xml" && has_xlsx_sheets && !xlsx_shared_strings.is_empty()
+            {
+                continue;
+            }
             let xml_str = String::from_utf8_lossy(&payload);
             if lower == "docprops/core.xml" || lower == "docprops/app.xml" {
                 extract_ooxml_core_meta(&xml_str, &mut out.metadata);
             }
-            let stripped = strip_xml_tags(&xml_str);
-            if !stripped.trim().is_empty() {
+            let extracted_sheet = if lower.starts_with("xl/worksheets/sheet")
+                && lower.ends_with(".xml")
+            {
+                let rows = extract_xlsx_sheet_rows(&xml_str, &xlsx_shared_strings);
+                if rows.trim().is_empty() {
+                    None
+                } else {
+                    Some(format!("--- [{name}] ---\n{}", rows.trim()))
+                }
+            } else {
+                None
+            };
+            let block = extracted_sheet.unwrap_or_else(|| strip_xml_tags(&xml_str).trim().to_string());
+            if !block.trim().is_empty() {
                 if !out.extracted_text.is_empty() {
                     out.extracted_text.push('\n');
                 }
-                out.extracted_text.push_str(stripped.trim());
+                out.extracted_text.push_str(block.trim());
             }
         } else if is_plain_text_entry || is_apk_or_bin_strings_entry {
             if extra_text_budget == 0 {
@@ -386,6 +424,192 @@ fn scan_zip_or_ooxml(
     }
 
     Ok(())
+}
+
+fn decode_xml_entities_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            let mut ent = String::new();
+            let mut closed = false;
+            for _ in 0..12 {
+                let Some(&nc) = chars.peek() else { break };
+                chars.next();
+                if nc == ';' {
+                    closed = true;
+                    break;
+                }
+                if nc.is_whitespace() || nc == '<' {
+                    ent.push(nc);
+                    break;
+                }
+                ent.push(nc);
+            }
+            if closed {
+                if let Some(ch) = decode_xml_entity(&ent) {
+                    out.push(ch);
+                    continue;
+                }
+                if let Some(dec) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                    if let Ok(cp) = u32::from_str_radix(dec, 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            continue;
+                        }
+                    }
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    if let Ok(cp) = dec.parse::<u32>() {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            continue;
+                        }
+                    }
+                }
+                out.push('&');
+                out.push_str(&ent);
+                out.push(';');
+            } else {
+                out.push('&');
+                out.push_str(&ent);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(si_start) = rest.find("<si") {
+        let after_open = &rest[si_start + 3..];
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
+        let body_start = &after_open[gt + 1..];
+        let Some(si_end) = body_start.find("</si>") else {
+            break;
+        };
+        let si_body = &body_start[..si_end];
+        let mut cell_text = String::new();
+        let mut cur = si_body;
+        while let Some(t_idx) = cur.find("<t") {
+            let after_t = &cur[t_idx + 2..];
+            let next_ch = after_t.chars().next();
+            if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+                cur = &cur[t_idx + 2..];
+                continue;
+            }
+            let Some(t_gt) = after_t.find('>') else {
+                break;
+            };
+            if after_t[..t_gt].ends_with('/') {
+                cur = &after_t[t_gt + 1..];
+                continue;
+            }
+            let t_body = &after_t[t_gt + 1..];
+            let Some(t_end) = t_body.find("</t>") else {
+                break;
+            };
+            cell_text.push_str(&decode_xml_entities_str(&t_body[..t_end]));
+            cur = &t_body[t_end + 4..];
+        }
+        out.push(cell_text);
+        rest = &body_start[si_end + 5..];
+    }
+    out
+}
+
+fn extract_xlsx_tag_text(cell_body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let idx = cell_body.find(&open)?;
+    let after = &cell_body[idx + open.len()..];
+    let gt = after.find('>')?;
+    if after[..gt].ends_with('/') {
+        return Some(String::new());
+    }
+    let inner = &after[gt + 1..];
+    let end = inner.find(&close)?;
+    Some(decode_xml_entities_str(inner[..end].trim()))
+}
+
+fn extract_xlsx_sheet_rows(xml: &str, shared_strings: &[String]) -> String {
+    let mut rows_out = Vec::new();
+    let mut rest = xml;
+    while let Some(r_idx) = rest.find("<row") {
+        let after_r = &rest[r_idx + 4..];
+        if !matches!(after_r.chars().next(), Some('>' | ' ' | '\t' | '\r' | '\n')) {
+            rest = &rest[r_idx + 4..];
+            continue;
+        }
+        let Some(r_gt) = after_r.find('>') else {
+            break;
+        };
+        if after_r[..r_gt].ends_with('/') {
+            rest = &after_r[r_gt + 1..];
+            continue;
+        }
+        let r_body_all = &after_r[r_gt + 1..];
+        let Some(r_end) = r_body_all.find("</row>") else {
+            break;
+        };
+        let row_body = &r_body_all[..r_end];
+        let mut cells = Vec::new();
+        let mut cur = row_body;
+        while let Some(c_idx) = cur.find("<c") {
+            let after_c = &cur[c_idx + 2..];
+            if !matches!(after_c.chars().next(), Some('>' | ' ' | '\t' | '\r' | '\n')) {
+                cur = &cur[c_idx + 2..];
+                continue;
+            }
+            let Some(c_gt) = after_c.find('>') else {
+                break;
+            };
+            let attrs = &after_c[..c_gt];
+            if attrs.ends_with('/') {
+                cur = &after_c[c_gt + 1..];
+                continue;
+            }
+            let c_inner_all = &after_c[c_gt + 1..];
+            let Some(c_end) = c_inner_all.find("</c>") else {
+                break;
+            };
+            let c_body = &c_inner_all[..c_end];
+            let is_shared = attrs.contains("t=\"s\"") || attrs.contains("t='s'");
+            let is_inline = attrs.contains("t=\"inlineStr\"") || attrs.contains("t='inlineStr'");
+            let val = if is_inline {
+                extract_xlsx_tag_text(c_body, "t").unwrap_or_default()
+            } else if is_shared {
+                if let Some(raw_idx) = extract_xlsx_tag_text(c_body, "v") {
+                    raw_idx
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| shared_strings.get(i))
+                        .cloned()
+                        .unwrap_or(raw_idx)
+                } else {
+                    String::new()
+                }
+            } else {
+                extract_xlsx_tag_text(c_body, "v")
+                    .or_else(|| extract_xlsx_tag_text(c_body, "t"))
+                    .unwrap_or_default()
+            };
+            if !val.is_empty() {
+                cells.push(val);
+            }
+            cur = &c_inner_all[c_end + 4..];
+        }
+        if !cells.is_empty() {
+            rows_out.push(cells.join("\t"));
+        }
+        rest = &r_body_all[r_end + 6..];
+    }
+    rows_out.join("\n")
 }
 
 /// 剥离 OOXML/XML 标签并保留段落/表格边界换行，避免连续 `<w:t>` 拆分 Token
@@ -945,5 +1169,30 @@ mod tests {
         assert!(res.extracted_text.contains("https://c2.example.cn/doc"));
         assert!(res.iocs.iter().any(|h| h.category == "银行卡"));
         assert!(res.iocs.iter().any(|h| h.category == "URL"));
+    }
+
+    #[test]
+    fn xlsx_resolves_utf8_shared_strings_and_numeric_cells() {
+        let ss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="3" uniqueCount="3">
+                <si><t>下级真实姓名</t></si>
+                <si><t>提现金额</t></si>
+                <si><t>郑秀荣</t></si>
+            </sst>"#.as_bytes();
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                <sheetData>
+                    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+                    <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>4174.82</v></c></row>
+                </sheetData>
+            </worksheet>"#.as_bytes();
+        let bytes = build_zip(&[
+            ("xl/sharedStrings.xml", ss_xml, CompressionMethod::Deflated),
+            ("xl/worksheets/sheet1.xml", sheet_xml, CompressionMethod::Deflated),
+        ]);
+        let res = scan_container_bytes(&bytes, "withdraw.xlsx", &ZipBombLimits::default(), None).unwrap();
+        assert_eq!(res.container_kind, "OOXML");
+        assert!(res.extracted_text.contains("下级真实姓名\t提现金额"), "{}", res.extracted_text);
+        assert!(res.extracted_text.contains("郑秀荣\t4174.82"), "{}", res.extracted_text);
     }
 }

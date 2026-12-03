@@ -52,7 +52,7 @@ impl CompositeBlockDevice {
                     backing.push(bp.clone());
                 }
             }
-            if backing.is_empty() {
+            if dev.backing_paths().is_empty() && !backing.iter().any(|member| member == p) {
                 backing.push(p.to_path_buf());
             }
             members.push(Some(dev));

@@ -160,6 +160,17 @@ fn extract_fat_label_or_oem(sec: &[u8; 512], is_fat32: bool) -> String {
     }
 }
 
+/// NTFS encodes record sizes as clusters (positive) or log2(bytes) (negative).
+/// Bound allocations from on-disk BPB fields to 64 KiB, the maximum NTFS record size supported here.
+pub(crate) fn ntfs_record_bytes(encoded: i8, cluster_bytes: u32) -> Option<u32> {
+    let bytes = if encoded < 0 {
+        1u32.checked_shl(u32::from(encoded.unsigned_abs()))?
+    } else {
+        u32::from(encoded as u8).checked_mul(cluster_bytes)?
+    };
+    (bytes.is_power_of_two() && (512..=65536).contains(&bytes)).then_some(bytes)
+}
+
 /// 依据 FAT/NTFS 引导扇区 BPB 参数精准核算各关键物理扇区号：
 /// - 支持 FAT32 备份 DBR（如 #134 -> `volume_start_sector = 128`, `FAT1 = #2046`, `FDT = #8320`），同时保留独立 DBR（如 Format-2.vhd `#512`）语义；
 /// - 支持 NTFS 卷尾备份 DBR（如 #505,983 -> `volume_start_sector = 409728`, `$MFT = #441813`）。
@@ -186,11 +197,7 @@ pub fn parse_bpb_at_sector(stream: &dyn ImageStream, dbr_sector: u64) -> Option<
         let mft_lcn = u64_le(&sec[48..56]);
         let mft_mirr_lcn = u64_le(&sec[56..64]);
         let raw_rec = sec[64] as i8;
-        let mft_record_size = if raw_rec < 0 {
-            1u32 << ((-raw_rec) as u32)
-        } else {
-            (raw_rec as u32) * sectors_per_cluster * bytes_per_sector
-        };
+        let mft_record_size = ntfs_record_bytes(raw_rec, sectors_per_cluster * bytes_per_sector)?;
         if total_sectors == 0 || mft_lcn == 0 {
             return None;
         }

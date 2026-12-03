@@ -1138,7 +1138,7 @@ pub fn classify_mcp_request(method: &str, params: Option<&Value>) -> Option<Pars
         }
         "tools/list" | "resources/list" | "resources/templates/list" | "prompts/list" => {
             let desc = match method {
-                "tools/list" => "发现可用取证工具集 (35 个工具)",
+                "tools/list" => "发现可用取证工具集",
                 "resources/list" => "浏览静态取证资源目录",
                 "resources/templates/list" => "获取案件资源 URI 模板",
                 _ => "获取取证研判提示词模板",
@@ -1990,6 +1990,22 @@ fn classify_tool_call(tool_name: &str, args: Option<&Value>) -> IntentDraft {
             sector,
             args_summary,
             is_mutating: true,
+        },
+        "seatool_query_sqlite" | "seatool_search_text" | "seatool_inspect_pcap" => IntentDraft {
+            rpc_method: "tools/call".to_string(),
+            target_name: tool_name.to_owned(),
+            phase: ForensicPhase::Files,
+            direction_title: match tool_name {
+                "seatool_query_sqlite" => "只读查询 SQLite 证据",
+                "seatool_search_text" => "搜索索引文件文本",
+                _ => "只读检查网络抓包",
+            }.to_owned(),
+            phase_caption: "证据内容检查".to_owned(),
+            case_id,
+            file_id,
+            sector,
+            args_summary,
+            is_mutating: false,
         },
         other => IntentDraft {
             rpc_method: "tools/call".to_string(),

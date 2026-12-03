@@ -311,6 +311,13 @@ fn try_decode_clean_gb18030(slice: &[u8]) -> Option<String> {
     None
 }
 
+/// Attempts full-slice clean text decoding across UTF-16LE, UTF-8, and GB18030 without 4 KiB chunk boundaries.
+pub fn try_decode_clean_text(slice: &[u8]) -> Option<String> {
+    try_decode_clean_utf16le(slice)
+        .or_else(|| try_decode_clean_utf8(slice))
+        .or_else(|| try_decode_clean_gb18030(slice))
+}
+
 fn extract_ascii_and_utf8_runs(
     slice: &[u8],
     min_ascii_chars: usize,

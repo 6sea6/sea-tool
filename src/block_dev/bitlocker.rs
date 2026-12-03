@@ -363,7 +363,9 @@ pub enum BitLockerCipherMode {
 
 impl BitLockerCipherMode {
     pub fn from_u32(val: u32) -> Option<Self> {
-        match val {
+        // Windows 10/11 FVE metadata headers frequently pack two u16 cipher IDs into u32
+        // (e.g. `0x80048004` for XTS-AES-128 or `0x80058005` for XTS-AES-256).
+        match val & 0xFFFF {
             0x8000 => Some(Self::AesCbc128Diffuser),
             0x8001 => Some(Self::AesCbc256Diffuser),
             0x8002 => Some(Self::AesCbc128),
@@ -556,18 +558,30 @@ fn elephant_diffuser_decrypt(sector: &mut [u8], key: &[u8]) {
 #[derive(Clone)]
 pub(crate) struct BitLockerSectorKey {
     pub(crate) mode: BitLockerCipherMode,
+    sector_size: u32,
     enc: AesCipher,
     twk: Option<AesCipher>,
     diffuser_key: Vec<u8>,
 }
 
 impl BitLockerSectorKey {
+    #[cfg(test)]
     pub(crate) fn from_fvek(mode: BitLockerCipherMode, fvek: &[u8]) -> Result<Self, String> {
+        Self::from_fvek_with_sector_size(mode, fvek, 512)
+    }
+
+    pub(crate) fn from_fvek_with_sector_size(
+        mode: BitLockerCipherMode,
+        fvek: &[u8],
+        sector_size: u32,
+    ) -> Result<Self, String> {
+        let sector_size = sector_size.max(512);
         match mode {
             BitLockerCipherMode::XtsAes128 => {
                 let (enc, twk) = split_xts_keys(fvek, 128)?;
                 Ok(Self {
                     mode,
+                    sector_size,
                     enc,
                     twk: Some(twk),
                     diffuser_key: Vec::new(),
@@ -577,6 +591,7 @@ impl BitLockerSectorKey {
                 let (enc, twk) = split_xts_keys(fvek, 256)?;
                 Ok(Self {
                     mode,
+                    sector_size,
                     enc,
                     twk: Some(twk),
                     diffuser_key: Vec::new(),
@@ -584,12 +599,14 @@ impl BitLockerSectorKey {
             }
             BitLockerCipherMode::AesCbc128 => Ok(Self {
                 mode,
+                sector_size,
                 enc: aes_cipher_from_slice(fvek, 128)?,
                 twk: None,
                 diffuser_key: Vec::new(),
             }),
             BitLockerCipherMode::AesCbc256 => Ok(Self {
                 mode,
+                sector_size,
                 enc: aes_cipher_from_slice(fvek, 256)?,
                 twk: None,
                 diffuser_key: Vec::new(),
@@ -603,6 +620,7 @@ impl BitLockerSectorKey {
                 };
                 Ok(Self {
                     mode,
+                    sector_size,
                     enc,
                     twk: None,
                     diffuser_key,
@@ -617,6 +635,7 @@ impl BitLockerSectorKey {
                 };
                 Ok(Self {
                     mode,
+                    sector_size,
                     enc,
                     twk: None,
                     diffuser_key,
@@ -630,13 +649,15 @@ impl BitLockerSectorKey {
             return;
         }
         let mut tweak_in = [0u8; 16];
-        tweak_in[0..8].copy_from_slice(&sector_byte_offset.to_le_bytes());
 
         match self.mode {
             BitLockerCipherMode::XtsAes128 | BitLockerCipherMode::XtsAes256 => {
                 let Some(twk) = self.twk.as_ref() else {
                     return;
                 };
+                // IEEE P1619 / Windows BitLocker XTS-AES tweaks by logical sector index (not byte offset).
+                let sector_idx = sector_byte_offset / (self.sector_size.max(512) as u64);
+                tweak_in[0..8].copy_from_slice(&sector_idx.to_le_bytes());
                 let mut tweak = twk.encrypt_block(&tweak_in);
                 for chunk in sector_buf.chunks_exact_mut(16) {
                     let mut blk = [0u8; 16];
@@ -654,6 +675,7 @@ impl BitLockerSectorKey {
             | BitLockerCipherMode::AesCbc256
             | BitLockerCipherMode::AesCbc128Diffuser
             | BitLockerCipherMode::AesCbc256Diffuser => {
+                tweak_in[0..8].copy_from_slice(&sector_byte_offset.to_le_bytes());
                 let mut prev = self.enc.encrypt_block(&tweak_in);
                 for chunk in sector_buf.chunks_exact_mut(16) {
                     let mut ct = [0u8; 16];
@@ -677,10 +699,11 @@ impl BitLockerSectorKey {
     #[cfg(test)]
     pub(crate) fn encrypt_sector(&self, sector_byte_offset: u64, sector_buf: &mut [u8]) {
         let mut tweak_in = [0u8; 16];
-        tweak_in[0..8].copy_from_slice(&sector_byte_offset.to_le_bytes());
         match self.mode {
             BitLockerCipherMode::XtsAes128 | BitLockerCipherMode::XtsAes256 => {
                 let twk = self.twk.as_ref().expect("XTS tweak key");
+                let sector_idx = sector_byte_offset / (self.sector_size.max(512) as u64);
+                tweak_in[0..8].copy_from_slice(&sector_idx.to_le_bytes());
                 let mut tweak = twk.encrypt_block(&tweak_in);
                 for chunk in sector_buf.chunks_exact_mut(16) {
                     let mut blk = [0u8; 16];
@@ -698,6 +721,7 @@ impl BitLockerSectorKey {
             | BitLockerCipherMode::AesCbc256
             | BitLockerCipherMode::AesCbc128Diffuser
             | BitLockerCipherMode::AesCbc256Diffuser => {
+                tweak_in[0..8].copy_from_slice(&sector_byte_offset.to_le_bytes());
                 if matches!(
                     self.mode,
                     BitLockerCipherMode::AesCbc128Diffuser | BitLockerCipherMode::AesCbc256Diffuser
@@ -761,8 +785,7 @@ pub fn parse_recovery_password(input: &str) -> Result<[u8; 16], String> {
 
 /// Executes BitLocker's 1,048,576-round SHA-256 key-stretching KDF over `(raw_16, salt_16)`.
 pub fn derive_recovery_stretch_key(raw_16: &[u8; 16], salt: &[u8; 16]) -> [u8; 32] {
-    let d1 = Sha256::digest(raw_16);
-    let initial: [u8; 32] = Sha256::digest(d1).into();
+    let initial: [u8; 32] = Sha256::digest(raw_16).into();
     let mut updated = [0u8; 32];
     for iter in 0..RECOVERY_STRETCH_ROUNDS {
         let mut h = Sha256::new();
@@ -1052,9 +1075,16 @@ fn parse_fve_metadata_at(
                     has_fvek = true;
                 }
             }
-            (0x0007, _) if payload.len() >= 16 => {
+            (0x0007, 0x000F) | (0x000F, 0x000F) if payload.len() >= 16 => {
+                // Note: `(0x0007, 0x0002)` is the UTF-16LE volume description string; only `0x000F`
+                // (OffsetAndSize) carries the backed-up encrypted volume header offset & size.
                 let off = u64_le(&payload[0..8]);
-                let secs = u64_le(&payload[8..16]).clamp(1, 128) as u32;
+                let raw_sz = u64_le(&payload[8..16]);
+                let secs = if raw_sz >= 512 && raw_sz % 512 == 0 {
+                    (raw_sz / 512).clamp(1, 128) as u32
+                } else {
+                    raw_sz.clamp(1, 128) as u32
+                };
                 if off > 0 {
                     override_hdr_offset = off;
                     override_hdr_sectors = secs;
@@ -1207,8 +1237,9 @@ impl BitLockerBlockDevice {
             return Err("解锁 BitLocker 卷需要提供 48 位恢复密钥或 FVEK。".to_string());
         };
 
-        let sector_key = BitLockerSectorKey::from_fvek(cipher_mode, &fvek_bytes)?;
         let sector_size = hdr.sector_size.max(512);
+        let sector_key =
+            BitLockerSectorKey::from_fvek_with_sector_size(cipher_mode, &fvek_bytes, sector_size)?;
         let volume_size = if partition_size_bytes > 0 {
             hdr.total_bytes.min(partition_size_bytes)
         } else {
@@ -1380,8 +1411,13 @@ pub fn register_bitlocker_credential(
         let key = (normalize_case_key(case_dir), source_id.trim().to_string());
         let list = map.entry(key).or_default();
         list.retain(|c| {
-            c.partition_index != cred.partition_index
-                || c.partition_start_sector != cred.partition_start_sector
+            let exact_same = c.partition_index == cred.partition_index
+                && c.partition_start_sector == cred.partition_start_sector;
+            let upgrading_idx_only = cred.partition_index.is_some()
+                && cred.partition_start_sector.is_some()
+                && c.partition_index == cred.partition_index
+                && c.partition_start_sector.is_none();
+            !exact_same && !upgrading_idx_only
         });
         list.push(cred);
     }
@@ -1529,14 +1565,28 @@ pub(crate) fn build_synthetic_bitlocker_volume(
     let fvek_entry = wrap_ccm_datum(0x0003, &vmk_key, &[0x22; 12], &fvek_plain_datum);
     entries.extend_from_slice(&fvek_entry);
 
-    // Header Block Entry (0x0007, ValueType 0x000F)
+    // Description Entry (0x0007, ValueType 0x0002): UTF-16LE volume label (must NOT override backup header)
+    let desc_utf16: Vec<u8> = "TEST_VOL_LABEL"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let desc_sz = (8 + desc_utf16.len()) as u16;
+    let mut desc_entry = Vec::with_capacity(desc_sz as usize);
+    desc_entry.extend_from_slice(&desc_sz.to_le_bytes());
+    desc_entry.extend_from_slice(&0x0007u16.to_le_bytes());
+    desc_entry.extend_from_slice(&0x0002u16.to_le_bytes());
+    desc_entry.extend_from_slice(&0u16.to_le_bytes());
+    desc_entry.extend_from_slice(&desc_utf16);
+    entries.extend_from_slice(&desc_entry);
+
+    // Header Block Entry (0x0007, ValueType 0x000F) with byte size (backup_sectors * 512)
     let mut hdr_entry = Vec::with_capacity(24);
     hdr_entry.extend_from_slice(&24u16.to_le_bytes());
     hdr_entry.extend_from_slice(&0x0007u16.to_le_bytes());
     hdr_entry.extend_from_slice(&0x000Fu16.to_le_bytes());
     hdr_entry.extend_from_slice(&0u16.to_le_bytes());
     hdr_entry.extend_from_slice(&backup_offset.to_le_bytes());
-    hdr_entry.extend_from_slice(&(backup_sectors as u64).to_le_bytes());
+    hdr_entry.extend_from_slice(&((backup_sectors * sector_size) as u64).to_le_bytes());
     entries.extend_from_slice(&hdr_entry);
 
     let dataset_size = (48 + entries.len()) as u32;
@@ -1548,14 +1598,15 @@ pub(crate) fn build_synthetic_bitlocker_volume(
     disk[moff + 0x20..moff + 0x28].copy_from_slice(&meta_offset.to_le_bytes());
     disk[moff + 0x38..moff + 0x40].copy_from_slice(&backup_offset.to_le_bytes());
 
-    // 48-byte Metadata Header at +0x40
+    // 48-byte Metadata Header at +0x40 (pack Windows 10/11 style `(mode << 16) | mode`)
+    let packed_mode = ((mode as u32) << 16) | (mode as u32);
     let mh = moff + 0x40;
     disk[mh..mh + 4].copy_from_slice(&dataset_size.to_le_bytes());
     disk[mh + 4..mh + 8].copy_from_slice(&1u32.to_le_bytes());
     disk[mh + 8..mh + 12].copy_from_slice(&48u32.to_le_bytes());
     disk[mh + 12..mh + 16].copy_from_slice(&dataset_size.to_le_bytes());
     disk[mh + 16..mh + 32].copy_from_slice(&guid);
-    disk[mh + 36..mh + 40].copy_from_slice(&(mode as u32).to_le_bytes());
+    disk[mh + 36..mh + 40].copy_from_slice(&packed_mode.to_le_bytes());
     disk[mh + 48..mh + 48 + entries.len()].copy_from_slice(&entries);
 
     disk

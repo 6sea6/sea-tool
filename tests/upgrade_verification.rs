@@ -1071,7 +1071,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     load_and_analyze_evidence(&case_dir, &img_path, None, |_, _| {}).unwrap();
 
     // 1. stdio MCP NDJSON transport + 37 tools + prompt injection/RLO/Tag strip + PII window redaction
-    assert_eq!(registered_tool_names().len(), 37);
+    assert_eq!(registered_tool_names().len(), 40);
     let srv = Arc::new(McpServer::new(ws.clone(), false));
 
     let stdio_in = format!(
@@ -1087,7 +1087,7 @@ fn p2_mcp_stdio_http_security_dlp_carving_timeline_and_audit_chain() {
     let lines: Vec<String> = out_str.lines().map(|s| s.to_string()).collect();
     assert_eq!(lines.len(), 2, "notification must produce 0 responses, got {lines:?}");
     let list_resp: Value = serde_json::from_str(&lines[1]).unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 37);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 40);
 
     // 5-layer prompt injection + RLO + Unicode Tag stripping
     let (cleaned, tags) =
@@ -1582,7 +1582,7 @@ fn p2_embedded_mcp_bridge_direction_telemetry_and_security_blocks_work_end_to_en
 
     let self_check_msg =
         run_loopback_self_check(addr.port(), &token, Some(&meta.case_name)).unwrap();
-    assert!(self_check_msg.contains("37 个取证工具就绪"));
+    assert!(self_check_msg.contains("40 个取证工具就绪"));
     assert!(self_check_msg.contains("1 个案件"));
 
     // Verify generated config snippets carry required Origin & Bearer or --bridge + SEATOOL_MCP_TOKEN env

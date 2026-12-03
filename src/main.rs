@@ -7,21 +7,21 @@ use sea_tool::audit_logger::{
 };
 use sea_tool::block_dev::{open_image_device, DevicePool};
 use sea_tool::case_sqlite::{
-    read_entry_window, CaseSqliteStore, FileFilterCounts, FileFilterPill, FileQueryFilter,
+    CaseSqliteStore, FileFilterCounts, FileFilterPill, FileQueryFilter,
     FileSortBy, MagicCategoryCounts, NewFindingDraft, TimelineQueryFilter,
 };
 use sea_tool::case_store::{
     create_case_with_code, default_config_path, discover_directory_sources, list_cases,
     load_case_meta, load_config, load_legacy_json_manifest, register_composite_source,
     register_source, register_sources_batch, remove_source, resolve_default_workspace_root,
-    save_case_meta, save_config, save_manifest, set_source_timezone, unload_source,
+    select_case_source, save_config, save_manifest, set_source_timezone, unload_source,
     update_manifest_tag, update_source_meta, AppConfig, CaseMeta, CaseSummary, ExportRecord,
     ManifestCache,
 };
 use sea_tool::ingest_queue::{IngestQueueEvent, IngestQueueManager, SourceIngestOptions};
 use sea_tool::evidence_graph::capture_sector_anchor;
 use sea_tool::fs_scanner::{
-    export_entry_copy_from_device, stage_readonly_preview_copy, validate_safe_open_entry,
+    export_source_entry_copy, publish_export_copy, stage_readonly_preview_copy, validate_safe_open_entry,
 };
 use sea_tool::hasher::verify_case_source_cancellable;
 use sea_tool::mcp::handlers::McpServer;
@@ -48,7 +48,7 @@ use sea_tool::md_reporter::{
 };
 use sea_tool::rules_engine::RulesEngine;
 use sea_tool::sector_workbench::{
-    export_raw_dd_image_cancellable, export_raw_range_from_device, parse_sector_template,
+    export_raw_dd_image_for_source, export_raw_range_for_source, parse_sector_template,
     search_raw_bytes_on_device, RawSearchHit, RawSearchMode, RawSearchQuery, SectorTemplateKind,
 };
 use sea_tool::strings_ioc::{
@@ -261,7 +261,6 @@ fn restore_nav_snapshot(
                 if let Some(rt) = st.query_runtime.as_ref() {
                     rt.request_file_detail(
                         snap.selected_file_id as usize,
-                        st.active_device.clone(),
                         enc,
                     );
                 }
@@ -379,7 +378,21 @@ fn populate_graph_quick_inspector_by_id(
     win.set_graph_inspector_open(open_drawer);
     data.apply_static_ui(win);
     let enc = current_file_encoding(win);
-    request_graph_node_preview(win, preview_src, cached_dev, enc);
+    use ui_support::graph_inspector::GraphPreviewSource;
+    let owner = match &preview_src {
+        GraphPreviewSource::FileEntry(entry) => Some(entry.source_id.as_str()),
+        GraphPreviewSource::RawDiskRange { source_id, .. } => source_id.as_deref(),
+        GraphPreviewSource::None => None,
+    };
+    let preview_dev = match owner {
+        Some(id) => {
+            let state = st_rc.lock().unwrap();
+            state.active_case.as_ref().and_then(|m| m.entry_source(id))
+                .and_then(|src| state.device_pool.get_or_open(&case_dir, src).ok())
+        }
+        None => cached_dev,
+    };
+    request_graph_node_preview(win, preview_src, preview_dev, enc);
 }
 
 fn begin_cancellable_busy(win: &MainWindow, st: &mut AppState, text: &str) -> Arc<AtomicBool> {
@@ -539,10 +552,13 @@ fn build_file_query_filter(win: &MainWindow, state: &AppState) -> FileQueryFilte
         parent_dir,
         path_prefix: None,
         name_pattern: None,
+        name_contains: None,
+        path_contains: None,
         extension,
         magic_category,
         search_query: win.get_file_search_query().trim().to_string(),
         sort_by,
+        active_only: false,
     }
 }
 
@@ -933,6 +949,10 @@ fn format_auto_timezone_badge(vol: &VolumeAnalysis) -> String {
         .unwrap_or_else(|| "UTC+08:00".to_string())
 }
 
+fn analysis_sector_to_lba(sector: u64, device_sector_size: u32) -> u64 {
+    sector.saturating_mul(512) / u64::from(device_sector_size.max(512))
+}
+
 fn sync_struct_ui(win: &MainWindow, vol: &VolumeAnalysis) {
     win.set_has_boot_anomaly(vol.has_boot_anomaly);
     win.set_anomaly_message(SharedString::from(&vol.anomaly_message));
@@ -979,6 +999,7 @@ fn sync_struct_ui(win: &MainWindow, vol: &VolumeAnalysis) {
     win.set_dbr_options(ModelRc::new(VecModel::from(dbr_labels)));
     win.set_selected_dbr_index(sel_dbr);
 
+    let logical_sector_size = vol.container.logical_sector_size;
     let total_secs: u64 = vol
         .sector_segments
         .iter()
@@ -991,7 +1012,7 @@ fn sync_struct_ui(win: &MainWindow, vol: &VolumeAnalysis) {
         .map(|s| {
             let ratio = ((s.sector_count.max(1) as f64) / (total_secs as f64)) * 100.0;
             let visual_weight = (ratio.sqrt() * 2.0).max(1.2) as f32;
-            let end = s.start_sector + s.sector_count.saturating_sub(1);
+            let end = s.start_sector.saturating_add(s.sector_count.saturating_sub(1));
             let border_hex = if s.border_color_hex.is_empty() {
                 "#CBD5E1"
             } else {
@@ -999,7 +1020,7 @@ fn sync_struct_ui(win: &MainWindow, vol: &VolumeAnalysis) {
             };
             SectorSegmentItem {
                 name: SharedString::from(&s.name),
-                range_text: SharedString::from(format!("#{}..#{}", s.start_sector, end)),
+                range_text: SharedString::from(format!("LBA #{}..#{}", analysis_sector_to_lba(s.start_sector, logical_sector_size), analysis_sector_to_lba(end, logical_sector_size))),
                 color: parse_hex_color(&s.color_hex),
                 border_color: parse_hex_color(border_hex),
                 weight: visual_weight,
@@ -1013,8 +1034,8 @@ fn sync_struct_ui(win: &MainWindow, vol: &VolumeAnalysis) {
         .iter()
         .map(|p| PartitionRowItem {
             index: SharedString::from(p.index.to_string()),
-            start_sector: SharedString::from(format!("#{}", p.start_sector)),
-            sector_count: SharedString::from(p.sector_count.to_string()),
+            start_sector: SharedString::from(format!("#{}", analysis_sector_to_lba(p.start_sector, logical_sector_size))),
+            sector_count: SharedString::from(p.sector_count.saturating_mul(512).div_ceil(u64::from(logical_sector_size.max(512))).to_string()),
             type_desc: SharedString::from(&p.type_desc),
             bootable: SharedString::from(if p.bootable { "活动" } else { "-" }),
             is_active: p.start_sector == vol.active_dbr_sector,
@@ -1370,6 +1391,27 @@ pub(crate) fn apply_window_preview_result_ui(win: &MainWindow, payload: &WindowP
     win.set_can_next_window(payload.byte_end < payload.entry_size && payload.has_extents);
 }
 
+#[derive(Clone)]
+pub(crate) struct EntryReader {
+    case_dir: PathBuf,
+    pool: Arc<DevicePool>,
+    source: sea_tool::case_store::SourceEvidenceMeta,
+}
+
+impl EntryReader {
+    pub(crate) fn read(&self, entry: &ForensicFileEntry, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        sea_tool::block_dev::read_source_entry_window(&self.case_dir, &self.pool, &self.source, entry, offset, len)
+    }
+}
+
+fn entry_reader(st: &AppState, entry: &ForensicFileEntry) -> Option<EntryReader> {
+    let meta = st.active_case.as_ref()?;
+    Some(EntryReader {
+        case_dir: PathBuf::from(&meta.case_dir), pool: st.device_pool.clone(),
+        source: meta.entry_source(&entry.source_id)?.clone(),
+    })
+}
+
 pub(crate) fn apply_detail_bundle_ui(
     win: &MainWindow,
     state_rc: &Arc<Mutex<AppState>>,
@@ -1385,18 +1427,19 @@ pub(crate) fn apply_detail_bundle_ui(
         return;
     };
 
-    let (tz_secs, case_dir_opt) = {
+    let (tz_secs, case_dir_opt, reader) = {
         let mut st = state_rc.lock().unwrap();
         st.selected_entry = Some(f.clone());
         st.preview_offset = 0;
         (
             st.tz_override_secs,
             st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)),
+            entry_reader(&st, &f),
         )
     };
 
     let enc = current_file_encoding(win);
-    content_preview::update(win, Some(&f), dev, enc);
+    content_preview::update(win, Some(&f), reader, enc);
     win.set_has_selected_file(true);
     win.set_selected_file_id(f.id as i32);
     let ext = f.extension.trim_start_matches('.');
@@ -1724,13 +1767,10 @@ fn sync_multi_source_ui(win: &MainWindow, state: &mut AppState) {
             struct_ids.push(s.source_id.clone());
         }
     }
-    let struct_idx = struct_ids
-        .iter()
-        .position(|sid| sid == &active_sid)
-        .unwrap_or(0);
+    let struct_idx = struct_ids.iter().position(|sid| sid == &active_sid).map_or(-1, |i| i as i32);
     state.struct_source_ids = struct_ids;
     win.set_struct_source_options(ModelRc::new(VecModel::from(struct_opts)));
-    win.set_struct_source_index(struct_idx as i32);
+    win.set_struct_source_index(struct_idx);
 
     let mut rpt_opts = vec![SharedString::from("整案报告")];
     let mut rpt_choices = vec![ReportScope::All];
@@ -2050,10 +2090,33 @@ fn sync_filter_badges_and_dropdowns(
     state.magic_cat_choices = magic_choices;
 }
 
-fn sync_verification_ui(win: &MainWindow, src: &sea_tool::case_store::SourceEvidenceMeta) {
-    if let Some(exp) = src.expected_hash.as_deref() {
-        win.set_expected_hash_input(SharedString::from(exp));
+fn sync_source_header(win: &MainWindow, src: &sea_tool::case_store::SourceEvidenceMeta) {
+    let fname = Path::new(&src.path).file_name().and_then(|s| s.to_str()).unwrap_or(&src.path);
+    let prefix: String = src.initial_sha256.chars().take(16).collect();
+    win.set_source_filename(fname.into());
+    win.set_source_path(src.path.as_str().into());
+    win.set_source_format_size(format!(
+        "{} ({}) · {} ({} B)", src.container_format, src.kind.display_label(),
+        format_human_bytes(src.total_bytes), src.total_bytes
+    ).into());
+    win.set_source_sha256(src.initial_sha256.as_str().into());
+    win.set_source_md5(src.initial_md5.as_str().into());
+    win.set_sha256_prefix(prefix.into());
+    sync_verification_ui(win, src);
+}
+
+fn reset_raw_search(win: &MainWindow, state: &mut AppState) {
+    if let Some(cancel) = state.raw_search_cancel.take() {
+        cancel.store(true, Ordering::Relaxed);
     }
+    state.raw_search_hits_cache.clear();
+    win.set_raw_search_running(false);
+    win.set_raw_search_status("".into());
+    win.set_raw_search_hits(ModelRc::default());
+}
+
+fn sync_verification_ui(win: &MainWindow, src: &sea_tool::case_store::SourceEvidenceMeta) {
+    win.set_expected_hash_input(src.expected_hash.as_deref().unwrap_or_default().into());
     let mut parts_ok: Vec<String> = Vec::new();
     let mut parts_err: Vec<String> = Vec::new();
 
@@ -2092,11 +2155,8 @@ fn sync_verification_ui(win: &MainWindow, src: &sea_tool::case_store::SourceEvid
 
 fn refresh_sector_workbench_ui(win: &MainWindow, state: &mut AppState) {
     let dev = match state.active_device.clone().or_else(|| {
-        state
-            .active_case
-            .as_ref()
-            .and_then(|m| m.source_image.as_ref())
-            .and_then(|s| open_image_device(Path::new(&s.path)).ok())
+        let meta = state.active_case.as_ref()?;
+        state.device_pool.get_or_open(Path::new(&meta.case_dir), meta.active_source()?).ok()
     }) {
         Some(d) => {
             if state.active_device.is_none() {
@@ -2106,6 +2166,9 @@ fn refresh_sector_workbench_ui(win: &MainWindow, state: &mut AppState) {
         }
         None => {
             state.workbench_bytes_cache.clear();
+            state.workbench_byte_offset = 0;
+            win.set_raw_export_offset("0x0".into());
+            win.set_sector_jump_input("0".into());
             win.set_sector_location_label(SharedString::from("未加载可读原始镜像"));
             win.set_sector_hex_text(SharedString::from(""));
             win.set_sector_hex_rows(ModelRc::new(VecModel::default()));
@@ -2239,6 +2302,7 @@ fn apply_loaded_case_ui(
     state_rc: &Arc<Mutex<AppState>>,
     state: &mut AppState,
 ) {
+    reset_raw_search(win, state);
     let Some(meta) = state.active_case.clone() else {
         win.set_case_state(0);
         win.set_active_stage(0);
@@ -2288,13 +2352,6 @@ fn apply_loaded_case_ui(
         state.active_timeline_bucket = None;
         state.workbench_sector = 0;
         state.workbench_bytes_cache.clear();
-        if let Some(c) = state.raw_search_cancel.take() {
-            c.store(true, Ordering::Relaxed);
-        }
-        state.raw_search_hits_cache.clear();
-        win.set_raw_search_running(false);
-        win.set_raw_search_status(SharedString::from(""));
-        win.set_raw_search_hits(ModelRc::new(VecModel::default()));
         win.set_expected_hash_input(SharedString::from(""));
         sync_artifacts_and_graph_ui(win, None);
         sync_audit_count_and_report_ui(win, state);
@@ -2315,26 +2372,8 @@ fn apply_loaded_case_ui(
 
     let has_sources = !meta.sources.is_empty() || meta.source_image.is_some();
     if let Some(src) = meta.active_source().or(meta.source_image.as_ref()) {
-        let fname = Path::new(&src.path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&src.path);
-        let prefix: String = src.initial_sha256.chars().take(16).collect();
         win.set_case_state(2);
-        win.set_source_filename(SharedString::from(fname));
-        win.set_source_path(SharedString::from(&src.path));
-        win.set_source_format_size(SharedString::from(format!(
-            "{} ({}) · {} ({} B)",
-            src.container_format,
-            src.kind.display_label(),
-            format_human_bytes(src.total_bytes),
-            src.total_bytes
-        )));
-        win.set_source_sha256(SharedString::from(&src.initial_sha256));
-        win.set_source_md5(SharedString::from(&src.initial_md5));
-        win.set_sha256_prefix(SharedString::from(prefix));
-
-        sync_verification_ui(win, src);
+        sync_source_header(win, src);
     } else {
         win.set_case_state(1);
         win.set_source_filename(SharedString::from(""));
@@ -2349,14 +2388,8 @@ fn apply_loaded_case_ui(
 
     sync_multi_source_ui(win, state);
 
-    if let Some(vol) = state.active_volume.clone() {
-        sync_struct_ui(win, &vol);
-        if state.workbench_sector == 0 && vol.active_dbr_sector > 0 && win.get_struct_subview() == 0
-        {
-            state.workbench_sector = 0;
-        }
-        refresh_sector_workbench_ui(win, state);
-    }
+    sync_struct_ui(win, state.active_volume.as_ref().unwrap_or(&VolumeAnalysis::default()));
+    refresh_sector_workbench_ui(win, state);
 
     state.active_timeline_bucket = None;
     win.set_timeline_bucket_filter_label(SharedString::from(""));
@@ -2586,7 +2619,7 @@ fn run_relocate_dbr_async(
         let res = relocate_source_virtual_dbr(&case_dir, &active_sid, target_sector);
         let _ = weak.upgrade_in_event_loop(move |w| {
             w.set_is_busy(false);
-            if !showing_case(&w, &case_dir) {
+            if !showing_case(&w, &case_dir) || w.get_selected_source_id().as_str() != active_sid {
                 return;
             }
             match res {
@@ -2643,6 +2676,13 @@ fn maximize_window_once(win: &MainWindow) {
     }
 }
 
+fn active_source_volume(case_dir: &Path, meta: &CaseMeta) -> Option<VolumeAnalysis> {
+    let store = CaseSqliteStore::open_or_create(case_dir).ok()?;
+    let source = meta.active_source()?;
+    store.load_source_volume(&source.source_id).ok().flatten().map(|(_, v)| v)
+        .or_else(|| (meta.sources.len() <= 1).then(|| store.load_volume_state().ok().flatten().map(|(_, _, v)| v)).flatten())
+}
+
 fn open_case_from_dir(
     win: &MainWindow,
     state_rc: &Arc<Mutex<AppState>>,
@@ -2653,13 +2693,7 @@ fn open_case_from_dir(
     let meta = load_case_meta(case_dir)?;
     let has_sqlite = case_dir.join("case_index.db").is_file();
     let vol_opt = if has_sqlite {
-        CaseSqliteStore::open_or_create(case_dir).ok().and_then(|s| {
-            meta.active_source_id
-                .as_deref()
-                .and_then(|sid| s.load_source_volume(sid).ok().flatten())
-                .map(|(_, v)| v)
-                .or_else(|| s.load_volume_state().ok().flatten().map(|(_, _, v)| v))
-        })
+        active_source_volume(case_dir, &meta)
     } else if let Ok(Some(legacy)) = load_legacy_json_manifest(case_dir) {
         let _ = save_manifest(
             case_dir,
@@ -2854,12 +2888,7 @@ fn resolve_mcp_target_case(
 ) -> Option<(PathBuf, CaseMeta, Option<VolumeAnalysis>)> {
     if let Some(meta) = &state.active_case {
         let dir = PathBuf::from(&meta.case_dir);
-        let vol = state.active_volume.clone().or_else(|| {
-            CaseSqliteStore::open_or_create(&dir)
-                .ok()
-                .and_then(|s| s.load_volume_state().ok().flatten())
-                .map(|(_, _, v)| v)
-        });
+        let vol = state.active_volume.clone().or_else(|| active_source_volume(&dir, meta));
         return Some((dir, meta.clone(), vol));
     }
 
@@ -2879,10 +2908,7 @@ fn resolve_mcp_target_case(
 
     let dir = resolve_case_dir(&ws_root, candidate).ok()?;
     let meta = load_case_meta(&dir).ok()?;
-    let vol = CaseSqliteStore::open_or_create(&dir)
-        .ok()
-        .and_then(|s| s.load_volume_state().ok().flatten())
-        .map(|(_, _, v)| v);
+    let vol = active_source_volume(&dir, &meta);
     Some((dir, meta, vol))
 }
 
@@ -2954,7 +2980,7 @@ fn sync_mcp_findings_and_assets_ui(
         Some((_, meta, _)) => {
             let is_fixed = meta.source_image.is_some();
             let label = if is_fixed {
-                format!("当前案件：{} [已固证]", meta.case_name)
+                format!("当前案件：{} [已绑定检材]", meta.case_name)
             } else {
                 format!("当前案件：{} [未绑镜像]", meta.case_name)
             };
@@ -3010,15 +3036,15 @@ fn sync_mcp_findings_and_assets_ui(
                     .partitions
                     .iter()
                     .map(|p| {
-                        let end = p
+                        let first = p.start_sector.saturating_mul(512) / sec_sz;
+                        let last = p
                             .start_sector
-                            .saturating_add(p.sector_count.saturating_sub(1));
-                        let bytes = p.sector_count.saturating_mul(sec_sz);
+                            .saturating_add(p.sector_count.saturating_sub(1)).saturating_mul(512) / sec_sz;
+                        let bytes = p.sector_count.saturating_mul(512);
                         McpAssetPartUiItem {
                             part_label: SharedString::from(format!("#{}", p.index)),
                             range_text: SharedString::from(format!(
-                                "LBA #{}..#{} ({} 扇区)",
-                                p.start_sector, end, p.sector_count
+                                "LBA #{first}..#{last} ({} B/扇区)", sec_sz
                             )),
                             size_text: SharedString::from(format_size_human(bytes)),
                             fs_type: SharedString::from(&p.type_desc),
@@ -3028,17 +3054,14 @@ fn sync_mcp_findings_and_assets_ui(
                     .collect();
                 if parts.is_empty() {
                     if let Some(bpb) = &vol.bpb {
-                        let end = bpb
-                            .dbr_sector
-                            .saturating_add(bpb.total_sectors.saturating_sub(1));
                         let bytes = bpb
                             .total_sectors
                             .saturating_mul(bpb.bytes_per_sector.max(512) as u64);
                         parts.push(McpAssetPartUiItem {
                             part_label: SharedString::from("Vol0"),
                             range_text: SharedString::from(format!(
-                                "DBR #{}..#{} ({} 扇区)",
-                                bpb.dbr_sector, end, bpb.total_sectors
+                                "DBR 偏移 0x{:X} · {} 个文件系统扇区",
+                                bpb.dbr_sector.saturating_mul(512), bpb.total_sectors
                             )),
                             size_text: SharedString::from(format_size_human(bytes)),
                             fs_type: SharedString::from(&bpb.fs_kind),
@@ -3126,7 +3149,7 @@ fn sync_mcp_findings_and_assets_ui(
     if let Some(vol) = &vol_opt {
         if vol.has_boot_anomaly || vol.sector0_sig_wiped {
             let sec_sz = vol.container.logical_sector_size.max(512) as u64;
-            let byte_off = vol.active_dbr_sector.saturating_mul(sec_sz);
+            let byte_off = vol.active_dbr_sector.saturating_mul(512);
             let title = if vol.has_boot_anomaly {
                 format!("卷异常点 · 活动 DBR #{} 引导异常", vol.active_dbr_sector)
             } else {
@@ -3147,7 +3170,7 @@ fn sync_mcp_findings_and_assets_ui(
                 category_label: SharedString::from("卷异常点"),
                 anchor_text: SharedString::from(format!(
                     "0x{:08X} (LBA #{})",
-                    byte_off, vol.active_dbr_sector
+                    byte_off, byte_off / sec_sz
                 )),
                 raw_excerpt: SharedString::from(format!(
                     "活动 DBR #{}; 候选备份 {} 个{}",
@@ -3238,6 +3261,21 @@ fn jump_workbench_to_sector_recorded(
     show_toast(w, toast_msg, false);
 }
 
+fn select_anchor_source(win: &MainWindow, st_rc: &Arc<Mutex<AppState>>, source_id: &str) -> bool {
+    let target = {
+        let st = st_rc.lock().unwrap();
+        st.active_case.as_ref().and_then(|meta| meta.entry_source(source_id)).map(|src| src.source_id.clone())
+    };
+    let Some(target) = target else {
+        show_toast(win, "锚点所属检材已不可用。", true);
+        return false;
+    };
+    if win.get_selected_source_id().as_str() != target {
+        win.invoke_select_source_clicked(target.as_str().into());
+    }
+    win.get_selected_source_id().as_str() == target
+}
+
 fn jump_bookmark_by_id(w: &MainWindow, st_rc: &Arc<Mutex<AppState>>, bm_id: u64) {
     let case_dir_opt = {
         let st = st_rc.lock().unwrap();
@@ -3250,6 +3288,7 @@ fn jump_bookmark_by_id(w: &MainWindow, st_rc: &Arc<Mutex<AppState>>, bm_id: u64)
         show_toast(w, &format!("未找到书签 #{bm_id}"), true);
         return;
     };
+    if !select_anchor_source(w, st_rc, &bm.source_id) { return; }
     jump_workbench_to_sector_recorded(
         w,
         st_rc,
@@ -3270,6 +3309,7 @@ fn jump_carved_sector_by_id(w: &MainWindow, st_rc: &Arc<Mutex<AppState>>, carved
         show_toast(w, &format!("未找到雕复命中 #{carved_id}"), true);
         return;
     };
+    if !select_anchor_source(w, st_rc, &hit.source_id) { return; }
     jump_workbench_to_sector_recorded(
         w,
         st_rc,
@@ -3388,6 +3428,29 @@ fn jump_to_finding_anchor_ui(
     }
 }
 
+struct FileCopyRequest {
+    case_dir: PathBuf,
+    actor: String,
+    source: sea_tool::case_store::SourceEvidenceMeta,
+    entry: ForensicFileEntry,
+    pool: Arc<DevicePool>,
+}
+
+fn file_copy_request(st: &AppState, file_id: Option<usize>) -> Result<FileCopyRequest, String> {
+    let meta = st.active_case.as_ref().ok_or("请先打开案件。")?;
+    let case_dir = PathBuf::from(&meta.case_dir);
+    let entry = match file_id {
+        Some(id) if st.selected_entry.as_ref().is_none_or(|e| e.id != id) => {
+            CaseSqliteStore::open_or_create(&case_dir)?.get_file_by_id(id)?
+        }
+        _ => st.selected_entry.clone(),
+    }.ok_or("请选择案件中的文件。")?;
+    let source = meta.entry_source(&entry.source_id).ok_or("该文件所属检材已不可用。")?;
+    Ok(FileCopyRequest {
+        case_dir, actor: meta.actor.clone(), source: source.clone(), entry, pool: st.device_pool.clone(),
+    })
+}
+
 fn open_case_file_preview(
     w: &MainWindow,
     st_rc: &Arc<Mutex<AppState>>,
@@ -3396,43 +3459,20 @@ fn open_case_file_preview(
     if w.get_is_busy() {
         return;
     }
-    let (case_dir, actor, source, bpb, existing_exports, cached_dev, entry_opt) = {
-        let st = st_rc.lock().unwrap();
-        let Some(meta) = &st.active_case else { return };
-        let Some(src) = &meta.source_image else { return };
-        let bpb = st
-            .active_volume
-            .as_ref()
-            .and_then(|v| v.bpb.clone())
-            .unwrap_or_default();
-        let entry_opt = match file_id_opt {
-            Some(fid) => st
-                .selected_entry
-                .as_ref()
-                .filter(|e| e.id == fid)
-                .cloned()
-                .or_else(|| {
-                    CaseSqliteStore::open_or_create(Path::new(&meta.case_dir))
-                        .ok()
-                        .and_then(|s| s.get_file_by_id(fid).ok().flatten())
-                }),
-            None => st.selected_entry.clone(),
-        };
-        (
-            PathBuf::from(&meta.case_dir),
-            meta.actor.clone(),
-            src.clone(),
-            bpb,
-            meta.exported_files.clone(),
-            st.active_device.clone(),
-            entry_opt,
-        )
+    let request = file_copy_request(&st_rc.lock().unwrap(), file_id_opt);
+    let FileCopyRequest { case_dir, actor, source, entry, pool } = match request {
+        Ok(request) => request,
+        Err(err) => { show_toast(w, &err, true); return; }
     };
 
-    let Some(entry) = entry_opt else {
-        show_toast(w, "请先选择需要打开的文件。", false);
-        return;
-    };
+    let source_key = format!("[{}] {}", source.source_id, entry.path);
+    let cached = st_rc.lock().unwrap().active_case.as_ref().and_then(|m| {
+        m.exported_files.iter().rev().find(|rec| {
+            rec.source_path == source_key && rec.size_bytes == entry.size && entry.sha256.len() == 64
+                && rec.sha256.eq_ignore_ascii_case(&entry.sha256)
+                && sea_tool::case_store::is_path_inside_case_exports(&case_dir, Path::new(&rec.export_abs_path))
+        }).cloned()
+    });
 
     if let Err((is_sec_block, msg)) = validate_safe_open_entry(&entry) {
         if is_sec_block {
@@ -3450,13 +3490,6 @@ fn open_case_file_preview(
         return;
     }
 
-    let reusable_export = existing_exports.into_iter().rev().find(|r| {
-        r.source_path == entry.path
-            && r.size_bytes == entry.size
-            && Path::new(&r.export_abs_path).is_file()
-            && (entry.sha256.len() != 64 || r.sha256 == entry.sha256)
-    });
-
     w.set_is_busy(true);
     w.set_progress_value(0.35);
     w.set_progress_text(SharedString::from(format!("正在准备只读打开 {}...", entry.name)));
@@ -3464,38 +3497,17 @@ fn open_case_file_preview(
     let weak_bg = w.as_weak();
     let st_bg = st_rc.clone();
     std::thread::spawn(move || {
-        let mut newly_exported: Option<ExportRecord> = None;
-        let export_abs_res: Result<PathBuf, String> = match reusable_export {
-            Some(rec) => Ok(PathBuf::from(rec.export_abs_path)),
-            None => {
-                let dev_res = match cached_dev {
-                    Some(d) => Ok(d),
-                    None => open_image_device(Path::new(&source.path)),
-                };
-                dev_res
-                    .and_then(|dev| {
-                        export_entry_copy_from_device(
-                            dev.as_ref(),
-                            &bpb,
-                            &entry,
-                            &case_dir,
-                            &actor,
-                        )
-                    })
-                    .map(|rec| {
-                        let p = PathBuf::from(&rec.export_abs_path);
-                        newly_exported = Some(rec);
-                        p
-                    })
-            }
-        };
-
-        let open_res: Result<String, String> = export_abs_res.and_then(|exp_path| {
-            if let Some(rec) = newly_exported {
-                sea_tool::case_store::update_source_meta(&case_dir, &source, |m| {
-                    m.exported_files.push(rec)
-                })?;
-            }
+        let export_path = cached.and_then(|rec| {
+            let path = PathBuf::from(rec.export_abs_path);
+            let digest = sea_tool::hasher::stream_hash_file(&path, |_, _| {}).ok()?;
+            (digest.sha256.eq_ignore_ascii_case(&entry.sha256)).then_some(path)
+        });
+        let open_res: Result<String, String> = export_path.map(Ok).unwrap_or_else(|| {
+            let rec = export_source_entry_copy(&pool, &source, &entry, &case_dir, &actor)?;
+            let path = PathBuf::from(&rec.export_abs_path);
+            update_source_meta(&case_dir, &source, |m| m.exported_files.push(rec))?;
+            Ok(path)
+        }).and_then(|exp_path| {
             let preview_path = stage_readonly_preview_copy(&case_dir, &entry, &exp_path)?;
             win_shell_open::open_path_with_default_app(&preview_path)?;
             let preview_name = preview_path
@@ -3514,7 +3526,7 @@ fn open_case_file_preview(
 
         let _ = weak_bg.upgrade_in_event_loop(move |ui| {
             ui.set_is_busy(false);
-            if !showing_source(&ui, &case_dir, &source) {
+            if !showing_case(&ui, &case_dir) {
                 return;
             }
             let mut st = st_bg.lock().unwrap();
@@ -3542,37 +3554,10 @@ fn export_case_file_copy(
     if w.get_is_busy() {
         return;
     }
-    let (case_dir, actor, source, bpb, entry, cached_dev) = {
-        let st = st_rc.lock().unwrap();
-        let Some(meta) = &st.active_case else { return };
-        let Some(src) = &meta.source_image else { return };
-        let Some(vol) = &st.active_volume else { return };
-        let bpb = vol.bpb.clone().unwrap_or_default();
-        let entry_opt = match file_id_opt {
-            Some(fid) => st
-                .selected_entry
-                .as_ref()
-                .filter(|e| e.id == fid)
-                .cloned()
-                .or_else(|| {
-                    CaseSqliteStore::open_or_create(Path::new(&meta.case_dir))
-                        .ok()
-                        .and_then(|s| s.get_file_by_id(fid).ok().flatten())
-                }),
-            None => st.selected_entry.clone(),
-        };
-        let Some(entry) = entry_opt else {
-            show_toast(w, "未找到可导出的目标文件。", true);
-            return;
-        };
-        (
-            PathBuf::from(&meta.case_dir),
-            meta.actor.clone(),
-            src.clone(),
-            bpb,
-            entry,
-            st.active_device.clone(),
-        )
+    let request = file_copy_request(&st_rc.lock().unwrap(), file_id_opt);
+    let FileCopyRequest { case_dir, actor, source, entry, pool } = match request {
+        Ok(request) => request,
+        Err(err) => { show_toast(w, &err, true); return; }
     };
 
     w.set_is_busy(true);
@@ -3582,12 +3567,7 @@ fn export_case_file_copy(
     let weak_bg = w.as_weak();
     let st_bg = st_rc.clone();
     std::thread::spawn(move || {
-        let dev_res = match cached_dev {
-            Some(d) => Ok(d),
-            None => open_image_device(Path::new(&source.path)),
-        };
-        let res = dev_res.and_then(|dev| {
-            let rec = export_entry_copy_from_device(dev.as_ref(), &bpb, &entry, &case_dir, &actor)?;
+        let res = export_source_entry_copy(&pool, &source, &entry, &case_dir, &actor).and_then(|rec| {
             sea_tool::case_store::update_source_meta(&case_dir, &source, |m| {
                 m.exported_files.push(rec.clone())
             })?;
@@ -3596,7 +3576,7 @@ fn export_case_file_copy(
 
         let _ = weak_bg.upgrade_in_event_loop(move |ui| {
             ui.set_is_busy(false);
-            if !showing_source(&ui, &case_dir, &source) {
+            if !showing_case(&ui, &case_dir) {
                 return;
             }
             match res {
@@ -3984,7 +3964,7 @@ fn build_finding_anchor_preview_record(
 
     if milestone_kind == 1 {
         let vol = vol_opt.ok_or_else(|| "当前案件尚未生成卷结构分析".to_string())?;
-        let dbr_off = vol.active_dbr_sector.saturating_mul(sec_sz);
+        let dbr_off = vol.active_dbr_sector.saturating_mul(512);
         let mut hits = Vec::new();
         if let Some(dev) = &dev_opt {
             if let Some(h) = build_device_hex_preview_hit(
@@ -4054,8 +4034,8 @@ fn build_finding_anchor_preview_record(
             phase_caption: String::new(),
             case_id: Some(meta.case_id.clone()),
             file_id: None,
-            sector: Some(vol.active_dbr_sector),
-            args_summary: format!("0x{dbr_off:08X} (LBA #{})", vol.active_dbr_sector),
+            sector: Some(dbr_off / sec_sz),
+            args_summary: format!("0x{dbr_off:08X} (LBA #{})", dbr_off / sec_sz),
             client_intent: Some("在右侧 Hex 与结构详情中复核卷引导异常".to_string()),
             result_summary: vol.anomaly_message.clone(),
             duration_ms: 0,
@@ -4081,6 +4061,10 @@ fn build_finding_anchor_preview_record(
         .get_finding_by_id(card_id as u64)?
         .ok_or_else(|| format!("未找到线索 #{card_id}"))?;
 
+    let finding_source = meta.entry_source(&rec.source_id).ok_or("线索所属检材已不可用。")?;
+    let dev_opt = state.device_pool.get_or_open(&case_dir, finding_source).ok();
+    let sec_sz = dev_opt.as_ref().map_or(512, |d| u64::from(d.sector_size().max(512)));
+    security.source_image_sha256 = finding_source.initial_sha256.clone();
     if let Some(sha) = &rec.anchor_sha256 {
         security.artifact_label = format!("线索 #{} 锚点哈希", rec.id);
         security.artifact_sha256 = sha.clone();
@@ -4122,7 +4106,7 @@ fn build_finding_anchor_preview_record(
                     security.artifact_label = format!("涉案文件 #{} ({})", entry.id, entry.name);
                     security.artifact_sha256 = entry.sha256.clone();
                 }
-                if let Ok(raw) = read_entry_window(dev.as_ref(), &entry, 0, 256) {
+                if let Some(raw) = meta.entry_source(&entry.source_id).and_then(|s| sea_tool::block_dev::read_source_entry_window(&case_dir, &state.device_pool, s, &entry, 0, 256).ok()) {
                     if !raw.is_empty() {
                         let (redacted_window_bytes, masked_flags) =
                             mask_raw_preview_bytes(&raw, policy);
@@ -4290,7 +4274,7 @@ fn update_case_finding_status_and_sync(
                 if let Some(fid) = updated.resolved_file_id {
                     let _ = inspect_and_persist_file_id(
                         &case_dir,
-                        state.active_device.as_deref(),
+                        &state.device_pool,
                         fid,
                     );
                 }
@@ -4753,36 +4737,6 @@ fn sync_mcp_telemetry_ui(win: &MainWindow, tracker: &McpDirectionTracker) {
     }
 }
 
-fn carved_hit_ext(kind: &str) -> &'static str {
-    let lower = kind.to_ascii_lowercase();
-    if lower.contains("jpeg") || lower.contains("jpg") {
-        "jpg"
-    } else if lower.contains("png") {
-        "png"
-    } else if lower.contains("gif") {
-        "gif"
-    } else if lower.contains("bmp") {
-        "bmp"
-    } else if lower.contains("pdf") {
-        "pdf"
-    } else if lower.contains("zip") || lower.contains("ooxml") || lower.contains("docx") {
-        "zip"
-    } else if lower.contains("ole2") || lower.contains("doc") {
-        "doc"
-    } else if lower.contains("rar") {
-        "rar"
-    } else if lower.contains("7z") {
-        "7z"
-    } else if lower.contains("sqlite") {
-        "sqlite"
-    } else if lower.contains("elf") {
-        "elf"
-    } else if lower.contains("pe") || lower.contains("mz") || lower.contains("exe") {
-        "exe"
-    } else {
-        "bin"
-    }
-}
 
 fn spawn_custom_rule_scan(
     w: &MainWindow,
@@ -4895,7 +4849,7 @@ fn spawn_custom_rule_scan(
                     }
                     dispatch_file_search_async(&ui, &st, false);
                     if let (Some(sel), Some(rt)) = (st.selected_entry.as_ref(), st.query_runtime.as_ref()) {
-                        rt.request_file_detail(sel.id, st.active_device.clone(), enc);
+                        rt.request_file_detail(sel.id, enc);
                     }
                     sync_audit_count_and_report_ui(&ui, &st);
                     show_toast(
@@ -4925,16 +4879,25 @@ fn sync_mutated_case_into_ui(
 
     let case_dir = PathBuf::from(&cur_meta.case_dir);
     if let Ok(fresh_meta) = load_case_meta(&case_dir) {
-        if let Some(source) = &fresh_meta.source_image {
-            sync_verification_ui(win, source);
+        let source_changed = fresh_meta.active_source().map(|s| (&s.source_id, &s.path))
+            != cur_meta.active_source().map(|s| (&s.source_id, &s.path));
+        if source_changed {
+            reset_raw_search(win, &mut st);
+            st.workbench_sector = 0;
         }
+        st.active_device = fresh_meta.active_source()
+            .and_then(|s| st.device_pool.get_or_open(&case_dir, s).ok());
+        st.active_volume = active_source_volume(&case_dir, &fresh_meta);
         st.active_case = Some(fresh_meta);
-    }
-    if let Ok(store) = CaseSqliteStore::open_or_create(&case_dir) {
-        if let Ok(Some((_, _, vol))) = store.load_volume_state() {
-            st.active_volume = Some(vol.clone());
-            sync_struct_ui(win, &vol);
+        if source_changed {
+            apply_loaded_case_ui(win, state_rc, &mut st);
+            return;
         }
+        if let Some(source) = st.active_case.as_ref().and_then(CaseMeta::active_source) {
+            sync_source_header(win, source);
+        }
+        sync_struct_ui(win, st.active_volume.as_ref().unwrap_or(&VolumeAnalysis::default()));
+        sync_multi_source_ui(win, &mut st);
     }
 
     sync_filter_badges_and_dropdowns(win, Some(&case_dir), false, &mut st);
@@ -4960,7 +4923,7 @@ fn sync_mutated_case_into_ui(
         sync_carved_ui_only(win, &case_dir);
         sync_artifacts_and_graph_ui(win, Some(&case_dir));
         if let (Some(sel), Some(rt)) = (st.selected_entry.as_ref(), st.query_runtime.as_ref()) {
-            rt.request_file_detail(sel.id, st.active_device.clone(), enc);
+            rt.request_file_detail(sel.id, enc);
         }
     }
     sync_audit_count_and_report_ui(win, &st);
@@ -6380,6 +6343,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ("SHA256_REVERIFY_CANCEL", AuditStatus::Warn)
                 } else {
                     match &res {
+                        Ok(r) if r.baseline_established => ("SHA256_BASELINE_ESTABLISHED", AuditStatus::Success),
                         Ok(r) if r.is_match => ("SHA256_REVERIFY_PASS", AuditStatus::Success),
                         _ => ("SHA256_REVERIFY_FAIL", AuditStatus::Warn),
                     }
@@ -6413,12 +6377,14 @@ fn main() -> Result<(), slint::PlatformError> {
                             sync_audit_count_and_report_ui(&ui, &st);
                             show_toast(
                                 &ui,
-                                if r.is_match {
+                                if r.baseline_established {
+                                    "已固定首个 SHA-256 基准，可再次读取镜像复核"
+                                } else if r.is_match {
                                     "SHA-256 复核一致通过"
                                 } else {
                                     "警告：复核哈希与初算不一致！"
                                 },
-                                !r.is_match,
+                                !r.is_match && !r.baseline_established,
                             );
                         }
                         Err(e) => {
@@ -6510,9 +6476,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         Some(d) => d,
                         None => open_image_device(Path::new(&source.path))?,
                     };
-                    export_raw_dd_image_cancellable(
+                    export_raw_dd_image_for_source(
                         dev.as_ref(),
                         &case_dir,
+                        Some(&source),
                         &actor,
                         None,
                         Some(&out_name),
@@ -6661,9 +6628,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.active_volume
                     .as_ref()
                     .and_then(|vol| {
-                        (idx >= 0).then(|| vol.partitions.get(idx as usize)).flatten()
+                        let p = vol.partitions.get(usize::try_from(idx).ok()?)?;
+                        Some((p.index, analysis_sector_to_lba(p.start_sector, vol.container.logical_sector_size)))
                     })
-                    .map(|p| (p.index, p.start_sector))
             };
             w.set_sector_template_index(0);
             if let Some((p_idx, sec)) = target_part {
@@ -6734,6 +6701,7 @@ fn main() -> Result<(), slint::PlatformError> {
         win.on_sector_anchor_clicked(move |kind| {
             let Some(w) = weak.upgrade() else { return };
             let mut st = st_rc.lock().unwrap();
+            let device_sector_size = st.active_device.as_ref().map_or(512, |d| d.sector_size());
             match kind {
                 0 => {
                     st.workbench_sector = 0;
@@ -6747,7 +6715,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     st.workbench_sector = st
                         .active_volume
                         .as_ref()
-                        .map(|v| v.active_dbr_sector)
+                        .map(|v| analysis_sector_to_lba(v.active_dbr_sector, v.container.logical_sector_size))
                         .unwrap_or(0);
                     w.set_sector_template_index(0);
                 }
@@ -6755,10 +6723,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     // FAT1 or NTFS $MFT physical sector
                     if let Some(bpb) = st.active_volume.as_ref().and_then(|v| v.bpb.as_ref()) {
                         if let Some(fat1) = bpb.fat1_sector {
-                            st.workbench_sector = fat1;
+                            st.workbench_sector = analysis_sector_to_lba(fat1, device_sector_size);
                             w.set_sector_template_index(0);
                         } else if let Some(mft) = bpb.mft_start_sector {
-                            st.workbench_sector = mft;
+                            st.workbench_sector = analysis_sector_to_lba(mft, device_sector_size);
                             w.set_sector_template_index(SectorTemplateKind::MftRecord.to_index());
                         }
                     }
@@ -6766,7 +6734,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 4 => {
                     if let Some(bpb) = st.active_volume.as_ref().and_then(|v| v.bpb.as_ref()) {
                         if let Some(fdt) = bpb.fdt_sector {
-                            st.workbench_sector = fdt;
+                            st.workbench_sector = analysis_sector_to_lba(fdt, device_sector_size);
                             w.set_sector_template_index(SectorTemplateKind::FatDir.to_index());
                         }
                     }
@@ -6925,7 +6893,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         Some(d) => d,
                         None => open_image_device(Path::new(&source.path))?,
                     };
-                    export_raw_range_from_device(dev.as_ref(), &case_dir, &actor, off, len, None)
+                    export_raw_range_for_source(dev.as_ref(), &case_dir, Some(&source), &actor, off, len, None)
                 })();
 
                 let _ = weak_bg.upgrade_in_event_loop(move |ui| {
@@ -7067,7 +7035,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let st_bg = st_rc.clone();
             std::thread::spawn(move || {
                 let weak_prog = weak_bg.clone();
-                let cdir_prog = case_dir.clone();
                 let mut last_tick = Instant::now();
                 let res = (|| {
                     let dev = match cached_dev {
@@ -7086,9 +7053,10 @@ fn main() -> Result<(), slint::PlatformError> {
                                     format_human_bytes(done),
                                     format_human_bytes(total)
                                 );
-                                let origin = cdir_prog.clone();
+                                let task = cancel.clone();
+                                let state = st_bg.clone();
                                 let _ = weak_prog.upgrade_in_event_loop(move |ui| {
-                                    if showing_case(&ui, &origin) {
+                                    if state.lock().unwrap().raw_search_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &task)) {
                                         ui.set_raw_search_status(SharedString::from(txt));
                                     }
                                 });
@@ -7099,6 +7067,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
                 let was_cancelled = cancel.load(Ordering::Relaxed);
                 let _ = weak_bg.upgrade_in_event_loop(move |ui| {
+                    let mut st = st_bg.lock().unwrap();
+                    if !st.raw_search_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) { return; }
+                    st.raw_search_cancel = None;
                     ui.set_raw_search_running(false);
                     if !showing_source(&ui, &case_dir, &source) {
                         return;
@@ -7115,7 +7086,6 @@ fn main() -> Result<(), slint::PlatformError> {
                             };
                             ui.set_raw_search_status(SharedString::from(status));
                             sync_raw_search_hits_ui(&ui, &hits);
-                            let mut st = st_bg.lock().unwrap();
                             st.raw_search_hits_cache = hits;
                         }
                         Err(err) => {
@@ -7374,7 +7344,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let enc = current_file_encoding(&w);
             let st = st_rc.lock().unwrap();
             if let Some(rt) = st.query_runtime.as_ref() {
-                rt.request_file_detail(id as usize, st.active_device.clone(), enc);
+                rt.request_file_detail(id as usize, enc);
             }
         });
     }
@@ -7465,9 +7435,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(entry) = st.selected_entry.clone() else { return };
             let next_off = st.preview_offset.saturating_sub(4096);
             st.preview_offset = next_off;
-            let dev = st.active_device.clone();
             if let Some(rt) = st.query_runtime.as_ref() {
-                rt.request_file_window(entry, dev, next_off, enc);
+                rt.request_file_window(entry, next_off, enc);
             }
         });
     }
@@ -7482,9 +7451,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let next_off = st.preview_offset.saturating_add(4096);
             if next_off < entry.size {
                 st.preview_offset = next_off;
-                let dev = st.active_device.clone();
                 if let Some(rt) = st.query_runtime.as_ref() {
-                    rt.request_file_window(entry, dev, next_off, enc);
+                    rt.request_file_window(entry, next_off, enc);
                 }
             }
         });
@@ -7495,19 +7463,19 @@ fn main() -> Result<(), slint::PlatformError> {
         win.on_file_encoding_changed(move || {
             let Some(w) = weak.upgrade() else { return };
             let enc = current_file_encoding(&w);
-            let (entry, dev, offset, rt) = {
+            let (entry, reader, offset, rt) = {
                 let st = st_rc.lock().unwrap();
                 let Some(e) = st.selected_entry.clone() else { return };
                 (
-                    e,
-                    st.active_device.clone(),
+                    e.clone(),
+                    entry_reader(&st, &e),
                     st.preview_offset,
                     st.query_runtime.clone(),
                 )
             };
-            content_preview::update(&w, Some(&entry), dev.as_ref(), enc);
+            content_preview::update(&w, Some(&entry), reader, enc);
             if let Some(rt) = rt {
-                rt.request_file_window(entry, dev, offset, enc);
+                rt.request_file_window(entry, offset, enc);
             }
         });
     }
@@ -7516,9 +7484,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let st_rc = state.clone();
         win.on_jump_selected_file_sector(move || {
             let Some(w) = weak.upgrade() else { return };
+            let entry = st_rc.lock().unwrap().selected_entry.clone();
+            let Some(entry) = entry else { return };
+            if !select_anchor_source(&w, &st_rc, &entry.source_id) { return; }
             let st = st_rc.lock().unwrap();
             let sec_jump_opt = {
-                let Some(entry) = st.selected_entry.clone() else { return };
                 let sec_size = st
                     .active_device
                     .as_ref()
@@ -7553,41 +7523,20 @@ fn main() -> Result<(), slint::PlatformError> {
             if w.get_is_busy() {
                 return;
             }
-            let (case_dir, actor, source, entry, offset, cached_dev) = {
+            let (request, offset) = {
                 let st = st_rc.lock().unwrap();
-                let Some(meta) = &st.active_case else { return };
-                let Some(src) = &meta.source_image else { return };
-                let Some(entry) = st.selected_entry.clone() else { return };
-                (
-                    PathBuf::from(&meta.case_dir),
-                    meta.actor.clone(),
-                    src.clone(),
-                    entry,
-                    st.preview_offset,
-                    st.active_device.clone(),
-                )
+                (file_copy_request(&st, None), st.preview_offset)
             };
-            if entry.size == 0 || entry.extent_blob.is_empty() {
-                show_toast(&w, "当前文件无物理数据区间可供选块导出。", true);
-                return;
-            }
-            let dev = match cached_dev.or_else(|| open_image_device(Path::new(&source.path)).ok()) {
-                Some(d) => d,
-                None => {
-                    show_toast(&w, "无法读取源镜像。", true);
-                    return;
-                }
+            let FileCopyRequest { case_dir, actor, source, entry, pool } = match request {
+                Ok(request) => request,
+                Err(err) => { show_toast(&w, &err, true); return; }
             };
-            let bytes = match read_entry_window(dev.as_ref(), &entry, offset, 4096) {
-                Ok(b) if !b.is_empty() => b,
-                Ok(_) => {
-                    show_toast(&w, "当前窗口为空（0 B）。", true);
-                    return;
-                }
-                Err(e) => {
-                    show_toast(&w, &e, true);
-                    return;
-                }
+            let bytes = match sea_tool::block_dev::read_source_entry_window(
+                &case_dir, &pool, &source, &entry, offset, 4096,
+            ) {
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                Ok(_) => { show_toast(&w, "当前窗口为空（0 B）。", true); return; }
+                Err(err) => { show_toast(&w, &err, true); return; }
             };
             let exports_dir = case_dir.join("exports");
             if let Err(e) = fs::create_dir_all(&exports_dir) {
@@ -7595,34 +7544,41 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             let fname = format!("file{}_win_0x{:08X}_{}B.bin", entry.id, offset, bytes.len());
-            let dest_abs = exports_dir.join(&fname);
-            if let Err(e) = fs::write(&dest_abs, &bytes) {
-                show_toast(&w, &format!("写入窗口块失败: {e}"), true);
-                return;
-            }
+            let result = (|| {
+                let mut temp = tempfile::NamedTempFile::new_in(&exports_dir).map_err(|e| e.to_string())?;
+                temp.write_all(&bytes).map_err(|e| e.to_string())?;
+                publish_export_copy(temp, &exports_dir.join(fname))
+            })();
+            let dest_abs = match result {
+                Ok(path) => path,
+                Err(err) => { show_toast(&w, &err, true); return; }
+            };
+            let fname = dest_abs.file_name().unwrap_or_default().to_string_lossy();
             let sha256_hex = hex::encode(Sha256::digest(&bytes));
             let md5_hex = hex::encode(Md5::digest(&bytes));
             let rec = ExportRecord {
-                source_path: format!("{}@0x{:X}+{}", entry.path, offset, bytes.len()),
+                source_path: format!("[{}] {}@0x{:X}+{}", source.source_id, entry.path, offset, bytes.len()),
                 export_rel_path: format!("exports/{fname}"),
                 export_abs_path: dest_abs.to_string_lossy().replace('\\', "/"),
                 size_bytes: bytes.len() as u64,
                 sha256: sha256_hex.clone(),
                 exported_at_utc: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
             };
-            let _ = update_source_meta(&case_dir, &source, |m| m.exported_files.push(rec.clone()));
-            let _ = append_log(
+            let recorded = update_source_meta(&case_dir, &source, |m| m.exported_files.push(rec.clone())).and_then(|_| append_log(
                 &case_dir,
                 &actor,
                 "EXPORT_RAW_RANGE",
                 &format!(
-                    "{} [0x{offset:X}+{}] -> {} sha256={sha256_hex} md5={md5_hex}",
-                    entry.path,
-                    bytes.len(),
+                    "{} -> {} sha256={sha256_hex} md5={md5_hex}",
+                    rec.source_path,
                     rec.export_rel_path
                 ),
                 AuditStatus::Success,
-            );
+            ));
+            if let Err(err) = recorded {
+                show_toast(&w, &format!("副本已写入，记录失败：{err}"), true);
+                return;
+            }
             let mut st = st_rc.lock().unwrap();
             if let Ok(meta) = load_case_meta(&case_dir) {
                 st.active_case = Some(meta);
@@ -7978,7 +7934,7 @@ fn main() -> Result<(), slint::PlatformError> {
             w.set_audit_count(w.get_audit_count() + 1);
             let enc = current_file_encoding(&w);
             if let Some(rt) = st.query_runtime.as_ref() {
-                rt.request_file_detail(entry.id, st.active_device.clone(), enc);
+                rt.request_file_detail(entry.id, enc);
             }
             show_toast(&w, "人工研判批注已持久化至 case_index.db", false);
         });
@@ -7997,11 +7953,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             };
             let case_dir = PathBuf::from(&meta.case_dir);
-            let dev = match st.active_device.clone().or_else(|| {
-                meta.source_image
-                    .as_ref()
-                    .and_then(|s| open_image_device(Path::new(&s.path)).ok())
-            }) {
+            let dev = match meta.entry_source(&entry.source_id)
+                .and_then(|s| st.device_pool.get_or_open(&case_dir, s).ok()) {
                 Some(d) => d,
                 None => {
                     show_toast(&w, "当前案件未打开可读原始镜像。", true);
@@ -8075,11 +8028,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_toast(&w, "请先选择需要固定至证据篮的文件。", true);
                     return;
                 };
-                let dev = st.active_device.clone().or_else(|| {
-                    meta.source_image
-                        .as_ref()
-                        .and_then(|s| open_image_device(Path::new(&s.path)).ok())
-                });
+                let Some(src) = meta.entry_source(&entry.source_id) else {
+                    show_toast(&w, "该文件所属检材已不可用。", true); return;
+                };
+                let dev = st.device_pool.get_or_open(Path::new(&meta.case_dir), src).ok();
                 (meta, entry, dev, w.get_annotation_draft().trim().to_string())
             };
             let case_dir = PathBuf::from(&meta.case_dir);
@@ -8111,7 +8063,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
             if let Ok(Some(enriched)) =
-                inspect_and_persist_file_id(&case_dir, dev_opt.as_deref(), entry.id)
+                inspect_and_persist_file_id(&case_dir, &st_rc.lock().unwrap().device_pool, entry.id)
             {
                 entry = enriched;
             }
@@ -8141,7 +8093,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 entry.physical_location
             );
             let reasoning = if draft_note.is_empty() {
-                "采证人员在 Stage 03 文件查验视图手动固定该文件为关键物证，并已核验物理锚点与哈希值。".to_string()
+                "采证人员在文件查验视图将该条目加入证据篮，定位和哈希见原始摘录。".to_string()
             } else {
                 draft_note.clone()
             };
@@ -8367,11 +8319,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let case_dir = PathBuf::from(&meta.case_dir);
             let Ok(store) = CaseSqliteStore::open_or_create(&case_dir) else { return };
             let Ok(Some(hit)) = store.get_carved_hit_by_id(hit_id.max(0) as u64) else { return };
-            let dev_opt = st.active_device.clone().or_else(|| {
-                meta.source_image
-                    .as_ref()
-                    .and_then(|s| open_image_device(Path::new(&s.path)).ok())
-            });
+            let dev_opt = meta.entry_source(&hit.source_id)
+                .and_then(|src| st.device_pool.get_or_open(&case_dir, src).ok());
             let preview_text = if let Some(dev) = dev_opt {
                 let to_read = (hit.estimated_size.max(512)).min(4096) as usize;
                 let max_avail = dev.logical_size().saturating_sub(hit.disk_offset);
@@ -8407,10 +8356,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if w.get_is_busy() {
                 return;
             }
-            let (case_dir, actor, src, cached_dev, hit) = {
+            let (case_dir, actor, src, pool, hit) = {
                 let st = st_rc.lock().unwrap();
                 let Some(meta) = &st.active_case else { return };
-                let Some(src) = &meta.source_image else { return };
                 let case_dir = PathBuf::from(&meta.case_dir);
                 let Ok(store) = CaseSqliteStore::open_or_create(&case_dir) else { return };
                 let Ok(Some(hit)) = store.get_carved_hit_by_id(hit_id.max(0) as u64) else {
@@ -8421,7 +8369,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_toast(&w, "雕复命中大小异常或超过 256 MB 导出上限。", true);
                     return;
                 }
-                (case_dir, meta.actor.clone(), src.clone(), st.active_device.clone(), hit)
+                let Some(src) = meta.entry_source(&hit.source_id) else {
+                    show_toast(&w, "该雕复命中所属检材已不可用。", true); return;
+                };
+                (case_dir, meta.actor.clone(), src.clone(), st.device_pool.clone(), hit)
             };
 
             w.set_is_busy(true);
@@ -8431,64 +8382,16 @@ fn main() -> Result<(), slint::PlatformError> {
             let st_bg = st_rc.clone();
             std::thread::spawn(move || {
                 let res: Result<ExportRecord, String> = (|| {
-                    let dev = match cached_dev {
-                        Some(d) => d,
-                        None => open_image_device(Path::new(&src.path))?,
-                    };
-                    let exports_dir = case_dir.join("exports");
-                    fs::create_dir_all(&exports_dir).map_err(|e| format!("创建 exports 目录失败: {e}"))?;
-                    let safe_kind = hit
-                        .signature_kind
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
-                        .collect::<String>();
-                    let ext = carved_hit_ext(&hit.signature_kind);
-                    let fname = format!("carved_{}_{safe_kind}.{ext}", hit.id);
-                    let dest_abs = exports_dir.join(&fname);
-                    let mut file = fs::File::create(&dest_abs)
-                        .map_err(|e| format!("创建导出文件失败: {e}"))?;
-                    let mut hasher = Sha256::new();
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let total = hit
-                        .estimated_size
-                        .min(dev.logical_size().saturating_sub(hit.disk_offset));
-                    let mut written = 0u64;
-                    while written < total {
-                        let to_read = ((total - written) as usize).min(buf.len());
-                        let n = dev
-                            .read_at(hit.disk_offset + written, &mut buf[..to_read])
-                            .map_err(|e| format!("读取雕复数据失败: {e}"))?;
-                        if n == 0 {
-                            break;
-                        }
-                        file.write_all(&buf[..n]).map_err(|e| format!("写入导出文件失败: {e}"))?;
-                        hasher.update(&buf[..n]);
-                        written += n as u64;
-                    }
-                    file.flush().map_err(|e| format!("刷新导出文件失败: {e}"))?;
-                    let sha256 = hex::encode(hasher.finalize());
-                    let rec = ExportRecord {
-                        source_path: format!("carved://{}/sector_{}", hit.id, hit.sector),
-                        export_rel_path: format!("exports/{fname}"),
-                        export_abs_path: dest_abs.to_string_lossy().replace('\\', "/"),
-                        size_bytes: written,
-                        sha256: sha256.clone(),
-                        exported_at_utc: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-                    };
-                    update_source_meta(&case_dir, &src, |m| m.exported_files.push(rec.clone()))?;
-                    let _ = append_log(
-                        &case_dir,
-                        &actor,
-                        "EXPORT_CARVED",
-                        &format!("{} -> {} ({written} B, sha256={sha256})", rec.source_path, rec.export_rel_path),
-                        AuditStatus::Success,
-                    );
-                    Ok(rec)
+                    let dev = pool.get_or_open(&case_dir, &src)?;
+
+                    sea_tool::sector_workbench::export_carved_copy(
+                        dev.as_ref(), &case_dir, &src, &hit, &actor, "EXPORT_CARVED",
+                    )
                 })();
 
                 let _ = weak_bg.upgrade_in_event_loop(move |ui| {
                     ui.set_is_busy(false);
-                    if !showing_source(&ui, &case_dir, &src) {
+                    if !showing_case(&ui, &case_dir) {
                         return;
                     }
                     match res {
@@ -10075,12 +9978,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let switch_active = move |sid: String, stay_on_struct: bool| {
             let Some(w) = weak.upgrade() else { return };
             let mut st = st_rc.lock().unwrap();
-            let Some(mut meta) = st.active_case.clone() else { return };
-            if meta.set_active_source(&sid).is_err() {
-                return;
-            }
-            let case_dir = PathBuf::from(&meta.case_dir);
-            let _ = save_case_meta(&case_dir, &meta);
+            let Some(case_dir) = st.active_case.as_ref().map(|m| PathBuf::from(&m.case_dir)) else { return };
+            let meta = match select_case_source(&case_dir, &sid) {
+                Ok(meta) => meta,
+                Err(err) => { show_toast(&w, &err, true); return; }
+            };
             let src_opt = meta.active_source().cloned();
             let cached_dev = src_opt
                 .as_ref()
@@ -10093,30 +9995,12 @@ fn main() -> Result<(), slint::PlatformError> {
             st.active_device = cached_dev;
             st.active_volume = vol_opt.clone();
             st.workbench_sector = 0;
+            reset_raw_search(&w, &mut st);
             if let Some(src) = src_opt.as_ref() {
-                let fname = Path::new(&src.path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&src.path);
-                let prefix: String = src.initial_sha256.chars().take(16).collect();
-                w.set_source_filename(SharedString::from(fname));
-                w.set_source_path(SharedString::from(&src.path));
-                w.set_source_format_size(SharedString::from(format!(
-                    "{} ({}) · {} ({} B)",
-                    src.container_format,
-                    src.kind.display_label(),
-                    format_human_bytes(src.total_bytes),
-                    src.total_bytes
-                )));
-                w.set_source_sha256(SharedString::from(&src.initial_sha256));
-                w.set_source_md5(SharedString::from(&src.initial_md5));
-                w.set_sha256_prefix(SharedString::from(prefix));
-                sync_verification_ui(&w, src);
+                sync_source_header(&w, src);
             }
-            if let Some(vol) = vol_opt {
-                sync_struct_ui(&w, &vol);
-                refresh_sector_workbench_ui(&w, &mut st);
-            }
+            sync_struct_ui(&w, vol_opt.as_ref().unwrap_or(&VolumeAnalysis::default()));
+            refresh_sector_workbench_ui(&w, &mut st);
             sync_multi_source_ui(&w, &mut st);
             if stay_on_struct {
                 w.set_active_stage(1);
@@ -10263,7 +10147,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let enc = current_file_encoding(&w);
             let st = st_rc.lock().unwrap();
             if let Some(rt) = st.query_runtime.as_ref() {
-                rt.request_file_detail(fid as usize, st.active_device.clone(), enc);
+                rt.request_file_detail(fid as usize, enc);
             }
         });
     }
@@ -10359,6 +10243,11 @@ fn main() -> Result<(), slint::PlatformError> {
                             .as_ref()
                             .is_some_and(|m| m.case_dir == fresh_meta.case_dir)
                         {
+                            if let Some(src) = fresh_meta.active_source() {
+                                if !showing_source(&w, &cdir, src) {
+                                    sync_source_header(&w, src);
+                                }
+                            }
                             st.active_case = Some(fresh_meta.clone());
                             if st.active_volume.is_none() {
                                 if let Some(sid) = fresh_meta.active_source_id.as_deref() {
@@ -10510,6 +10399,41 @@ mod tests {
         assert!(!win.get_chain_valid());
         assert!(win.get_markdown_preview().contains("审计日志为空"));
         assert!(win.get_markdown_blocks().row_count() > 0);
+
+        // Same path and byte offset in two sources: the UI must read and export the selected row's owner.
+        let mut state = state;
+        let case = sea_tool::case_store::create_case(temp.path(), "dual", "tester").unwrap();
+        let dir = PathBuf::from(case.case_dir);
+        let first = temp.path().join("a.bin");
+        let second = temp.path().join("b.bin");
+        fs::write(&first, b"1111").unwrap();
+        fs::write(&second, b"2222").unwrap();
+        let (_, a) = register_source(&dir, &first, None, Some(EvidenceKind::StandaloneArtifact), None, None).unwrap();
+        let (meta, b) = register_source(&dir, &second, None, Some(EvidenceKind::StandaloneArtifact), None, None).unwrap();
+        assert_eq!(meta.active_source().unwrap().source_id, a.source_id);
+        let mut entry = ForensicFileEntry {
+            source_id: b.source_id.clone(), name: "same.txt".into(), path: "/same.txt".into(),
+            size: 4, first_sector: Some(0), sha256: "Pending".into(), ..Default::default()
+        };
+        state.active_case = Some(meta);
+        state.selected_entry = Some(entry.clone());
+        let reader = entry_reader(&state, &entry).unwrap();
+        assert_eq!(reader.read(&entry, 0, 4).unwrap(), b"2222");
+        let req = file_copy_request(&state, None).unwrap();
+        let copy = export_source_entry_copy(&req.pool, &req.source, &req.entry, &req.case_dir, &req.actor).unwrap();
+        assert_eq!(fs::read(copy.export_abs_path).unwrap(), b"2222");
+        assert_eq!(copy.source_path, format!("[{}] /same.txt", b.source_id));
+        entry.source_id = "src-removed".into();
+        state.selected_entry = Some(entry.clone());
+        assert!(file_copy_request(&state, None).is_err());
+        assert!(entry_reader(&state, &entry).is_none());
+        entry.source_id.clear();
+        assert_eq!(entry_reader(&state, &entry).unwrap().read(&entry, 0, 4).unwrap(), b"1111");
+        win.set_expected_hash_input("previous hash".into());
+        sync_source_header(&win, &b);
+        assert!(win.get_expected_hash_input().is_empty());
+        assert_eq!(analysis_sector_to_lba(80, 4096), 10);
+        assert_eq!(analysis_sector_to_lba(80, 512), 80);
 
         // Verify Browse Mode renders vertically aligned table columns across variable-length rows
         let table_md = "\

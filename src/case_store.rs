@@ -301,6 +301,19 @@ impl CaseMeta {
         self.sources.first().or(self.source_image.as_ref())
     }
 
+    /// Indexed rows without an id belong to the original single-source schema.
+    pub fn entry_source(&self, id: &str) -> Option<&SourceEvidenceMeta> {
+        let id = match id.trim() {
+            "" => "src-001",
+            id => id,
+        };
+        self.sources.iter().find(|s| s.source_id == id).or_else(|| {
+            self.source_image.as_ref().filter(|s| {
+                s.source_id == id || (s.source_id.is_empty() && id == "src-001")
+            })
+        })
+    }
+
     pub fn find_source(&self, key: &str) -> Option<&SourceEvidenceMeta> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
@@ -576,6 +589,14 @@ pub(crate) fn save_meta_locked(case_dir: &Path, meta: &CaseMeta) -> Result<(), S
 pub fn save_case_meta(case_dir: &Path, meta: &CaseMeta) -> Result<(), String> {
     let _guard = lock_case(case_dir)?;
     save_meta_locked(case_dir, meta)
+}
+
+pub fn select_case_source(case_dir: &Path, source_id: &str) -> Result<CaseMeta, String> {
+    let _guard = lock_case(case_dir)?;
+    let mut meta = load_case_meta(case_dir)?;
+    meta.set_active_source(source_id)?;
+    save_meta_locked(case_dir, &meta)?;
+    Ok(meta)
 }
 
 pub fn unload_source(case_dir: &Path, expected: &SourceEvidenceMeta) -> Result<CaseMeta, String> {
@@ -1070,6 +1091,22 @@ pub fn register_derived_source(
     )?;
     if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
         src_meta.display_name = dn.to_string();
+    }
+    if src_meta.total_bytes > 0
+        && src_meta.total_bytes <= 512 * 1024 * 1024
+        && (src_meta.initial_sha256.is_empty() || src_meta.initial_sha256 == "Pending")
+    {
+        if let Ok((hres, plist)) =
+            crate::hasher::hash_parts_cancellable(&[valid_path.clone()], None, &mut |_, _| {})
+        {
+            src_meta.initial_sha256 = hres.sha256;
+            if !hres.md5.is_empty() {
+                src_meta.initial_md5 = hres.md5;
+            }
+            if !plist.is_empty() {
+                src_meta.parts = plist;
+            }
+        }
     }
 
     meta.sources.push(src_meta.clone());
@@ -1732,6 +1769,11 @@ pub fn check_physical_isolation_with_allow_roots(
         }
     }
 
+    // A directory source containing this case would index its own audit and export files.
+    if !ev_parts.is_empty() && case_parts.starts_with(&ev_parts) && canon_evidence.is_dir() {
+        return Err(format!("物理隔离阻断：证据目录包含当前案件 ({})", canon_case.display()));
+    }
+
     let allow_roots_cfg = match allow_roots_override {
         Some(v) => Some(v.to_string()),
         None => std::env::var("SEATOOL_ALLOW_EVIDENCE_ROOTS").ok(),
@@ -2051,6 +2093,8 @@ mod tests {
         let inside = case_dir.join("exports").join("leak.vhd");
         assert!(check_physical_isolation(case_dir, &inside).is_err());
 
+        assert!(check_physical_isolation(case_dir, &ws).is_err());
+
         // 4. Outside case directory allowed when no whitelist set
         let allowed_root = tmp.path().join("EV_ROOT");
         fs::create_dir_all(&allowed_root).unwrap();
@@ -2145,5 +2189,47 @@ mod tests {
         // Cap guard prevents loading oversized SQLite indexes into RAM via load_manifest
         let cap_err = load_manifest_with_cap(case_dir, 0).unwrap_err();
         assert!(cap_err.contains("超出全量内存清单上限"));
+    }
+
+    #[test]
+    fn derived_source_computes_initial_sha256_and_md5() {
+        use md5::Md5;
+        use sha2::{Digest, Sha256};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("WS");
+        let meta = create_case(&ws, "DerivedHashCheck", "alice").unwrap();
+        let case_dir = Path::new(&meta.case_dir);
+        let parent_img = tmp.path().join("parent.dd");
+        fs::write(&parent_img, b"PARENT_RAW_BYTES").unwrap();
+        let (_m1, parent_src) = register_source(
+            case_dir,
+            &parent_img,
+            Some("grp"),
+            Some(EvidenceKind::DiskImage),
+            None,
+            None,
+        )
+        .unwrap();
+        let derived_path = case_dir.join("exports").join("derived.bin");
+        fs::create_dir_all(derived_path.parent().unwrap()).unwrap();
+        let payload = b"DERIVED_EVIDENCE_HASH_CHECK_BYTES";
+        fs::write(&derived_path, payload).unwrap();
+
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let expected_md5 = hex::encode(Md5::digest(payload));
+
+        let (_meta2, child_src) = register_derived_source(
+            case_dir,
+            &derived_path,
+            &parent_src.source_id,
+            Some(1),
+            Some("grp"),
+            Some(EvidenceKind::StandaloneArtifact),
+            None,
+        )
+        .unwrap();
+        assert_eq!(child_src.initial_sha256, expected_sha);
+        assert_eq!(child_src.initial_md5, expected_md5);
     }
 }

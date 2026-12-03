@@ -47,6 +47,7 @@ pub struct FsScanOutput {
 pub struct PartitionScanBundle {
     pub fs_out: FsScanOutput,
     pub bitlocker_spec: Option<BitLockerUnlockSpec>,
+    pub bitlocker_devs: Vec<(u64, Arc<dyn VirtualBlockDevice>)>,
 }
 
 /// Reports built-in pure-Rust parser status without spawning external shell commands (Zero-Shell invariant).
@@ -411,32 +412,33 @@ fn scan_bitlocker_partition(
     tz: &TimezoneConfig,
     skip_hash_above_bytes: Option<u64>,
     creds: &[BitLockerCredential],
-) -> Option<Result<(FsScanOutput, BitLockerUnlockSpec), String>> {
+) -> Option<Result<(FsScanOutput, BitLockerUnlockSpec, u64, Arc<dyn VirtualBlockDevice>), String>> {
     let part_start_byte = part_start_sector.saturating_mul(SECTOR_SIZE);
     let _hdr = probe_bitlocker_header(parent_dev.as_ref(), part_start_byte)?;
     let cred = select_matching_bitlocker_cred(creds, partition_index, part_start_sector)?;
     let part_bytes = part_sector_count.saturating_mul(SECTOR_SIZE);
 
-    let bl_dev = match BitLockerBlockDevice::open(
+    let bl_concrete = match BitLockerBlockDevice::open(
         Arc::clone(parent_dev),
         part_start_byte,
         part_bytes,
         Some(partition_index),
         cred,
     ) {
-        Ok(d) => d,
+        Ok(d) => Arc::new(d),
         Err(e) => return Some(Err(e)),
     };
-    let unlock_spec = bl_dev.unlock_spec.clone();
-    let bl_stream = LvStreamAdapter { dev: &bl_dev };
+    let unlock_spec = bl_concrete.unlock_spec.clone();
+    let bl_dev: Arc<dyn VirtualBlockDevice> = bl_concrete;
+    let bl_stream = LvStreamAdapter { dev: bl_dev.as_ref() };
 
     let inner_res = if let Some(bpb) = parse_bpb_at_sector(&bl_stream, 0)
-        .or_else(|| probe_exfat_bpb(&bl_dev, 0))
-        .or_else(|| probe_embedded_ro_bpb(&bl_dev, 0))
+        .or_else(|| probe_exfat_bpb(bl_dev.as_ref(), 0))
+        .or_else(|| probe_embedded_ro_bpb(bl_dev.as_ref(), 0))
     {
-        scan_partition_via_device(&bl_dev, &bpb, partition_index, tz, skip_hash_above_bytes)
-    } else if probe_ext4_superblock(&bl_dev, 0).is_some() {
-        scan_ext4_volume_full(&bl_dev, 0, partition_index, skip_hash_above_bytes).map(
+        scan_partition_via_device(bl_dev.as_ref(), &bpb, partition_index, tz, skip_hash_above_bytes)
+    } else if probe_ext4_superblock(bl_dev.as_ref(), 0).is_some() {
+        scan_ext4_volume_full(bl_dev.as_ref(), 0, partition_index, skip_hash_above_bytes).map(
             |(files, alloc_map, extra_notes)| FsScanOutput {
                 files,
                 alloc_map,
@@ -445,7 +447,7 @@ fn scan_bitlocker_partition(
             },
         )
     } else {
-        Err("BitLocker 卷已成功解密，但内部未识别出 NTFS/FAT/exFAT/EXT4/SquashFS/CramFS/RomFS 文件系统。".to_string())
+        Err("BitLocker 卷解密后扇区 0 未识别出有效 NTFS/FAT/exFAT/EXT4/SquashFS/CramFS/RomFS 文件系统（若使用手动 FVEK，请核对传入的是已解封 FVEK 而非 VMK，或核对目标分区编号）。".to_string())
     };
 
     Some(inner_res.map(|mut out| {
@@ -472,7 +474,7 @@ fn scan_bitlocker_partition(
                 unlock_spec.unlock_mode.as_deref().unwrap_or("key")
             ),
         );
-        (out, unlock_spec)
+        (out, unlock_spec, part_start_byte, bl_dev)
     }))
 }
 
@@ -485,7 +487,10 @@ fn scan_partition_generic(
     tz: &TimezoneConfig,
     skip_hash_above_bytes: Option<u64>,
     bitlocker_creds: &[BitLockerCredential],
-) -> (Option<Result<FsScanOutput, String>>, Option<BitLockerUnlockSpec>) {
+) -> (
+    Option<Result<FsScanOutput, String>>,
+    Option<(BitLockerUnlockSpec, u64, Arc<dyn VirtualBlockDevice>)>,
+) {
     if let Some(bpb) = active_bpb {
         return (
             Some(scan_partition_via_device(dev, bpb, part.index, tz, skip_hash_above_bytes)),
@@ -531,7 +536,9 @@ fn scan_partition_generic(
             bitlocker_creds,
         ) {
             return match bl_res {
-                Ok((out, spec)) => (Some(Ok(out)), Some(spec)),
+                Ok((out, spec, part_start_byte, bl_dev)) => {
+                    (Some(Ok(out)), Some((spec, part_start_byte, bl_dev)))
+                }
                 Err(e) => (Some(Err(e)), None),
             };
         }
@@ -603,6 +610,7 @@ fn scan_all_partitions_inner(
     let mut merged_timeline: Vec<TimelineEvent> = Vec::new();
     let mut merged_notes: Vec<String> = Vec::new();
     let mut bitlocker_spec_out: Option<BitLockerUnlockSpec> = None;
+    let mut bitlocker_devs_out: Vec<(u64, Arc<dyn VirtualBlockDevice>)> = Vec::new();
 
     // Mark MBR/GPT sector 0 metadata
     merged_alloc.mark_byte_range(0, 512);
@@ -614,6 +622,7 @@ fn scan_all_partitions_inner(
             return Ok(PartitionScanBundle {
                 fs_out: out,
                 bitlocker_spec: None,
+                bitlocker_devs: Vec::new(),
             });
         }
         let fallback_part = volume.partitions.first().cloned().unwrap_or(crate::types::PartitionInfo {
@@ -623,7 +632,7 @@ fn scan_all_partitions_inner(
             type_desc: "Volume".to_string(),
             bootable: false,
         });
-        let (part_res, bl_spec) = scan_partition_generic(
+        let (part_res, bl_unlocked) = scan_partition_generic(
             dev,
             stream,
             bitlocker_parent,
@@ -635,9 +644,14 @@ fn scan_all_partitions_inner(
         );
         if let Some(res) = part_res {
             let out = res?;
+            let (bl_spec, bl_devs) = match bl_unlocked {
+                Some((spec, p_start, bl_dev)) => (Some(spec), vec![(p_start, bl_dev)]),
+                None => (None, Vec::new()),
+            };
             return Ok(PartitionScanBundle {
                 fs_out: out,
                 bitlocker_spec: bl_spec,
+                bitlocker_devs: bl_devs,
             });
         }
         if probe_bitlocker_header(dev, fallback_part.start_sector.saturating_mul(SECTOR_SIZE)).is_some() {
@@ -653,6 +667,7 @@ fn scan_all_partitions_inner(
                     extra_notes: merged_notes,
                 },
                 bitlocker_spec: None,
+                bitlocker_devs: Vec::new(),
             });
         }
         if fallback_part.type_desc.contains("ZFS")
@@ -676,6 +691,7 @@ fn scan_all_partitions_inner(
                     extra_notes: merged_notes,
                 },
                 bitlocker_spec: None,
+                bitlocker_devs: Vec::new(),
             });
         }
         return Err("未获得有效 BPB 参数。".to_string());
@@ -694,7 +710,7 @@ fn scan_all_partitions_inner(
             vol_s == part.start_sector || b.dbr_sector == part.start_sector
         });
 
-        let (part_res, bl_spec) = scan_partition_generic(
+        let (part_res, bl_unlocked) = scan_partition_generic(
             dev,
             stream,
             bitlocker_parent,
@@ -704,8 +720,11 @@ fn scan_all_partitions_inner(
             skip_hash_above_bytes,
             bitlocker_creds,
         );
-        if bl_spec.is_some() && bitlocker_spec_out.is_none() {
-            bitlocker_spec_out = bl_spec;
+        if let Some((spec, p_start, bl_dev)) = bl_unlocked {
+            if bitlocker_spec_out.is_none() {
+                bitlocker_spec_out = Some(spec);
+            }
+            bitlocker_devs_out.push((p_start, bl_dev));
         }
 
         let part_out_opt = match part_res {
@@ -767,6 +786,7 @@ fn scan_all_partitions_inner(
                     extra_notes: merged_notes,
                 },
                 bitlocker_spec: bitlocker_spec_out,
+                bitlocker_devs: bitlocker_devs_out,
             });
         }
         return Err("多分区卷中未能成功解析任何文件系统。".to_string());
@@ -787,6 +807,7 @@ fn scan_all_partitions_inner(
             extra_notes: merged_notes,
         },
         bitlocker_spec: bitlocker_spec_out,
+        bitlocker_devs: bitlocker_devs_out,
     })
 }
 
@@ -821,6 +842,29 @@ pub fn read_entry_bytes_via_device(
         return read_embedded_ro_window(dev, &entry.extent_blob, offset, len);
     }
     read_from_extent_blob(dev, &entry.extent_blob, entry.size, offset, len)
+}
+
+/// Reads an arbitrary byte window from `entry`, transparently routing `BLKR`-wrapped BitLocker
+/// extents to the matching unlocked `BitLockerBlockDevice` when provided.
+pub fn read_entry_bytes_via_device_with_bitlocker(
+    dev: &dyn VirtualBlockDevice,
+    bl_devs: &[(u64, Arc<dyn VirtualBlockDevice>)],
+    entry: &ForensicFileEntry,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some((part_start, inner_blob)) = crate::block_dev::decode_bitlocker_extent(&entry.extent_blob) {
+        if let Some((_, bl_dev)) = bl_devs.iter().find(|(ps, _)| *ps == part_start) {
+            let mut inner_entry = entry.clone();
+            inner_entry.extent_blob = inner_blob.to_vec();
+            return read_entry_bytes_via_device(bl_dev.as_ref(), &inner_entry, offset, len);
+        }
+        return Err(format!(
+            "文件 '{}' 位于 BitLocker 加密分区（偏移 0x{:X}），尚未解锁该分区。",
+            entry.path, part_start
+        ));
+    }
+    read_entry_bytes_via_device(dev, entry, offset, len)
 }
 
 fn prepare_export_dest(
@@ -969,22 +1013,18 @@ pub fn export_entry_copy_from_device(
         .flush()
         .map_err(|e| format!("刷新导出副本失败: {e}"))?;
 
-    if written != entry.size {
-        return Err(format!(
-            "导出不完整：应有 {} 字节，实际读取 {written} 字节",
-            entry.size
-        ));
-    }
     let sha256 = hex::encode(sha.finalize());
-    if entry.sha256.len() == 64 && !entry.sha256.eq_ignore_ascii_case(&sha256) {
-        return Err("导出内容与索引 SHA-256 不一致".into());
-    }
+    finish_entry_copy(out_file, &dest_path, &safe_base, entry, case_dir, actor, written, sha256)
+}
+
+/// Publish an export atomically. Two callers requesting the same filename both retain their copy.
+pub fn publish_export_copy(mut out_file: tempfile::NamedTempFile, dest_path: &Path) -> Result<PathBuf, String> {
     out_file.as_file().sync_all().map_err(|e| e.to_string())?;
-    let mut candidate = dest_path.clone();
+    let mut candidate = dest_path.to_path_buf();
     let mut suffix = 0u64;
-    let dest_path = loop {
+    loop {
         match out_file.persist_noclobber(&candidate) {
-            Ok(_) => break candidate,
+            Ok(_) => return Ok(candidate),
             Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
                 out_file = err.file;
                 suffix += 1;
@@ -997,21 +1037,76 @@ pub fn export_entry_copy_from_device(
             }
             Err(err) => return Err(format!("发布导出副本失败: {}", err.error)),
         }
-    };
+    }
+}
+
+/// Use the same source-aware reader as MCP, preserving legacy NTFS resident stream recovery.
+pub fn export_source_entry_copy(
+    pool: &crate::block_dev::DevicePool,
+    source: &crate::case_store::SourceEvidenceMeta,
+    entry: &ForensicFileEntry,
+    case_dir: &Path,
+    actor: &str,
+) -> Result<ExportRecord, String> {
+    if entry.recoverability_state == "IndexSlack" || entry.sha256 == "IndexSlackOnly" {
+        return Err("该条目仅有索引元数据，无法导出正文。".into());
+    }
+    // Legacy rows may not carry the normalized source id yet.
+    let mut resolved = std::borrow::Cow::Borrowed(entry);
+    if entry.source_id.is_empty() {
+        resolved.to_mut().source_id = source.source_id.clone();
+    }
+    let entry = resolved.as_ref();
+    if entry.extent_blob.is_empty() && entry.size > 0 && entry.fs_kind == "NTFS" {
+        let dev = pool.get_or_open(case_dir, source)?;
+        let store = crate::case_sqlite::CaseSqliteStore::open_or_create(case_dir)?;
+        let vol = store.load_source_volume(&source.source_id)?.map(|(_, v)| v);
+        let bpb = vol.and_then(|v| v.bpb).unwrap_or_default();
+        export_entry_copy_from_device(dev.as_ref(), &bpb, entry, case_dir, actor)
+    } else {
+        let (dest, name) = prepare_export_dest(case_dir, entry)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().ok_or("缺少导出目录")?)
+            .map_err(|err| err.to_string())?;
+        let (written, digest, _) = crate::block_dev::stream_source_entry_slice_to_writer(
+            case_dir, pool, source, entry, 0, entry.size, &mut tmp,
+        )?;
+        finish_entry_copy(tmp, &dest, &name, entry, case_dir, actor, written, digest)
+    }
+}
+
+fn finish_entry_copy(
+    out_file: tempfile::NamedTempFile, dest_path: &Path, safe_base: &str, entry: &ForensicFileEntry,
+    case_dir: &Path, actor: &str, written: u64, sha256: String,
+) -> Result<ExportRecord, String> {
+    if written != entry.size {
+        return Err(format!(
+            "导出不完整：应有 {} 字节，实际读取 {written} 字节",
+            entry.size
+        ));
+    }
+    if entry.sha256.len() == 64 && !entry.sha256.eq_ignore_ascii_case(&sha256) {
+        return Err("导出内容与索引 SHA-256 不一致".into());
+    }
+    let dest_path = publish_export_copy(out_file, dest_path)?;
     let file_name = dest_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| safe_base.clone());
+        .unwrap_or_else(|| safe_base.to_owned());
     let rel_path = format!("exports/{file_name}");
     let abs_path = dest_path.to_string_lossy().replace('\\', "/");
 
+    let source_path = if entry.source_id.is_empty() {
+        entry.path.clone()
+    } else {
+        format!("[{}] {}", entry.source_id, entry.path)
+    };
     append_log(
         case_dir,
         actor,
         "FILE_EXPORT",
         &format!(
             "{} -> {} (SHA-256: {})",
-            entry.path,
+            source_path,
             rel_path,
             &sha256[..16]
         ),
@@ -1019,7 +1114,7 @@ pub fn export_entry_copy_from_device(
     )?;
 
     Ok(ExportRecord {
-        source_path: entry.path.clone(),
+        source_path,
         export_rel_path: rel_path,
         export_abs_path: abs_path,
         size_bytes: written,
@@ -1683,5 +1778,58 @@ mod tests {
         let txt_content = fs::read_to_string(&recovered_txt).unwrap();
         assert!(txt_content.contains("李长琦"));
         clear_readonly_if_exists(&recovered_txt);
+    }
+
+    #[test]
+    fn bitlocker_blkr_entry_reads_from_unlocked_device() {
+        use std::sync::Arc;
+
+        let raw_dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: 0x20_0000,
+                ..Default::default()
+            },
+            data: vec![0u8; 0x20_0000],
+        };
+        let mut bl_plain = vec![0u8; 4096];
+        let expected = b"DECRYPTED_BLKR_HELLO";
+        bl_plain[128..128 + expected.len()].copy_from_slice(expected);
+        let bl_dev: Arc<dyn VirtualBlockDevice> = Arc::new(MemDev {
+            info: ContainerInfo {
+                format_name: "BITLOCKER".to_string(),
+                logical_size: bl_plain.len() as u64,
+                ..Default::default()
+            },
+            data: bl_plain,
+        });
+
+        let vol_offset = 0x10_0000u64;
+        let entry = ForensicFileEntry {
+            id: 42,
+            path: "/vault.txt".to_string(),
+            name: "vault.txt".to_string(),
+            extension: "txt".to_string(),
+            size: expected.len() as u64,
+            extent_blob: crate::block_dev::bitlocker::encode_bitlocker_extent(
+                vol_offset,
+                &encode_extents(&[(0u64, 128u64, expected.len() as u64)]),
+            ),
+            ..Default::default()
+        };
+
+        let got = read_entry_bytes_via_device_with_bitlocker(
+            &raw_dev,
+            &[(vol_offset, bl_dev)],
+            &entry,
+            0,
+            expected.len(),
+        )
+        .unwrap();
+        assert_eq!(got, expected);
+
+        let err = read_entry_bytes_via_device_with_bitlocker(&raw_dev, &[], &entry, 0, expected.len())
+            .unwrap_err();
+        assert!(err.contains("BitLocker") || err.contains("解锁"), "{err}");
     }
 }

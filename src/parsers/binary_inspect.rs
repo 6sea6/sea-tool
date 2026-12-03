@@ -5,10 +5,11 @@
 //! - ESP32 partition tables (`0xAA 0x50` at `0x8000` / `0x9000`)
 
 use chrono::DateTime;
+use flate2::read::GzDecoder;
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use tempfile::NamedTempFile;
+use std::io::Read;
+use tempfile::TempDir;
 
 const MAX_EXTRACTED_BYTES: usize = 1024 * 1024;
 
@@ -57,11 +58,21 @@ fn format_unix_ns_utc(secs: i64, nsec: u32) -> String {
         .unwrap_or_else(|| format!("unix:{secs}.{nsec:09}"))
 }
 
-/// Dispatches structured binary inspection for SQLite 3, PE (`MZ`), PCAP, and ESP32 partition tables.
+/// Dispatches structured binary inspection for SQLite 3 (with optional `-wal` replay),
+/// BoltDB, PE (`MZ`), PCAP, ESP32 partition tables, and gzip/`gzexe` scripts.
 /// Returns `None` when `bytes` does not match any of these formats.
 pub fn try_extract_structured_binary(bytes: &[u8], filename_hint: &str) -> Option<String> {
+    try_extract_structured_binary_with_wal(bytes, None, filename_hint)
+}
+
+/// Dispatches structured binary inspection with an optional SQLite `-wal` sidecar buffer.
+pub fn try_extract_structured_binary_with_wal(
+    bytes: &[u8],
+    wal_bytes: Option<&[u8]>,
+    filename_hint: &str,
+) -> Option<String> {
     if bytes.starts_with(b"SQLite format 3\0") {
-        return inspect_sqlite_bytes(bytes, filename_hint);
+        return inspect_sqlite_bytes_with_wal(bytes, wal_bytes, filename_hint);
     }
     if let Some(bolt_out) = inspect_boltdb_bytes(bytes, filename_hint) {
         return Some(bolt_out);
@@ -82,7 +93,83 @@ pub fn try_extract_structured_binary(bytes: &[u8], filename_hint: &str) -> Optio
     if let Some(esp_out) = inspect_esp32_partition_table(bytes) {
         return Some(esp_out);
     }
+    if let Some(gz_out) = inspect_gzip_or_gzexe_bytes(bytes, filename_hint) {
+        return Some(gz_out);
+    }
     None
+}
+
+fn inspect_gzip_or_gzexe_bytes(bytes: &[u8], filename_hint: &str) -> Option<String> {
+    let (gz_off, kind_label) = if bytes.starts_with(&[0x1F, 0x8B, 0x08]) {
+        (0usize, "gzip")
+    } else if bytes.starts_with(b"#!") {
+        let probe_len = bytes.len().min(4096);
+        let head_slice = &bytes[..probe_len];
+        let gz_pos = head_slice.windows(3).position(|w| w == [0x1F, 0x8B, 0x08])?;
+        let preamble = String::from_utf8_lossy(&head_slice[..gz_pos]);
+        if !preamble.contains("gzip") && !preamble.contains("gzexe") && !preamble.contains("tail") {
+            return None;
+        }
+        (gz_pos, "gzexe")
+    } else {
+        return None;
+    };
+
+    let mut decoder = GzDecoder::new(&bytes[gz_off..]);
+    let mut decompressed = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_EXTRACTED_BYTES.saturating_sub(decompressed.len()));
+                decompressed.extend_from_slice(&chunk[..take]);
+                if decompressed.len() >= MAX_EXTRACTED_BYTES {
+                    break;
+                }
+            }
+            Err(_) => {
+                if decompressed.is_empty() {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    if decompressed.is_empty() {
+        return None;
+    }
+
+    // Avoid infinite recursion if decompressed payload starts with gzip again
+    if !decompressed.starts_with(&[0x1F, 0x8B, 0x08]) {
+        if let Some(nested) = try_extract_structured_binary(&decompressed, filename_hint) {
+            return Some(format!(
+                "=== {kind_label} Decompressed ({filename_hint}, {} B -> {} B) ===\n{nested}",
+                bytes.len(),
+                decompressed.len()
+            ));
+        }
+    }
+
+    let mut out = format!(
+        "=== {kind_label} Decompressed Stream ({filename_hint}, compressed={} B, decompressed={} B) ===\n",
+        bytes.len(),
+        decompressed.len()
+    );
+    let non_printable = decompressed
+        .iter()
+        .take(4096)
+        .filter(|&&b| b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t'))
+        .count();
+    if non_printable * 10 <= decompressed.len().min(4096) {
+        out.push_str(&String::from_utf8_lossy(&decompressed));
+    } else {
+        out.push_str(&format!(
+            "[binary payload, head_hex={}]\n",
+            hex::encode(&decompressed[..decompressed.len().min(64)])
+        ));
+    }
+    Some(truncate_to_cap(out, MAX_EXTRACTED_BYTES))
 }
 
 fn format_sqlite_cell(v: ValueRef<'_>) -> String {
@@ -112,17 +199,67 @@ fn format_sqlite_cell(v: ValueRef<'_>) -> String {
 }
 
 fn inspect_sqlite_bytes(bytes: &[u8], filename_hint: &str) -> Option<String> {
-    let mut tmp = NamedTempFile::new().ok()?;
-    tmp.write_all(bytes).ok()?;
-    tmp.flush().ok()?;
+    inspect_sqlite_bytes_with_wal(bytes, None, filename_hint)
+}
 
-    let conn = Connection::open_with_flags(
-        tmp.path(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+/// Inspects a SQLite 3 database buffer, optionally replaying an isolated `-wal` sidecar copy.
+pub fn inspect_sqlite_bytes_with_wal(
+    bytes: &[u8],
+    wal_bytes: Option<&[u8]>,
+    filename_hint: &str,
+) -> Option<String> {
+    let dir = TempDir::new().ok()?;
+    let db_path = dir.path().join("inspect.db");
+    let mut wal_merged = false;
+    let mut merged_bytes_opt: Option<Vec<u8>> = None;
 
-    let mut out = format!("=== SQLite 3 Database ({}, {} B) ===\n", filename_hint, bytes.len());
+    let conn = if let Some(wb) = wal_bytes.filter(|w| !w.is_empty()) {
+        let wal_path = dir.path().join("inspect.db-wal");
+        std::fs::write(&db_path, bytes).ok()?;
+        std::fs::write(&wal_path, wb).ok()?;
+        if let Ok(rw_conn) = Connection::open(&db_path) {
+            if rw_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok() {
+                wal_merged = true;
+            }
+            let _ = rw_conn.close();
+            merged_bytes_opt = std::fs::read(&db_path).ok();
+        }
+        Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?
+    } else {
+        // Standalone WAL-mode SQLite databases (header version bytes [18..20] == [2, 2]) fail
+        // SQLITE_OPEN_READ_ONLY on Windows when -shm cannot be created; patch to rollback-journal
+        // mode [1, 1] inside our isolated temporary copy so existing main-file pages open cleanly.
+        if bytes.len() >= 20 && bytes[18] == 2 && bytes[19] == 2 {
+            let mut patched = bytes.to_vec();
+            patched[18] = 1;
+            patched[19] = 1;
+            std::fs::write(&db_path, &patched).ok()?;
+            merged_bytes_opt = Some(patched);
+        } else {
+            std::fs::write(&db_path, bytes).ok()?;
+        }
+        Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?
+    };
+
+    let wal_note = if wal_merged {
+        format!(", +WAL merged ({} B)", wal_bytes.map_or(0, |w| w.len()))
+    } else {
+        String::new()
+    };
+    let mut out = format!(
+        "=== SQLite 3 Database ({}, {} B{}) ===\n",
+        filename_hint,
+        bytes.len(),
+        wal_note
+    );
     if let (Ok(ps), Ok(enc)) = (
         conn.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0)),
         conn.query_row("PRAGMA encoding", [], |r| r.get::<_, String>(0)),
@@ -199,7 +336,7 @@ fn inspect_sqlite_bytes(bytes: &[u8], filename_hint: &str) -> Option<String> {
         };
     }
 
-    let deleted_hits = extract_sqlite_deleted_artifacts(bytes);
+    let deleted_hits = extract_sqlite_deleted_artifacts(merged_bytes_opt.as_deref().unwrap_or(bytes));
     if !deleted_hits.is_empty() && out.len() < MAX_EXTRACTED_BYTES {
         out.push_str(&format!(
             "\n-- Deleted / Freeblock / Unallocated Artifacts ({} recovered fragments) --\n",
@@ -935,7 +1072,45 @@ fn inspect_pcap_bytes(bytes: &[u8]) -> Option<String> {
     Some(truncate_to_cap(out, MAX_EXTRACTED_BYTES))
 }
 
-fn inspect_esp32_partition_table(bytes: &[u8]) -> Option<String> {
+/// Parsed ESP32 partition table entry (`0xAA 0x50`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Esp32PartitionEntry {
+    pub label: String,
+    pub ptype: u8,
+    pub subtype: u8,
+    pub offset: u32,
+    pub size: u32,
+    pub flags: u32,
+}
+
+/// Extracted file entry from a LittleFS v2 partition inside an ESP32 flash image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Esp32LittleFsFile {
+    pub partition_label: String,
+    pub path: String,
+    pub size: usize,
+    /// Byte runs `(logical_offset, disk_offset_in_flash_image, length)`.
+    pub runs: Vec<(u64, u64, u64)>,
+}
+
+fn coalesce_flash_runs(runs: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
+    let mut out: Vec<(u64, u64, u64)> = Vec::with_capacity(runs.len());
+    for r in runs {
+        if r.2 == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.0 + last.2 == r.0 && last.1 + last.2 == r.1 {
+                last.2 += r.2;
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+fn parse_esp32_table_entries(bytes: &[u8]) -> Option<(usize, Vec<Esp32PartitionEntry>)> {
     let mut table_off = None;
     for off in [0x8000usize, 0x9000usize] {
         if bytes.len() >= off + 64 && bytes[off] == 0xAA && bytes[off + 1] == 0x50 {
@@ -944,18 +1119,12 @@ fn inspect_esp32_partition_table(bytes: &[u8]) -> Option<String> {
         }
     }
     let off = table_off?;
-    let mut out = format!("=== ESP32 Partition Table (offset=0x{off:X}) ===\n");
-    out.push_str("name | type | subtype | offset | size | flags\n");
     let mut pos = off;
     let mut count = 0usize;
-    let mut parsed_parts: Vec<(String, u8, u8, u32, u32)> = Vec::new();
+    let mut parsed_parts = Vec::new();
     while pos + 32 <= bytes.len() && count < 64 {
         let ent = &bytes[pos..pos + 32];
-        if ent[0] == 0xFF && ent[1] == 0xFF {
-            break;
-        }
-        if ent[0] == 0xEB && ent[1] == 0xEB {
-            out.push_str("(MD5 checksum record present)\n");
+        if (ent[0] == 0xFF && ent[1] == 0xFF) || (ent[0] == 0xEB && ent[1] == 0xEB) {
             break;
         }
         if ent[0] != 0xAA || ent[1] != 0x50 {
@@ -970,43 +1139,83 @@ fn inspect_esp32_partition_table(bytes: &[u8]) -> Option<String> {
             .iter()
             .position(|&b| b == 0 || b == 0xFF)
             .unwrap_or(16);
-        let label = String::from_utf8_lossy(&label_raw[..nul]);
+        let label = String::from_utf8_lossy(&label_raw[..nul]).to_string();
         let flags = u32_le(&ent[28..32]);
-        let type_str = match ptype {
+        parsed_parts.push(Esp32PartitionEntry {
+            label,
+            ptype,
+            subtype,
+            offset: p_off,
+            size: p_sz,
+            flags,
+        });
+        count += 1;
+        pos += 32;
+    }
+    if parsed_parts.is_empty() {
+        return None;
+    }
+    Some((off, parsed_parts))
+}
+
+/// Extracts ESP32 partition entries and all LittleFS v2 files with flash-image byte runs.
+pub fn extract_esp32_flash_index(
+    bytes: &[u8],
+) -> Option<(usize, Vec<Esp32PartitionEntry>, Vec<Esp32LittleFsFile>)> {
+    let (table_off, parts) = parse_esp32_table_entries(bytes)?;
+    let mut all_files = Vec::new();
+    for p in &parts {
+        let start = p.offset as usize;
+        let end = start.saturating_add(p.size as usize).min(bytes.len());
+        if start >= bytes.len() || end <= start {
+            continue;
+        }
+        let pslice = &bytes[start..end];
+        if let Some(files) = collect_littlefs_v2_files(pslice, &p.label, start) {
+            all_files.extend(files);
+        }
+    }
+    Some((table_off, parts, all_files))
+}
+
+fn inspect_esp32_partition_table(bytes: &[u8]) -> Option<String> {
+    let (off, parsed_parts) = parse_esp32_table_entries(bytes)?;
+    let mut out = format!("=== ESP32 Partition Table (offset=0x{off:X}) ===\n");
+    out.push_str("name | type | subtype | offset | size | flags\n");
+    for p in &parsed_parts {
+        let type_str = match p.ptype {
             0x00 => "app",
             0x01 => "data",
             _ => "other",
         };
         out.push_str(&format!(
-            "{label} | {type_str}(0x{ptype:02X}) | 0x{subtype:02X} | 0x{p_off:X} | 0x{p_sz:X} ({p_sz} B) | 0x{flags:X}\n"
+            "{} | {type_str}(0x{:02X}) | 0x{:02X} | 0x{:X} | 0x{:X} ({} B) | 0x{:X}\n",
+            p.label, p.ptype, p.subtype, p.offset, p.size, p.size, p.flags
         ));
-        parsed_parts.push((label.to_string(), ptype, subtype, p_off, p_sz));
-        count += 1;
-        pos += 32;
-    }
-    if count == 0 {
-        return None;
     }
 
-    for (label, ptype, subtype, p_off, p_sz) in &parsed_parts {
-        let start = *p_off as usize;
-        let end = start.saturating_add(*p_sz as usize).min(bytes.len());
+    for p in &parsed_parts {
+        let start = p.offset as usize;
+        let end = start.saturating_add(p.size as usize).min(bytes.len());
         if start >= bytes.len() || end <= start {
             continue;
         }
         let pslice = &bytes[start..end];
-        if let Some(lfs_out) = inspect_littlefs_v2(pslice, label, start) {
+        if let Some(lfs_out) = inspect_littlefs_v2(pslice, &p.label, start) {
             out.push('\n');
             out.push_str(&lfs_out);
-        } else if *ptype == 0x01 && *subtype == 0x02 {
-            if let Some(nvs_out) = inspect_esp_nvs(pslice, label) {
+        } else if p.ptype == 0x01 && p.subtype == 0x02 {
+            if let Some(nvs_out) = inspect_esp_nvs(pslice, &p.label) {
                 out.push('\n');
                 out.push_str(&nvs_out);
             }
-        } else if (*ptype == 0x01 && *subtype == 0x03) || label.eq_ignore_ascii_case("coredump") || *ptype == 0x00 {
+        } else if (p.ptype == 0x01 && p.subtype == 0x03)
+            || p.label.eq_ignore_ascii_case("coredump")
+            || p.ptype == 0x00
+        {
             let hints = extract_firmware_high_signal_lines(pslice, 24);
             if !hints.is_empty() {
-                out.push_str(&format!("\n-- Partition `{label}` High-Signal Strings --\n"));
+                out.push_str(&format!("\n-- Partition `{}` High-Signal Strings --\n", p.label));
                 for h in hints {
                     out.push_str(&format!("  {h}\n"));
                 }
@@ -1028,15 +1237,20 @@ fn ctz_block_ptrs(idx: usize) -> usize {
     }
 }
 
-fn read_littlefs_ctz(part: &[u8], block_size: usize, head_block: usize, file_size: usize) -> Option<Vec<u8>> {
+fn read_littlefs_ctz_with_runs(
+    part: &[u8],
+    block_size: usize,
+    part_off: usize,
+    head_block: usize,
+    file_size: usize,
+) -> Option<(Vec<u8>, Vec<(u64, u64, u64)>)> {
     let n_blocks = part.len() / block_size;
     if file_size == 0 {
-        return Some(Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
     if file_size > 2 * 1024 * 1024 || head_block >= n_blocks {
         return None;
     }
-    // Determine total blocks needed to hold `file_size`
     let mut cap = 0usize;
     let mut cnt = 0usize;
     while cap < file_size && cnt < n_blocks {
@@ -1070,13 +1284,19 @@ fn read_littlefs_ctz(part: &[u8], block_size: usize, head_block: usize, file_siz
     }
     chain.reverse();
     let mut out = Vec::with_capacity(file_size);
+    let mut runs = Vec::with_capacity(chain.len());
+    let mut logical_acc = 0u64;
     for (blk, ptr_cnt) in chain {
         let bstart = blk * block_size;
         let data_off = bstart + ptr_cnt * 4;
         let take = (file_size - out.len()).min(block_size - ptr_cnt * 4);
-        out.extend_from_slice(&part[data_off..data_off + take]);
+        if take > 0 {
+            out.extend_from_slice(&part[data_off..data_off + take]);
+            runs.push((logical_acc, (part_off + data_off) as u64, take as u64));
+            logical_acc += take as u64;
+        }
     }
-    Some(out)
+    Some((out, coalesce_flash_runs(runs)))
 }
 
 #[derive(Default, Clone)]
@@ -1085,10 +1305,14 @@ struct LfsMdirEntry {
     ftype: u16,
     dir_pair: Option<(usize, usize)>,
     inline_data: Option<Vec<u8>>,
+    /// `(in_block_data_offset, data_len)` within the chosen mdir block.
+    inline_loc: Option<(usize, usize)>,
     ctz_head: Option<(usize, usize)>,
 }
 
-fn parse_littlefs_mdir_block(blk: &[u8]) -> Option<(u32, BTreeMap<u16, LfsMdirEntry>, Option<(usize, usize)>)> {
+fn parse_littlefs_mdir_block(
+    blk: &[u8],
+) -> Option<(u32, BTreeMap<u16, LfsMdirEntry>, Option<(usize, usize)>)> {
     if blk.len() < 16 {
         return None;
     }
@@ -1117,39 +1341,37 @@ fn parse_littlefs_mdir_block(blk: &[u8]) -> Option<(u32, BTreeMap<u16, LfsMdirEn
             break;
         }
         any_valid = true;
+        let data_off = pos;
         let data = &blk[pos..pos + dsize];
         pos += dsize;
 
         match type3 {
-            0x0FF | 0x2FF | 0x500..=0x5FF | 0x7FF => {} // SUPERBLOCK / GLOBALS / CRC / NOOP
+            0x0FF | 0x2FF | 0x500..=0x5FF | 0x7FF => {}
             0x001 | 0x002 => {
-                // LFS_TYPE_REG | LFS_TYPE_DIR name
                 let ent = entries.entry(id).or_default();
                 ent.ftype = type3;
                 ent.name = String::from_utf8_lossy(data).to_string();
             }
             0x200 if dsize >= 8 => {
-                // LFS_TYPE_DIRSTRUCT
                 let b0 = u32_le(&data[0..4]) as usize;
                 let b1 = u32_le(&data[4..8]) as usize;
                 entries.entry(id).or_default().dir_pair = Some((b0, b1));
             }
             0x201 if id != 0x3FF => {
-                // LFS_TYPE_INLINESTRUCT
                 let ent = entries.entry(id).or_default();
                 ent.inline_data = Some(data.to_vec());
+                ent.inline_loc = Some((data_off, dsize));
                 ent.ctz_head = None;
             }
             0x202 if dsize >= 8 => {
-                // LFS_TYPE_CTZSTRUCT
                 let head = u32_le(&data[0..4]) as usize;
                 let sz = u32_le(&data[4..8]) as usize;
                 let ent = entries.entry(id).or_default();
                 ent.ctz_head = Some((head, sz));
                 ent.inline_data = None;
+                ent.inline_loc = None;
             }
             0x4FF => {
-                // LFS_TYPE_DELETE: remove id and shift ids > id down by 1
                 entries.remove(&id);
                 let shifted: BTreeMap<u16, LfsMdirEntry> = std::mem::take(&mut entries)
                     .into_iter()
@@ -1158,7 +1380,6 @@ fn parse_littlefs_mdir_block(blk: &[u8]) -> Option<(u32, BTreeMap<u16, LfsMdirEn
                 entries = shifted;
             }
             0x401 => {
-                // LFS_TYPE_CREATE: shift ids >= id up by 1
                 let shifted: BTreeMap<u16, LfsMdirEntry> = std::mem::take(&mut entries)
                     .into_iter()
                     .map(|(k, v)| (if k >= id { k + 1 } else { k }, v))
@@ -1166,7 +1387,6 @@ fn parse_littlefs_mdir_block(blk: &[u8]) -> Option<(u32, BTreeMap<u16, LfsMdirEn
                 entries = shifted;
             }
             0x601 if dsize >= 8 => {
-                // LFS_TYPE_HARDTAIL: continuation of the same directory
                 let b0 = u32_le(&data[0..4]) as usize;
                 let b1 = u32_le(&data[4..8]) as usize;
                 if b0 != 0xFFFF_FFFF && b1 != 0xFFFF_FFFF {
@@ -1184,7 +1404,7 @@ fn parse_littlefs_mdir_block(blk: &[u8]) -> Option<(u32, BTreeMap<u16, LfsMdirEn
     }
 }
 
-fn inspect_littlefs_v2(part: &[u8], label: &str, part_off: usize) -> Option<String> {
+fn detect_littlefs_v2_block_size(part: &[u8]) -> Option<(usize, usize)> {
     if part.len() < 1024 {
         return None;
     }
@@ -1212,6 +1432,106 @@ fn inspect_littlefs_v2(part: &[u8], label: &str, part_off: usize) -> Option<Stri
     if !has_magic(0) && !has_magic(1) {
         return None;
     }
+    Some((block_size, n_blocks))
+}
+
+fn collect_littlefs_v2_files(
+    part: &[u8],
+    label: &str,
+    part_off: usize,
+) -> Option<Vec<Esp32LittleFsFile>> {
+    let (block_size, n_blocks) = detect_littlefs_v2_block_size(part)?;
+    let mut visited_pairs = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(String, usize, usize, usize)> =
+        std::collections::VecDeque::from([(String::new(), 0usize, 1usize, 0usize)]);
+    let mut out = Vec::new();
+
+    while let Some((prefix, mut b0, mut b1, depth)) = queue.pop_front() {
+        let mut chain_hops = 0usize;
+        while depth <= 8 && chain_hops < 16 {
+            chain_hops += 1;
+            let key = (b0.min(b1), b0.max(b1));
+            if b0 >= n_blocks || b1 >= n_blocks || !visited_pairs.insert(key) {
+                break;
+            }
+            let p0 = parse_littlefs_mdir_block(&part[b0 * block_size..(b0 + 1) * block_size]);
+            let p1 = parse_littlefs_mdir_block(&part[b1 * block_size..(b1 + 1) * block_size]);
+            let chosen = match (p0, p1) {
+                (Some(a), Some(b)) => {
+                    if a.0 >= b.0 {
+                        Some((b0, a))
+                    } else {
+                        Some((b1, b))
+                    }
+                }
+                (Some(a), None) => Some((b0, a)),
+                (None, Some(b)) => Some((b1, b)),
+                (None, None) => None,
+            };
+            let Some((chosen_blk, (_, entries, tail))) = chosen else {
+                break;
+            };
+
+            for ent in entries.values() {
+                if ent.name.is_empty() {
+                    continue;
+                }
+                let full_path = if prefix.is_empty() {
+                    format!("/{}", ent.name)
+                } else {
+                    format!("{prefix}/{}", ent.name)
+                };
+                if ent.ftype == 0x002 {
+                    if let Some((cb0, cb1)) = ent.dir_pair {
+                        queue.push_back((full_path, cb0, cb1, depth + 1));
+                    }
+                } else if ent.ftype == 0x001 {
+                    if let Some((hb, fsz)) = ent.ctz_head {
+                        if let Some((fb, runs)) =
+                            read_littlefs_ctz_with_runs(part, block_size, part_off, hb, fsz)
+                        {
+                            out.push(Esp32LittleFsFile {
+                                partition_label: label.to_string(),
+                                path: full_path,
+                                size: fb.len(),
+                                runs,
+                            });
+                        }
+                    } else if let Some((in_blk_off, dlen)) = ent.inline_loc {
+                        let runs = if dlen > 0 {
+                            vec![(
+                                0u64,
+                                (part_off + chosen_blk * block_size + in_blk_off) as u64,
+                                dlen as u64,
+                            )]
+                        } else {
+                            Vec::new()
+                        };
+                        out.push(Esp32LittleFsFile {
+                            partition_label: label.to_string(),
+                            path: full_path,
+                            size: dlen,
+                            runs,
+                        });
+                    }
+                }
+                if out.len() >= 1024 {
+                    return Some(out);
+                }
+            }
+            if let Some((nb0, nb1)) = tail {
+                b0 = nb0;
+                b1 = nb1;
+            } else {
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn inspect_littlefs_v2(part: &[u8], label: &str, part_off: usize) -> Option<String> {
+    let (block_size, n_blocks) = detect_littlefs_v2_block_size(part)?;
 
     let mut out = format!(
         "=== LittleFS v2 Partition `{label}` (offset=0x{part_off:X}, {} B, blocks={n_blocks}) ===\n",
@@ -1266,7 +1586,8 @@ fn inspect_littlefs_v2(part: &[u8], label: &str, part_off: usize) -> Option<Stri
                 } else if ent.ftype == 0x001 {
                     listed += 1;
                     let file_bytes_opt = if let Some((hb, fsz)) = ent.ctz_head {
-                        read_littlefs_ctz(part, block_size, hb, fsz)
+                        read_littlefs_ctz_with_runs(part, block_size, part_off, hb, fsz)
+                            .map(|(b, _)| b)
                     } else if let Some(inl) = &ent.inline_data {
                         Some(inl.clone())
                     } else {
@@ -1407,6 +1728,7 @@ fn extract_firmware_high_signal_lines(slice: &[u8], limit: usize) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn extracts_sqlite_tables_and_rows_readonly() {
@@ -1645,5 +1967,78 @@ mod tests {
         assert!(out.contains("RV-TEST-01"), "{out}");
         assert!(out.contains("/net.log"), "{out}");
         assert!(out.contains("POST /upload 18432"), "{out}");
+    }
+
+    #[test]
+    fn merges_sqlite_wal_sidecar_during_inspection() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("app.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE auth (k TEXT, v TEXT);
+             INSERT INTO auth (k, v) VALUES ('base', 'BASE_OK_1');
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO auth (k, v) VALUES ('wal_only', 'SECRET_WAL_VALUE_991');",
+        )
+        .unwrap();
+
+        let main_bytes = std::fs::read(&db_path).unwrap();
+        let wal_bytes = std::fs::read(dir.path().join("app.db-wal")).unwrap();
+        drop(conn);
+        assert!(!wal_bytes.is_empty(), "expected non-empty WAL sidecar");
+
+        let without_wal = try_extract_structured_binary(&main_bytes, "app.db").unwrap();
+        assert!(!without_wal.contains("SECRET_WAL_VALUE_991"), "{without_wal}");
+
+        let with_wal =
+            try_extract_structured_binary_with_wal(&main_bytes, Some(&wal_bytes), "app.db")
+                .unwrap();
+        assert!(with_wal.contains("+WAL merged"), "{with_wal}");
+        assert!(with_wal.contains("SECRET_WAL_VALUE_991"), "{with_wal}");
+    }
+
+    #[test]
+    fn decompresses_gzip_and_gzexe_payloads() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let mut enc_plain = GzEncoder::new(Vec::new(), Compression::default());
+        enc_plain.write_all(b"{\"hello\":\"GZIP_JSON_BODY\"}").unwrap();
+        let gz_bytes = enc_plain.finish().unwrap();
+        let gz_out = try_extract_structured_binary(&gz_bytes, "payload.json.gz").unwrap();
+        assert!(gz_out.contains("GZIP_JSON_BODY"), "{gz_out}");
+
+        let mut enc_exe = GzEncoder::new(Vec::new(), Compression::default());
+        enc_exe
+            .write_all(b"#!/bin/sh\necho DECOMPRESSED_GZEXE_PAYLOAD\n")
+            .unwrap();
+        let gzexe_tail = enc_exe.finish().unwrap();
+        let mut gzexe_bytes = b"#!/bin/sh\nskip=2\ntail -n +$skip \"$0\" | gzip -cd\nexit\n".to_vec();
+        gzexe_bytes.extend_from_slice(&gzexe_tail);
+        let exe_out = try_extract_structured_binary(&gzexe_bytes, "backdoor.sh").unwrap();
+        assert!(exe_out.contains("DECOMPRESSED_GZEXE_PAYLOAD"), "{exe_out}");
+    }
+
+    #[test]
+    fn opens_standalone_wal_mode_sqlite_without_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("History");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT);
+             INSERT INTO urls (url) VALUES ('https://example.invalid/checkpointed');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let main_bytes = std::fs::read(&db_path).unwrap();
+        assert_eq!(&main_bytes[18..20], &[2, 2], "expected WAL mode SQLite header");
+
+        let out = try_extract_structured_binary_with_wal(&main_bytes, None, "History").unwrap();
+        assert!(out.contains("https://example.invalid/checkpointed"), "{out}");
     }
 }

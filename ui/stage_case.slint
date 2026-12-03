@@ -348,6 +348,9 @@ export component StageCase inherits Rectangle {
 
                                     if root.case-list.length > 0 : ListView {
                                         for item[idx] in root.case-list : Rectangle {
+                                            accessible-role: list-item;
+                                            accessible-label: item.case-name;
+                                            accessible-action-default => { row-ta.clicked(); }
                                             height: 56px;
                                             background: idx == root.selected-case-index ? #DFF5F2 : (row-ta.has-hover ? #F1F5F9 : transparent);
 
@@ -388,7 +391,7 @@ export component StageCase inherits Rectangle {
                                                         border-width: 1px;
                                                         border-color: item.is-fixed ? #99F6E4 : #FCD34D;
                                                         Text {
-                                                            text: item.is-fixed ? "已固定" : "待导源";
+                                                            text: item.is-fixed ? "已导源" : "待导源";
                                                             font-size: 11px;
                                                             font-weight: 600;
                                                             color: item.is-fixed ? #0A4F4A : #92400E;
@@ -1062,6 +1065,10 @@ export component StageCase inherits Rectangle {
 
                         if root.source-rows.length > 0 : ListView {
                             for src in root.source-rows : Rectangle {
+                                accessible-role: list-item;
+                                accessible-label: src.source-id + " " + src.display-name;
+                                accessible-enabled: !root.is-busy;
+                                accessible-action-default => { if !root.is-busy {src-ta.clicked();} }
                                 height: 42px;
                                 background: src.is-active || src.source-id == root.selected-source-id
                                     ? #E6F7F5

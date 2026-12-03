@@ -1,11 +1,11 @@
-use super::{ForensicFileEntry, MainWindow, VirtualBlockDevice};
+use super::{EntryReader, ForensicFileEntry, MainWindow, VirtualBlockDevice};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use sea_tool::case_sqlite::read_entry_window;
 use sea_tool::strings_ioc::{decode_bytes_with_encoding, TextEncoding};
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, OnceLock};
 
 const TEXT_BYTES: usize = 32 * 1024;
 const IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -16,7 +16,7 @@ struct Request {
     generation: u64,
     window: slint::Weak<MainWindow>,
     entry: ForensicFileEntry,
-    device: Option<Arc<dyn VirtualBlockDevice>>,
+    reader: Option<EntryReader>,
     encoding: TextEncoding,
 }
 
@@ -28,7 +28,7 @@ enum Content {
 pub(super) fn update(
     window: &MainWindow,
     entry: Option<&ForensicFileEntry>,
-    device: Option<&Arc<dyn VirtualBlockDevice>>,
+    reader: Option<EntryReader>,
     encoding: TextEncoding,
 ) {
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
@@ -50,7 +50,7 @@ pub(super) fn update(
                 }
                 let content = read_content(
                     &request.entry,
-                    request.device.as_deref(),
+                    request.reader.as_ref(),
                     request.encoding,
                 );
                 if !current() {
@@ -87,7 +87,7 @@ pub(super) fn update(
             generation,
             window: window.as_weak(),
             entry: entry.clone(),
-            device: device.cloned(),
+            reader,
             encoding,
         })
         .is_err()
@@ -98,7 +98,7 @@ pub(super) fn update(
 
 fn read_content(
     entry: &ForensicFileEntry,
-    device: Option<&dyn VirtualBlockDevice>,
+    reader: Option<&EntryReader>,
     encoding_override: TextEncoding,
 ) -> Result<Content, String> {
     if entry.recoverability_state == "IndexSlack" || entry.sha256 == "IndexSlackOnly" {
@@ -111,8 +111,8 @@ fn read_content(
         return Err("原文件已被覆盖，无法预览其内容。".into());
     }
     if encoding_override != TextEncoding::Auto {
-        let device = device.ok_or("无法读取源镜像，请检查镜像路径。")?;
-        let prefix = read_entry_window(device, entry, 0, TEXT_BYTES)?;
+        let reader = reader.ok_or("文件所属检材不可用。")?;
+        let prefix = reader.read(entry, 0, TEXT_BYTES)?;
         let (decoded, _) = decode_bytes_with_encoding(&prefix, encoding_override);
         let caption = match encoding_override {
             TextEncoding::Ascii => "按手动指定 ASCII 解码（前 32 KiB）",
@@ -144,9 +144,9 @@ fn read_content(
         };
         return Ok(Content::Text(text, label));
     }
-    let device = device.ok_or("无法读取源镜像，请检查镜像路径。")?;
-    let prefix = read_entry_window(device, entry, 0, TEXT_BYTES)?;
-    if let Some(img_res) = try_decode_entry_image(entry, device, &prefix) {
+    let reader = reader.ok_or("文件所属检材不可用。")?;
+    let prefix = reader.read(entry, 0, TEXT_BYTES)?;
+    if let Some(img_res) = decode_entry_image_with(entry, &prefix, |len| reader.read(entry, 0, len)) {
         return img_res.map(Content::Picture);
     }
     let textual = matches!(
@@ -213,6 +213,12 @@ pub(crate) fn try_decode_entry_image(
     device: &dyn VirtualBlockDevice,
     prefix: &[u8],
 ) -> Option<Result<image::RgbaImage, String>> {
+    decode_entry_image_with(entry, prefix, |len| read_entry_window(device, entry, 0, len))
+}
+
+fn decode_entry_image_with(
+    entry: &ForensicFileEntry, prefix: &[u8], read: impl FnOnce(usize) -> Result<Vec<u8>, String>,
+) -> Option<Result<image::RgbaImage, String>> {
     if entry.recoverability_state == "IndexSlack"
         || entry.sha256 == "IndexSlackOnly"
         || entry.recoverability_state == "Overwritten"
@@ -237,7 +243,7 @@ pub(crate) fn try_decode_entry_image(
     let res = if prefix.len() as u64 >= entry.size {
         decode_image(prefix[..entry.size as usize].to_vec(), format)
     } else {
-        read_entry_window(device, entry, 0, entry.size as usize)
+        read(entry.size as usize)
             .and_then(|bytes| decode_image(bytes, format))
     };
     Some(res)

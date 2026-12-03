@@ -46,7 +46,7 @@ if ($Action -eq 'clean') {
         return
     }
     if (Test-Path -LiteralPath $BuildDir) { Remove-Item -LiteralPath $BuildDir -Recurse -Force }
-    foreach ($name in @('SeaTool.exe', 'seatool-mcp.exe')) {
+    foreach ($name in @('SeaTool.exe', 'seatool-mcp.exe', 'SeaTool-Windows-x64.zip')) {
         $binary = Join-Path $DistDir $name
         if (Test-Path -LiteralPath $binary -PathType Leaf) { Remove-Item -LiteralPath $binary -Force }
     }
@@ -112,72 +112,69 @@ function Resolve-GnuToolchain {
     throw 'No x86_64-pc-windows-gnu toolchain installed via rustup (e.g. rustup toolchain install stable-x86_64-pc-windows-gnu).'
 }
 
-function New-CleanSubmissionZip {
+function New-VerifiedZip {
     param(
         [Parameter(Mandatory)][string]$RootDir,
-        [Parameter(Mandatory)][string]$DestZip
+        [Parameter(Mandatory)][string[]]$RelativePaths,
+        [Parameter(Mandatory)][string]$DestZip,
+        [string]$Prefix = ''
     )
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-    $rootFull = [IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/')
-    $includeFiles = @('Cargo.toml', 'Cargo.lock', 'build.rs', 'Makefile', 'README.md', '.gitignore')
-    $includeDirs = @('src', 'ui', 'tests', 'scripts')
-
-    if (Test-Path -LiteralPath $DestZip) {
-        Remove-Item -LiteralPath $DestZip -Force
+    $level = [System.IO.Compression.CompressionLevel]::Optimal
+    if ([Enum]::IsDefined([System.IO.Compression.CompressionLevel], 'SmallestSize')) {
+        $level = [System.IO.Compression.CompressionLevel]::SmallestSize
     }
-
-    $zip = [System.IO.Compression.ZipFile]::Open($DestZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    $tempZip = "$DestZip.$([Guid]::NewGuid().ToString('N')).tmp"
     try {
-        foreach ($rel in $includeFiles) {
-            $full = Join-Path $rootFull $rel
-            if (Test-Path -LiteralPath $full -PathType Leaf) {
-                $entryName = "SeaTool/$rel"
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                    $zip,
-                    $full,
-                    $entryName,
-                    [System.IO.Compression.CompressionLevel]::Optimal
-                ) | Out-Null
+        $zip = [System.IO.Compression.ZipFile]::Open($tempZip, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($rel in $RelativePaths) {
+                $file = Join-Path $RootDir $rel
+                $entry = $Prefix + $rel.Replace('\', '/')
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, $entry, $level) | Out-Null
             }
+        } finally {
+            $zip.Dispose()
         }
-        foreach ($dir in $includeDirs) {
-            $dirPath = Join-Path $rootFull $dir
-            if (-not (Test-Path -LiteralPath $dirPath -PathType Container)) { continue }
-            $files = Get-ChildItem -LiteralPath $dirPath -Recurse -File | Sort-Object FullName
-            foreach ($f in $files) {
-                $rel = $f.FullName.Substring($rootFull.Length + 1).Replace('\', '/')
-                $entryName = "SeaTool/$rel"
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                    $zip,
-                    $f.FullName,
-                    $entryName,
-                    [System.IO.Compression.CompressionLevel]::Optimal
-                ) | Out-Null
-            }
-        }
-    } finally {
-        $zip.Dispose()
-    }
 
-    $verifyZip = [System.IO.Compression.ZipFile]::OpenRead($DestZip)
-    try {
-        $buf = New-Object byte[] 4096
-        foreach ($entry in $verifyZip.Entries) {
-            $s = $entry.Open()
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($tempZip)
+        try {
+            $sha = [Security.Cryptography.SHA256]::Create()
             try {
-                while ($s.Read($buf, 0, $buf.Length) -gt 0) {}
+                foreach ($rel in $RelativePaths) {
+                    $entry = $zip.GetEntry($Prefix + $rel.Replace('\', '/'))
+                    $stream = $entry.Open()
+                    try { $actual = [Convert]::ToBase64String($sha.ComputeHash($stream)) }
+                    finally { $stream.Dispose() }
+                    $file = [IO.File]::OpenRead((Join-Path $RootDir $rel))
+                    try { $expected = [Convert]::ToBase64String($sha.ComputeHash($file)) }
+                    finally { $file.Dispose() }
+                    if ($actual -cne $expected) { throw "Archive verification failed for $rel" }
+                }
             } finally {
-                $s.Dispose()
+                $sha.Dispose()
             }
+        } finally {
+            $zip.Dispose()
         }
-        $count = $verifyZip.Entries.Count
+        Move-Item -LiteralPath $tempZip -Destination $DestZip -Force
+        Write-Host "Packaged $($RelativePaths.Count) files into $DestZip"
     } finally {
-        $verifyZip.Dispose()
+        if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }
     }
-    Write-Host "Packaged $count files into $DestZip"
+}
+
+function Publish-Archives {
+    $sourcePaths = @('Cargo.toml', 'Cargo.lock', 'build.rs', 'Makefile', 'README.md', '.gitignore')
+    foreach ($dir in @('src', 'ui', 'tests', 'scripts')) {
+        $files = Get-ChildItem -LiteralPath (Join-Path $ProjectRoot $dir) -Recurse -File | Sort-Object FullName
+        $sourcePaths += @($files | ForEach-Object { $_.FullName.Substring($ProjectRoot.Length + 1) })
+    }
+    New-VerifiedZip -RootDir $ProjectRoot -RelativePaths $sourcePaths -DestZip $ZipPath -Prefix 'SeaTool/'
+    # dist is also a live workspace. Only publish the two release executables.
+    New-VerifiedZip -RootDir $DistDir -RelativePaths @('SeaTool.exe', 'seatool-mcp.exe') -DestZip (Join-Path $DistDir 'SeaTool-Windows-x64.zip')
 }
 
 function Copy-DistBinary {
@@ -412,7 +409,7 @@ Invoke-WithBuildEnv {
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
         'smoke' {
-            & cargo build --release --bin SeaTool --bin seatool-mcp
+            & cargo build --release --bin SeaTool --bin seatool-mcp @ExtraArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $published = Publish-DistBinaries -TargetDir $TargetDir
             $smokeProc = Start-Process -FilePath $published[0] -ArgumentList '--smoke-check' -Wait -PassThru
@@ -420,12 +417,12 @@ Invoke-WithBuildEnv {
             Write-Host 'Smoke check passed.'
         }
         'package' {
-            & cargo test
+            & cargo test @ExtraArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & cargo build --release --bin SeaTool --bin seatool-mcp
+            & cargo build --release --bin SeaTool --bin seatool-mcp @ExtraArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $null = Publish-DistBinaries -TargetDir $TargetDir
-            New-CleanSubmissionZip -RootDir $ProjectRoot -DestZip $ZipPath
+            Publish-Archives
         }
     }
 }

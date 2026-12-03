@@ -96,11 +96,17 @@ pub struct FileQueryFilter {
     pub path_prefix: Option<String>,
     #[serde(default)]
     pub name_pattern: Option<String>,
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    #[serde(default)]
+    pub path_contains: Option<String>,
     pub extension: Option<String>,
     #[serde(default)]
     pub magic_category: Option<MagicCategory>,
     pub search_query: String,
     pub sort_by: FileSortBy,
+    #[serde(default)]
+    pub active_only: bool,
 }
 
 /// Computes filename/path relevance tier (`0..=4`) for a search query (lower is more relevant).
@@ -1809,6 +1815,26 @@ impl CaseSqliteStore {
             .map_err(|e| format!("按 ID 查询文件失败: {e}"))
     }
 
+    /// Looks up a sibling file in the same `(source_id, parent_dir)` matching exact `name`.
+    pub fn find_sibling_file_by_name(
+        &self,
+        source_id: &str,
+        parent_dir: &str,
+        name: &str,
+    ) -> Result<Option<ForensicFileEntry>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
+        let cols = file_select_cols_on_conn(&conn);
+        let sql = format!(
+            "SELECT {cols} FROM files f WHERE f.source_id = ?1 AND f.parent_dir = ?2 AND f.name = ?3 LIMIT 1"
+        );
+        conn.query_row(&sql, rusqlite::params![source_id, parent_dir, name], row_to_file_entry)
+            .optional()
+            .map_err(|e| format!("查询同目录兄弟文件失败: {e}"))
+    }
+
     /// Fetches multiple `ForensicFileEntry` rows by explicit `ids`, optionally scoped by
     /// `source_id` / `group_name`, preserving `f.id ASC` order.
     pub fn query_files_by_ids(
@@ -3141,20 +3167,25 @@ impl CaseSqliteStore {
         file_id: Option<usize>,
         limit: usize,
     ) -> Result<Vec<FileAnnotation>, String> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let mut sql = String::from(
-            "SELECT id, file_id, tag, note, actor, created_at_utc
-             FROM file_annotations",
-        );
-        let mut pvec: Vec<SqlValue> = Vec::new();
+        self.list_annotations_scoped(file_id, None, None, limit)
+    }
+
+    pub(crate) fn list_annotations_scoped(
+        &self, file_id: Option<usize>, source_id: Option<&str>, group_name: Option<&str>, limit: usize,
+    ) -> Result<Vec<FileAnnotation>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conds = vec!["1=1".to_string()];
+        let mut pvec = Vec::new();
         if let Some(fid) = file_id {
-            sql.push_str(" WHERE file_id = ?");
+            conds.push("a.file_id = ?".into());
             pvec.push(SqlValue::Integer(fid as i64));
         }
-        sql.push_str(" ORDER BY id ASC LIMIT ?");
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
+        let sql = format!(
+            "SELECT a.id, a.file_id, a.tag, a.note, a.actor, a.created_at_utc
+             FROM file_annotations a LEFT JOIN files f ON f.id = a.file_id
+             WHERE {} ORDER BY a.id ASC LIMIT ?", conds.join(" AND ")
+        );
         pvec.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = conn
             .prepare(&sql)
@@ -3707,6 +3738,21 @@ impl CaseSqliteStore {
         Ok(out)
     }
 
+    pub(crate) fn graph_node_source(&self, node: &str) -> Result<Option<String>, String> {
+        let Some((kind, id)) = node.split_once(':') else { return Ok(None) };
+        let sql = match kind {
+            "source" => return Ok(Some(id.to_string())),
+            "file" => "SELECT source_id FROM files WHERE id = ?1",
+            "carved" => "SELECT source_id FROM carved_hits WHERE id = ?1",
+            "bm" => "SELECT source_id FROM evidence_bookmarks WHERE id = ?1",
+            "finding" => "SELECT source_id FROM findings_ledger WHERE id = ?1",
+            _ => return Ok(None),
+        };
+        let Ok(id) = id.parse::<i64>() else { return Ok(None) };
+        self.conn.lock().map_err(|e| e.to_string())?
+            .query_row(sql, [id], |r| r.get(0)).optional().map_err(|e| e.to_string())
+    }
+
     /// Persists a verified finding into `findings_ledger` (Stage 04: 案件证据篮).
     pub fn insert_finding(&self, draft: &NewFindingDraft) -> Result<FindingRecord, String> {
         let mut conn = self
@@ -3794,13 +3840,23 @@ impl CaseSqliteStore {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<FindingRecord>, String> {
+        self.list_findings_scoped(status, category, None, None, offset, limit)
+    }
+
+    pub(crate) fn list_findings_scoped(
+        &self, status: Option<FindingStatus>, category: Option<FindingCategory>,
+        source_id: Option<&str>, group_name: Option<&str>, offset: usize, limit: usize,
+    ) -> Result<Vec<FindingRecord>, String> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| "获取 SQLite 连接锁失败".to_string())?;
-        let (where_sql, mut pvec) = build_findings_where(status, category);
+        let (filters, mut pvec) = build_findings_where(status, category);
+        let mut conds = vec![filters];
+        append_source_scope_cond("f", source_id, group_name, &mut conds, &mut pvec);
         let sql = format!(
-            "SELECT {FINDING_SELECT_COLS} FROM findings_ledger WHERE {where_sql} ORDER BY id ASC LIMIT ? OFFSET ?"
+            "SELECT {FINDING_SELECT_COLS} FROM findings_ledger f WHERE {} ORDER BY id ASC LIMIT ? OFFSET ?",
+            conds.join(" AND ")
         );
         pvec.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
         pvec.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
@@ -4367,7 +4423,11 @@ pub fn query_stage2_body_match_ids_on_conn(
     );
 
     match filter.pill {
-        FileFilterPill::All => {}
+        FileFilterPill::All => {
+            if filter.active_only {
+                conds.push("f.is_deleted = 0".to_string());
+            }
+        }
         FileFilterPill::HasIocs => conds.push("f.ioc_count > 0".to_string()),
         FileFilterPill::Deleted => conds.push("f.is_deleted != 0".to_string()),
         FileFilterPill::Hidden => conds.push("f.is_hidden != 0".to_string()),
@@ -5065,16 +5125,16 @@ fn append_short_term_like_clauses(
         let pat = escape_like_pattern(short);
         if has_searchable_text {
             conds.push(
-                "(f.path LIKE ? ESCAPE '\\' OR f.name LIKE ? ESCAPE '\\' OR f.snippet LIKE ? ESCAPE '\\' OR f.searchable_text LIKE ? ESCAPE '\\' OR f.iocs_json LIKE ? ESCAPE '\\' OR COALESCE(f.recycle_orig_path, '') LIKE ? ESCAPE '\\' OR f.recoverability_note LIKE ? ESCAPE '\\' OR f.doc_metadata_json LIKE ? ESCAPE '\\')".to_string(),
+                "(f.path LIKE ? ESCAPE '\\' OR f.name LIKE ? ESCAPE '\\' OR f.snippet LIKE ? ESCAPE '\\' OR f.searchable_text LIKE ? ESCAPE '\\' OR f.iocs_json LIKE ? ESCAPE '\\' OR COALESCE(f.recycle_orig_path, '') LIKE ? ESCAPE '\\' OR f.doc_metadata_json LIKE ? ESCAPE '\\')".to_string(),
             );
-            for _ in 0..8 {
+            for _ in 0..7 {
                 params.push(SqlValue::Text(pat.clone()));
             }
         } else {
             conds.push(
-                "(f.path LIKE ? ESCAPE '\\' OR f.name LIKE ? ESCAPE '\\' OR f.snippet LIKE ? ESCAPE '\\' OR f.iocs_json LIKE ? ESCAPE '\\' OR COALESCE(f.recycle_orig_path, '') LIKE ? ESCAPE '\\' OR f.recoverability_note LIKE ? ESCAPE '\\' OR f.doc_metadata_json LIKE ? ESCAPE '\\')".to_string(),
+                "(f.path LIKE ? ESCAPE '\\' OR f.name LIKE ? ESCAPE '\\' OR f.snippet LIKE ? ESCAPE '\\' OR f.iocs_json LIKE ? ESCAPE '\\' OR COALESCE(f.recycle_orig_path, '') LIKE ? ESCAPE '\\' OR f.doc_metadata_json LIKE ? ESCAPE '\\')".to_string(),
             );
-            for _ in 0..7 {
+            for _ in 0..6 {
                 params.push(SqlValue::Text(pat.clone()));
             }
         }
@@ -5237,6 +5297,15 @@ fn append_name_pattern_cond(
     conds: &mut Vec<String>,
     params: &mut Vec<SqlValue>,
 ) {
+    for (field, value) in [
+        ("f.name", filter.name_contains.as_deref()),
+        ("f.path", filter.path_contains.as_deref()),
+    ] {
+        if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            conds.push(format!("instr(lower({field}), lower(?)) > 0"));
+            params.push(SqlValue::Text(value.to_owned()));
+        }
+    }
     let Some(pat) = filter
         .name_pattern
         .as_deref()
@@ -5287,7 +5356,11 @@ fn build_filter_clauses(conn: &Connection, filter: &FileQueryFilter) -> FilterSq
     );
 
     match filter.pill {
-        FileFilterPill::All => {}
+        FileFilterPill::All => {
+            if filter.active_only {
+                conds.push("f.is_deleted = 0".to_string());
+            }
+        }
         FileFilterPill::HasIocs => conds.push("f.ioc_count > 0".to_string()),
         FileFilterPill::Deleted => conds.push("f.is_deleted != 0".to_string()),
         FileFilterPill::Hidden => conds.push("f.is_hidden != 0".to_string()),
@@ -7146,5 +7219,111 @@ note = "hit beyond 5000"
         // 4. get_filter_counts_scoped counts only the selected source
         let s2_counts = store.get_filter_counts_scoped(Some("src-002"), None).unwrap();
         assert_eq!(s2_counts.all, 1);
+    }
+
+    #[test]
+    fn short_cjk_query_excludes_recoverability_note_noise() {
+        use crate::case_store::CaseMeta;
+        let dir = TempDir::new().unwrap();
+        let store = CaseSqliteStore::open_or_create(dir.path()).unwrap();
+        let meta = CaseMeta {
+            case_id: "001".to_string(),
+            case_seq: 1,
+            case_name: "ShortCjk".to_string(),
+            target_object: "test".to_string(),
+            actor: "tester".to_string(),
+            created_at_utc: "2026-11-27 00:00:00 UTC".to_string(),
+            case_dir: dir.path().to_string_lossy().to_string(),
+            source_image: None,
+            active_dbr_sector: Some(0),
+            sources: vec![crate::case_store::SourceEvidenceMeta {
+                source_id: "src-001".to_string(),
+                display_name: "disk".to_string(),
+                group_name: "default".to_string(),
+                kind: crate::types::EvidenceKind::DiskImage,
+                path: dir.path().join("disk.dd").to_string_lossy().to_string(),
+                container_format: "RAW".to_string(),
+                total_bytes: 512,
+                parts: Vec::new(),
+                verification_error: None,
+                initial_sha256: "0".repeat(64),
+                initial_md5: "0".repeat(32),
+                verified_sha256: None,
+                verified_at_utc: None,
+                verify_passed: None,
+                expected_hash: None,
+                expected_hash_match: None,
+                parse_status: crate::types::SourceParseStatus::ReadyL1,
+                parse_tier: crate::types::IngestTier::L1FastStructure,
+                parse_error: None,
+                parent_source_id: None,
+                parent_file_id: None,
+                timezone_offset_secs: None,
+                timezone_label: None,
+                active_dbr_sector: Some(0),
+                dbr_override: false,
+                composite_config: None,
+                bitlocker_info: None,
+                file_count: 2,
+                ioc_count: 0,
+                added_at_utc: "2026-11-27 00:00:00 UTC".to_string(),
+            }],
+            active_source_id: Some("src-001".to_string()),
+            exported_files: Vec::new(),
+        };
+        let noise = ForensicFileEntry {
+            id: 1,
+            source_id: "src-001".to_string(),
+            path: "/Program Files/Git/usr/bin/git.exe".to_string(),
+            parent_dir: "/Program Files/Git/usr/bin".to_string(),
+            name: "git.exe".to_string(),
+            extension: "exe".to_string(),
+            size: 100,
+            is_deleted: true,
+            recoverability_state: "Intact".to_string(),
+            recoverability_note: "完整可恢复".to_string(),
+            ..Default::default()
+        };
+        let target = ForensicFileEntry {
+            id: 2,
+            source_id: "src-001".to_string(),
+            path: "/Users/test/恢复密钥.txt".to_string(),
+            parent_dir: "/Users/test".to_string(),
+            name: "恢复密钥.txt".to_string(),
+            extension: "txt".to_string(),
+            size: 64,
+            recoverability_state: "Intact".to_string(),
+            recoverability_note: "完整可恢复".to_string(),
+            ..Default::default()
+        };
+        let mut fvec = vec![noise, target];
+        store
+            .publish_source_index(
+                "src-001",
+                0,
+                &dummy_volume(0),
+                &mut fvec,
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &meta,
+            )
+            .unwrap();
+
+        let hits = store
+            .query_files_page(
+                &FileQueryFilter {
+                    source_id: Some("src-001".to_string()),
+                    search_query: "恢复".to_string(),
+                    ..Default::default()
+                },
+                0,
+                10,
+                None,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1, "unexpected noise hits: {hits:?}");
+        assert_eq!(hits[0].name, "恢复密钥.txt");
     }
 }

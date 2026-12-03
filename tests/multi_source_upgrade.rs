@@ -565,6 +565,50 @@ fn multi_source_discovery_batch_ingest_timezone_and_removal() {
 }
 
 #[test]
+fn raw_exports_record_the_requested_source_and_report_audit_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("cases");
+    let case = create_case(&ws, "raw-export", "tester").unwrap();
+    let dir = PathBuf::from(&case.case_dir);
+    for (name, byte) in [("one.dd", 1u8), ("two.dd", 2u8)] {
+        let path = tmp.path().join(name);
+        fs::write(&path, vec![byte; 8192]).unwrap();
+        register_source(&dir, &path, None, None, None, None).unwrap();
+    }
+    assert_eq!(load_case_meta(&dir).unwrap().active_source_id.as_deref(), Some("src-001"));
+    let srv = McpServer::new(ws, false);
+    let call = |name, mut args: Value| {
+        args["case_id"] = json!(case.case_id);
+        args["source_id"] = json!("src-002");
+        args["human_approved"] = json!(true);
+        rpc_call(&srv, 1, "tools/call", json!({"name":name, "arguments":args}))
+    };
+    for (name, args, expected) in [
+        ("seatool_export_raw_range", json!({"start_offset": 0, "length": 5}), 5),
+        ("seatool_export_raw_image", json!({}), 8192),
+    ] {
+        let resp = call(name, args);
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let record = &resp["result"]["structuredContent"];
+        assert_eq!(record["source_id"], "src-002");
+        assert_eq!(fs::read(record["export_abs_path"].as_str().unwrap()).unwrap(), vec![2; expected]);
+    }
+    let meta = load_case_meta(&dir).unwrap();
+    assert_eq!(meta.exported_files.len(), 2);
+    assert!(meta.exported_files.iter().all(|r| r.source_path.starts_with("[src-002] ")));
+    let logs = sea_tool::audit_logger::read_logs_desc(&dir).unwrap();
+    for action in ["EXPORT_RAW_RANGE", "EXPORT_RAW_IMAGE"] {
+        assert!(logs.iter().any(|e| e.action == action && e.target.contains("[src-002]")));
+    }
+    // Simulate an unwritable audit destination inside this temporary test case.
+    let log = dir.join("audit_log.jsonl");
+    fs::rename(&log, dir.join("original-audit.jsonl")).unwrap();
+    fs::create_dir(&log).unwrap();
+    let failed = call("seatool_export_raw_range", json!({"start_offset": 1, "length": 1}));
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+}
+
+#[test]
 fn legacy_single_source_migration_and_scoped_markdown_reports() {
     let tmp = TempDir::new().unwrap();
 
@@ -599,6 +643,20 @@ fn legacy_single_source_migration_and_scoped_markdown_reports() {
     let (_, multi_meta) = create_eval_multi_source_fixture(tmp.path());
     let multi_dir = PathBuf::from(&multi_meta.case_dir);
 
+    let raid = multi_meta.find_source("src-002").unwrap();
+    let mut physical = Vec::new();
+    for member in &raid.composite_config.as_ref().unwrap().member_paths {
+        physical.extend(fs::read(member).unwrap());
+    }
+    assert_eq!(raid.initial_sha256, sea_tool::hasher::hash_bytes(&physical).sha256);
+    assert!(sea_tool::hasher::reverify_source(raid, |_, _| {}).unwrap().is_match);
+    let store = CaseSqliteStore::open_or_create(&multi_dir).unwrap();
+    for sid in ["src-001", "src-002"] {
+        let filter = FileQueryFilter { source_id: Some(sid.into()), ..Default::default() };
+        let file = store.query_files_page(&filter, 0, 1, None).unwrap().pop().unwrap();
+        store.append_file_annotation(file.id, sea_tool::types::EvidenceTag::Notable,
+            &format!("annotation-only-{sid}"), "tester").unwrap();
+    }
     let full_md = generate_case_report_with_options(
         &multi_dir,
         false,
@@ -638,6 +696,8 @@ fn legacy_single_source_migration_and_scoped_markdown_reports() {
     .unwrap();
     assert!(src_md.contains("src-002"));
     assert!(src_md.contains("AUDIT.LOG"));
+    assert!(src_md.contains("annotation-only-src-002"));
+    assert!(!src_md.contains("annotation-only-src-001"));
 
     let csv_files = CaseSqliteStore::open_or_create(&multi_dir)
         .unwrap()
@@ -672,13 +732,13 @@ fn mcp_multi_source_protocol_contract_and_10q_xml_evaluation() {
     let (ws, meta) = create_eval_multi_source_fixture(tmp.path());
     let case_dir = PathBuf::from(&meta.case_dir);
 
-    assert_eq!(registered_tool_names().len(), 37);
+    assert_eq!(registered_tool_names().len(), 40);
     let srv = McpServer::new(ws.clone(), false);
 
     // 1. Validate MCP 2025-03-26 schema contract across all 37 tools, 15 resource templates, 5 prompts
     let tools_res = rpc_call(&srv, 1, "tools/list", json!({}));
     let tools = tools_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 40);
     for t in tools {
         let tname = t["name"].as_str().unwrap();
         assert!(t["outputSchema"].is_object(), "{tname} missing outputSchema");
@@ -1220,7 +1280,7 @@ fn phase3_upgrades_regression_and_contract_tests() {
     // Upgrade 7.1: tools/list trimmed unused $defs and repeated boilerplate (< 120 KB across 37 tools)
     let list_res = rpc_call(&srv, 1, "tools/list", json!({}));
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 40);
     let tools_bytes = serde_json::to_vec(&list_res["result"]).unwrap().len();
     assert!(tools_bytes < 120_000, "tools/list should stay compact, got {tools_bytes} B");
 
@@ -1312,7 +1372,7 @@ fn phase3_upgrades_regression_and_contract_tests() {
     );
     assert_eq!(vdbr["result"]["isError"], false);
 
-    // Upgrade 4: verify_evidence_integrity on Pending baseline returns is_match=true & backfills initial_sha256
+    // Upgrade 4: verify_evidence_integrity on Pending baseline establishes a baseline without claiming an independent match
     let ver1 = rpc_call(
         &srv,
         10,
@@ -1320,11 +1380,17 @@ fn phase3_upgrades_regression_and_contract_tests() {
         json!({ "name": "seatool_verify_evidence_integrity", "arguments": { "case_id": case_id, "source_id": disk_sid } }),
     );
     assert_eq!(ver1["result"]["isError"], false);
-    assert_eq!(ver1["result"]["structuredContent"]["image_verification"]["is_match"], true);
+    assert!(ver1["result"]["structuredContent"]["image_verification"]["is_match"].is_null());
     assert_eq!(
         ver1["result"]["structuredContent"]["image_verification"]["baseline_status"],
         "established_from_pending"
     );
+
+    let ver2 = rpc_call(&srv, 101, "tools/call", json!({
+        "name": "seatool_verify_evidence_integrity",
+        "arguments": { "case_id": case_id, "source_id": disk_sid }
+    }));
+    assert_eq!(ver2["result"]["structuredContent"]["image_verification"]["is_match"], true);
 
     // Upgrade 6: extracted_text on StandaloneArtifact APK extracts manifest & classes.dex strings
     let apk_files = rpc_call(
@@ -1805,7 +1871,7 @@ fn phase3_upgrades_multipartition_zip_streaming_grouping_lvm2_and_ergonomics() {
     let srv = McpServer::new(ws.clone(), false);
     let list_res = rpc_call(&srv, 100, "tools/list", json!({}));
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 40);
     let tools_bytes = serde_json::to_vec(&list_res["result"]).unwrap().len();
     assert!(tools_bytes < 120_000, "tools/list must stay < 120KB, got {tools_bytes}");
 
@@ -2468,7 +2534,7 @@ fn mcp_builder_ergonomics_relevance_anchor_and_dbr_selection() {
     // 1. Contract: 37 tools & < 120_000 bytes
     let tlist = rpc_call(&srv, 1, "tools/list", json!({}));
     let tools = tlist["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 40);
     let tools_bytes = serde_json::to_vec(tools).unwrap().len();
     assert!(tools_bytes < 120_000, "tools_bytes={tools_bytes} must stay < 120_000");
 
@@ -2860,7 +2926,7 @@ fn derived_child_mount_and_embedded_ro_filesystems_e2e() {
     let srv = McpServer::new(ws.clone(), false);
     let tlist = rpc_call(&srv, 1, "tools/list", json!({}));
     let tools = tlist["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 40);
     let tools_bytes = serde_json::to_vec(tools).unwrap().len();
     assert!(tools_bytes < 120_000, "tools_bytes={tools_bytes} >= 120_000");
 

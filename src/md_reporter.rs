@@ -841,6 +841,18 @@ pub enum ReportScope {
 }
 
 impl ReportScope {
+    fn includes(&self, src: &crate::case_store::SourceEvidenceMeta) -> bool {
+        match self {
+            Self::All => true,
+            Self::Source(id) => id.trim().is_empty() || src.source_id == id.trim(),
+            Self::Group(name) => {
+                let group = name.trim().trim_end_matches('/');
+                group.is_empty() || src.group_name == group
+                    || src.group_name.strip_prefix(group).is_some_and(|rest| rest.starts_with('/'))
+            }
+        }
+    }
+
     pub fn display_label(&self) -> String {
         match self {
             Self::All => "整案全量范围".to_string(),
@@ -895,7 +907,6 @@ pub fn backfill_pending_hashes_for_case(
         return 0;
     };
     let pool = crate::block_dev::DevicePool::new(8);
-    let legacy_src = meta.source_image.as_ref();
     let mut budget_remaining = MAX_REPORT_BACKFILL_TOTAL_BYTES;
     let mut updated = Vec::with_capacity(pending_indices.len());
     for idx in pending_indices {
@@ -904,8 +915,7 @@ pub fn backfill_pending_hashes_for_case(
             continue;
         }
         let src_meta = meta
-            .find_source(&entry.source_id)
-            .or(legacy_src)
+            .entry_source(&entry.source_id)
             .filter(|s| {
                 matches!(
                     s.kind,
@@ -937,7 +947,7 @@ pub fn backfill_pending_hashes_for_case(
 /// and persists the computed fields back to `files` when still `Pending`.
 pub fn inspect_and_persist_file_id(
     case_dir: &Path,
-    dev_opt: Option<&dyn crate::types::VirtualBlockDevice>,
+    pool: &crate::block_dev::DevicePool,
     file_id: usize,
 ) -> Result<Option<ForensicFileEntry>, String> {
     let store = crate::case_sqlite::CaseSqliteStore::open_or_create(case_dir)?;
@@ -947,18 +957,17 @@ pub fn inspect_and_persist_file_id(
     if !needs_hash_backfill(&entry) {
         return Ok(Some(entry));
     }
-    let owned_dev = if dev_opt.is_none() {
-        let meta = crate::case_store::load_case_meta(case_dir)?;
-        meta.source_image
-            .as_ref()
-            .and_then(|s| crate::block_dev::open_image_device(Path::new(&s.path)).ok())
+    let meta = crate::case_store::load_case_meta(case_dir)?;
+    let source = meta.entry_source(&entry.source_id).ok_or("文件所属检材不可用。")?;
+    if source.kind == EvidenceKind::LogicalArchive || crate::block_dev::decode_bitlocker_extent(&entry.extent_blob).is_some() {
+        let (size, sha, blake3) = crate::block_dev::hash_source_entry_streaming(case_dir, pool, source, &entry)?;
+        if size != entry.size { return Err("检材读取长度与索引不符".into()); }
+        entry.sha256 = sha;
+        entry.blake3 = Some(blake3);
     } else {
-        None
-    };
-    let Some(dev) = dev_opt.or_else(|| owned_dev.as_deref()) else {
-        return Ok(Some(entry));
-    };
-    crate::fs::inspect_entry_on_demand(dev, &mut entry);
+        let dev = pool.get_or_open(case_dir, source)?;
+        crate::fs::inspect_entry_on_demand(dev.as_ref(), &mut entry);
+    }
     if !entry.sha256.is_empty() && entry.sha256 != "Pending" {
         let _ = store.update_file_inspection_batch(std::slice::from_ref(&entry))?;
     }
@@ -1015,11 +1024,10 @@ pub fn case_report_snapshot_with_options(
             Some(set)
         }
         ReportScope::Group(g) if !g.trim().is_empty() => {
-            let g_t = g.trim();
             let set: HashSet<String> = meta
                 .sources
                 .iter()
-                .filter(|s| s.group_name == g_t)
+                .filter(|s| opts.scope.includes(s))
                 .map(|s| s.source_id.clone())
                 .collect();
             Some(set)
@@ -1044,21 +1052,24 @@ pub fn case_report_snapshot_with_options(
         source_volumes,
     ) = {
         let store = crate::case_sqlite::CaseSqliteStore::open_or_create(case_dir)?.read_snapshot()?;
+        // Only reuse the legacy global state when it can be attributed to this scope.
+        let allow_case_volume = allowed_sids.is_none() || (meta.sources.len() <= 1
+            && meta.source_image.as_ref().is_some_and(|src| opts.scope.includes(src)));
         let mut volume = if let Some(ref sid) = scope_sid {
-            store
-                .load_source_volume(sid)?
-                .map(|(_, v)| v)
-                .or_else(|| store.load_volume_state().ok().flatten().map(|(_, _, v)| v))
+            store.load_source_volume(sid)?.map(|(_, v)| v)
         } else {
-            store.load_volume_state()?.map(|(_, _, v)| v)
+            None
         };
-        let mut source_volumes = store.list_source_volumes().unwrap_or_default();
+        if volume.is_none() && allow_case_volume {
+            volume = store.load_volume_state()?.map(|(_, _, v)| v);
+        }
+        let mut source_volumes = store.list_source_volumes()?;
         if let Some(ref allow) = allowed_sids {
             source_volumes.retain(|(sid, _)| allow.contains(sid));
         }
         let (mut notable_total, mut files, carved_total) = store
             .report_notable_files_scoped(scope_sid.as_deref(), scope_grp.as_deref())?;
-        if volume.is_none() && meta.source_image.is_some() {
+        if volume.is_none() && allow_case_volume && meta.source_image.is_some() {
             if let Some(old) = crate::case_store::load_manifest(case_dir)? {
                 volume = Some(old.volume);
                 files = old
@@ -1092,25 +1103,29 @@ pub fn case_report_snapshot_with_options(
                 scope_grp.as_deref(),
                 0,
                 500,
-            )
-            .unwrap_or_default();
-        let annotations = store.list_all_annotations(None, 500).unwrap_or_default();
-        let mut bookmarks = store.list_bookmarks().unwrap_or_default();
-        let edges = store.list_edges().unwrap_or_default();
-        let mut findings = store.list_findings(None, None, 0, 500).unwrap_or_default();
+            )?;
+        let annotations = store.list_annotations_scoped(None, scope_sid.as_deref(), scope_grp.as_deref(), 500)?;
+        let mut bookmarks = store.list_bookmarks()?;
+        let mut edges = store.list_edges()?;
+        let findings = store.list_findings_scoped(None, None, scope_sid.as_deref(), scope_grp.as_deref(), 0, 500)?;
         if let Some(ref allow) = allowed_sids {
             bookmarks.retain(|b| allow.contains(&b.source_id));
-            findings.retain(|f| f.source_id.is_empty() || allow.contains(&f.source_id));
+            let mut allowed_nodes = HashSet::new();
+            let nodes: HashSet<&str> = edges.iter().flat_map(|e| [e.from_node.as_str(), e.to_node.as_str()]).collect();
+            for node in nodes {
+                if store.graph_node_source(node)?.is_some_and(|sid| allow.contains(&sid)) {
+                    allowed_nodes.insert(node.to_owned());
+                }
+            }
+            edges.retain(|edge| allowed_nodes.contains(&edge.from_node) && allowed_nodes.contains(&edge.to_node));
         }
         let (cross_iocs, cross_hashes) = if scope_sid.is_none() && meta.sources.len() > 1 {
             let ci = store
                 .query_cross_source_ioc_collisions(None, true, 2, scope_grp.as_deref(), 0, 100)
-                .map(|(_, rows)| rows)
-                .unwrap_or_default();
+                ?.1;
             let ch = store
                 .query_cross_source_hash_collisions(2, 1, None, scope_grp.as_deref(), 0, 100)
-                .map(|(_, rows)| rows)
-                .unwrap_or_default();
+                ?.1;
             (ci, ch)
         } else {
             (Vec::new(), Vec::new())
@@ -1260,20 +1275,14 @@ fn render_report(
     });
     let total_carved_cnt = totals.map(|t| t.1).unwrap_or(carved.len());
     let host_art_cnt = extras.map(|e| e.host_artifacts.len()).unwrap_or(0);
-    let scoped_sources: Vec<&crate::case_store::SourceEvidenceMeta> = if meta.sources.is_empty() {
+    let candidates: Vec<_> = if meta.sources.is_empty() {
         meta.source_image.iter().collect()
     } else {
-        let scope_ref = extras.map(|e| &e.scope);
-        meta.sources
-            .iter()
-            .filter(|src| match scope_ref {
-                Some(ReportScope::Source(sid)) => src.source_id == *sid,
-                Some(ReportScope::Group(grp)) => src.group_name == *grp,
-                _ => true,
-            })
-            .collect()
+        meta.sources.iter().collect()
     };
-    let primary_src = scoped_sources.first().copied().or(meta.source_image.as_ref());
+    let scoped_sources: Vec<_> = candidates.into_iter()
+        .filter(|src| extras.is_none_or(|e| e.scope.includes(src))).collect();
+    let primary_src = scoped_sources.first().copied();
     let src_digest_brief = if scoped_sources.len() > 1 {
         let total_bytes_sum: u64 = scoped_sources.iter().map(|s| s.total_bytes).sum();
         let parsed_cnt = scoped_sources
@@ -1283,6 +1292,7 @@ fn render_report(
                     s.parse_status,
                     crate::types::SourceParseStatus::ReadyL1
                         | crate::types::SourceParseStatus::ReadyL2
+                        | crate::types::SourceParseStatus::ReadyL3
                 )
             })
             .count();
@@ -1519,18 +1529,9 @@ fn render_report(
 
     if meta.sources.len() > 1 {
         md.push_str("### 多源异构检材清单 (Multi-Source Evidence Inventory)\n\n");
-        let scope_ref = extras.map(|e| &e.scope);
         md.push_str("| 检材 ID | 主体分组 | 名称 | 类型 | 解析状态 / 层级 | 时区 | 物理规模 (B) | SHA-256 (前16位) |\n");
         md.push_str("| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |\n");
-        for src in &meta.sources {
-            let in_scope = match scope_ref {
-                Some(ReportScope::Source(sid)) => src.source_id == *sid,
-                Some(ReportScope::Group(grp)) => src.group_name == *grp,
-                _ => true,
-            };
-            if !in_scope {
-                continue;
-            }
+        for src in &scoped_sources {
             let tz_str = src
                 .timezone_label
                 .as_deref()
@@ -2049,6 +2050,9 @@ fn render_report(
 
     // 四、已导出文件副本记录
     md.push_str("## 四、已导出文件副本记录\n\n");
+    if extras.is_some_and(|e| !matches!(e.scope, ReportScope::All)) {
+        md.push_str("下列导出登记属于整案台账。\n\n");
+    }
     if meta.exported_files.is_empty() {
         md.push_str("暂未执行涉案文件副本提取导出操作。\n\n");
     } else {
@@ -2071,6 +2075,9 @@ fn render_report(
 
     // 五、取证审计日志摘要
     md.push_str("## 五、取证审计日志摘要\n\n");
+    if extras.is_some_and(|e| !matches!(e.scope, ReportScope::All)) {
+        md.push_str("审计链覆盖整个案件，以下日志按整案顺序列出。\n\n");
+    }
     if let Some(report) = chain {
         md.push_str(&format!(
             "- **审计哈希链验真结论**：{}（`head_sha256`: `{}`）\n",
@@ -2663,5 +2670,49 @@ mod tests {
         assert!(!concise_md.contains("noise_deleted.tmp"));
         assert!(!concise_md.contains("待核验杂项猜测"));
         assert!(concise_md.contains("精简交付模式已折叠"));
+    }
+
+    #[test]
+    fn ready_l3_source_counts_as_parsed_in_multi_source_report() {
+        use crate::case_store::{save_case_meta, SourceEvidenceMeta};
+        use crate::types::SourceParseStatus;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("WS");
+        let mut meta = create_case(&ws, "ReadyL3计数验证", "采证员").unwrap();
+        let case_dir = PathBuf::from(&meta.case_dir);
+        meta.sources = vec![
+            SourceEvidenceMeta {
+                source_id: "src-001".to_string(),
+                display_name: "disk1.img".to_string(),
+                path: tmp.path().join("d1.img").to_string_lossy().to_string(),
+                total_bytes: 512,
+                initial_sha256: "aa".repeat(32),
+                parse_status: SourceParseStatus::ReadyL3,
+                ..Default::default()
+            },
+            SourceEvidenceMeta {
+                source_id: "src-002".to_string(),
+                display_name: "disk2.img".to_string(),
+                path: tmp.path().join("d2.img").to_string_lossy().to_string(),
+                total_bytes: 512,
+                initial_sha256: "bb".repeat(32),
+                parse_status: SourceParseStatus::ReadyL1,
+                ..Default::default()
+            },
+        ];
+        save_case_meta(&case_dir, &meta).unwrap();
+
+        let md = generate_case_report_with_options(
+            &case_dir,
+            false,
+            ReportRenderOptions {
+                concise_only: false,
+                backfill_pending_hashes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(md.contains("共 2 份异构检材（已解析 2 份）"), "{md}");
     }
 }

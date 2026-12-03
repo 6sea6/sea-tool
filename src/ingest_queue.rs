@@ -80,6 +80,7 @@ pub fn extract_volume_warnings(volume: &crate::types::VolumeAnalysis) -> Vec<Str
         "抹除",
         "不支持",
         "跳过",
+        "加密",
     ];
     let mut out = Vec::new();
     let mut push_unique = |msg: String| {
@@ -345,7 +346,7 @@ fn run_ingest_inner(
     let mut unlocked_bitlocker_spec: Option<crate::types::BitLockerUnlockSpec> =
         source.bitlocker_info.clone();
 
-    let (volume, mut files, mut iocs, mut carved, mut timeline, mut host_artifacts) = match source
+    let (mut volume, mut files, mut iocs, mut carved, mut timeline, mut host_artifacts) = match source
         .kind
     {
         EvidenceKind::DiskImage | EvidenceKind::CompositeDisk => {
@@ -354,25 +355,19 @@ fn run_ingest_inner(
             if total_bytes == 0 {
                 total_bytes = logical_sz;
             }
-            if source.kind == EvidenceKind::DiskImage
-                && opts.compute_sha256
-                && (sha256_str.is_empty() || sha256_str == "Pending")
-            {
+            if opts.compute_sha256 && crate::hasher::is_pending_hash(&sha256_str) {
                 let paths = image_paths(dev.as_ref(), Path::new(&source.path));
-                if !paths.is_empty() {
-                    if let Ok((hres, plist)) =
-                        hash_parts_cancellable(&paths, cancel, &mut |_, _| {})
-                    {
-                        sha256_str = hres.sha256;
-                        if !hres.md5.is_empty() {
-                            md5_str = hres.md5;
-                        }
-                        if hres.total_bytes > 0 {
-                            total_bytes = hres.total_bytes;
-                        }
-                        parts_updated = plist;
+                // Check dependent segments and parent images as well as the registered members.
+                for path in &paths {
+                    if source.parent_source_id.is_none() || !crate::case_store::is_path_inside_case_exports(case_dir, path) {
+                        crate::case_store::check_physical_isolation(case_dir, path)?;
                     }
                 }
+                let (hres, plist) = hash_parts_cancellable(&paths, cancel, &mut |_, _| {})?;
+                sha256_str = hres.sha256;
+                md5_str = hres.md5;
+                total_bytes = hres.total_bytes;
+                parts_updated = plist;
             } else if parts_updated.is_empty() && source.kind == EvidenceKind::DiskImage {
                 let paths = image_paths(dev.as_ref(), Path::new(&source.path));
                 let mut total_p = 0u64;
@@ -421,13 +416,48 @@ fn run_ingest_inner(
             } else {
                 None
             };
-            let mut vol = crate::sector_probe::probe_volume_with_candidates(
+            let probed_vol = crate::sector_probe::probe_volume_with_candidates(
                 &stream,
                 dbr_override_sector,
                 None,
                 tsk_status,
-            )?;
-            active_dbr_opt = Some(vol.active_dbr_sector);
+            );
+            let mut esp32_fallback_bundle = None;
+            let mut vol = match probed_vol {
+                Ok(v) => v,
+                Err(probe_err) => {
+                    let mut is_esp32_flash = false;
+                    if source.kind == EvidenceKind::DiskImage && logical_sz <= 64 * 1024 * 1024 {
+                        let mut probe_hdr = vec![0u8; 0x9040usize.min(logical_sz as usize)];
+                        if let Ok(rn) = dev.read_at(0, &mut probe_hdr) {
+                            probe_hdr.truncate(rn);
+                            is_esp32_flash = [0x8000usize, 0x9000usize].iter().any(|&off| {
+                                probe_hdr.len() >= off + 32
+                                    && probe_hdr[off] == 0xAA
+                                    && probe_hdr[off + 1] == 0x50
+                            });
+                        }
+                    }
+                    if is_esp32_flash {
+                        let (evol, efiles, eiocs) = probe_standalone_artifact(
+                            dev.as_ref(),
+                            Path::new(&source.path),
+                            source_id,
+                            eff_rules,
+                        );
+                        let placeholder_vol = evol.clone();
+                        esp32_fallback_bundle = Some((evol, efiles, eiocs));
+                        placeholder_vol
+                    } else {
+                        return Err(probe_err);
+                    }
+                }
+            };
+            if let Some((evol, efiles, eiocs)) = esp32_fallback_bundle {
+                let tl = crate::build_prioritized_super_timeline(&efiles, &[], &tz);
+                (evol, efiles, eiocs, Vec::new(), tl, Vec::new())
+            } else {
+                active_dbr_opt = Some(vol.active_dbr_sector);
 
             let is_large = logical_sz >= crate::LARGE_DISK_HASH_DEFER_THRESHOLD;
             let skip_hash_above = match opts.tier {
@@ -442,6 +472,10 @@ fn run_ingest_inner(
             };
 
             let bl_creds = crate::block_dev::get_bitlocker_credentials(case_dir, source_id);
+            let mut bitlocker_devs: Vec<(
+                u64,
+                std::sync::Arc<dyn crate::types::VirtualBlockDevice>,
+            )> = Vec::new();
             let mut fs_out: FsScanOutput = if (vol.partitions.len() > 1 || vol.bpb.is_none())
                 && dbr_override_sector.is_none()
             {
@@ -455,6 +489,7 @@ fn run_ingest_inner(
                 if let Some(spec) = bundle.bitlocker_spec {
                     unlocked_bitlocker_spec = Some(spec);
                 }
+                bitlocker_devs = bundle.bitlocker_devs;
                 bundle.fs_out
             } else {
                 let bpb = vol
@@ -488,8 +523,11 @@ fn run_ingest_inner(
                     pct: 55,
                     stage: "提取注册表/EVTX/浏览器等主机工件...".to_string(),
                 });
-                let (detected_reg_tz, pevs, harts) =
-                    crate::inspect_os_artifacts(dev.as_ref(), &fs_out.files);
+                let (detected_reg_tz, pevs, harts) = crate::inspect_os_artifacts_with_bitlocker(
+                    dev.as_ref(),
+                    &bitlocker_devs,
+                    &fs_out.files,
+                );
                 parser_events = pevs;
                 host_arts = harts;
                 if source.timezone_offset_secs.is_none() {
@@ -511,6 +549,7 @@ fn run_ingest_inner(
                                 if let Some(spec) = bundle.bitlocker_spec {
                                     unlocked_bitlocker_spec = Some(spec);
                                 }
+                                bitlocker_devs = bundle.bitlocker_devs;
                                 bundle.fs_out
                             } else {
                                 let bpb = vol.bpb.as_ref().unwrap().clone();
@@ -535,8 +574,11 @@ fn run_ingest_inner(
                                     skip_hash_above,
                                 )?
                             };
-                            let (_, r_evs, r_arts) =
-                                crate::inspect_os_artifacts(dev.as_ref(), &fs_out.files);
+                            let (_, r_evs, r_arts) = crate::inspect_os_artifacts_with_bitlocker(
+                                dev.as_ref(),
+                                &bitlocker_devs,
+                                &fs_out.files,
+                            );
                             parser_events = r_evs;
                             host_arts = r_arts;
                         } else {
@@ -557,10 +599,16 @@ fn run_ingest_inner(
                     stage: "扫描敏感特征与文档 IOC...".to_string(),
                 });
                 if is_large {
-                    crate::collect_fast_mode_user_iocs(dev.as_ref(), &mut fs_out.files, eff_rules)
-                } else {
-                    crate::enrich_documents_and_collect_iocs(
+                    crate::collect_fast_mode_user_iocs_with_bitlocker(
                         dev.as_ref(),
+                        &bitlocker_devs,
+                        &mut fs_out.files,
+                        eff_rules,
+                    )
+                } else {
+                    crate::enrich_documents_and_collect_iocs_with_bitlocker(
+                        dev.as_ref(),
+                        &bitlocker_devs,
                         &mut fs_out.files,
                         eff_rules,
                         &[],
@@ -609,6 +657,7 @@ fn run_ingest_inner(
             );
 
             (vol, fs_out.files, iocs, carved, tl, host_arts)
+            }
         }
         EvidenceKind::LogicalArchive => {
             on_event(IngestQueueEvent::Progress {
@@ -629,16 +678,14 @@ fn run_ingest_inner(
                 && opts.compute_sha256
                 && (sha256_str.is_empty() || sha256_str == "Pending")
             {
-                if let Ok((hres, plist)) =
-                    hash_parts_cancellable(&[p.to_path_buf()], cancel, &mut |_, _| {})
-                {
-                    sha256_str = hres.sha256;
-                    if !hres.md5.is_empty() {
-                        md5_str = hres.md5;
-                    }
-                    total_bytes = hres.total_bytes;
-                    parts_updated = plist;
+                let (hres, plist) =
+                    hash_parts_cancellable(&[p.to_path_buf()], cancel, &mut |_, _| {})?;
+                sha256_str = hres.sha256;
+                if !hres.md5.is_empty() {
+                    md5_str = hres.md5;
                 }
+                total_bytes = hres.total_bytes;
+                parts_updated = plist;
             }
             if sha256_str.is_empty() {
                 sha256_str = if p.is_dir() {
@@ -721,16 +768,14 @@ fn run_ingest_inner(
                 total_bytes = dev.logical_size();
             }
             if opts.compute_sha256 && (sha256_str.is_empty() || sha256_str == "Pending") {
-                if let Ok((hres, plist)) =
-                    hash_parts_cancellable(&[p.to_path_buf()], cancel, &mut |_, _| {})
-                {
-                    sha256_str = hres.sha256;
-                    if !hres.md5.is_empty() {
-                        md5_str = hres.md5;
-                    }
-                    total_bytes = hres.total_bytes;
-                    parts_updated = plist;
+                let (hres, plist) =
+                    hash_parts_cancellable(&[p.to_path_buf()], cancel, &mut |_, _| {})?;
+                sha256_str = hres.sha256;
+                if !hres.md5.is_empty() {
+                    md5_str = hres.md5;
                 }
+                total_bytes = hres.total_bytes;
+                parts_updated = plist;
             }
             if sha256_str.is_empty() {
                 sha256_str = "Pending".to_string();
@@ -755,16 +800,14 @@ fn run_ingest_inner(
                 total_bytes = dev.logical_size();
             }
             if opts.compute_sha256 && (sha256_str.is_empty() || sha256_str == "Pending") {
-                if let Ok((hres, plist)) =
-                    hash_parts_cancellable(&[p.to_path_buf()], cancel, &mut |_, _| {})
-                {
-                    sha256_str = hres.sha256;
-                    if !hres.md5.is_empty() {
-                        md5_str = hres.md5;
-                    }
-                    total_bytes = hres.total_bytes;
-                    parts_updated = plist;
+                let (hres, plist) =
+                    hash_parts_cancellable(&[p.to_path_buf()], cancel, &mut |_, _| {})?;
+                sha256_str = hres.sha256;
+                if !hres.md5.is_empty() {
+                    md5_str = hres.md5;
                 }
+                total_bytes = hres.total_bytes;
+                parts_updated = plist;
             }
             let (vol, files, iocs) = probe_standalone_artifact(&dev, p, source_id, eff_rules);
             if sha256_str.is_empty() || sha256_str == "Pending" {
@@ -790,6 +833,10 @@ fn run_ingest_inner(
 
     if is_cancelled(cancel) {
         return Err("检材入库任务已取消".to_string());
+    }
+
+    if source.kind == EvidenceKind::DiskImage {
+        crate::tsk::annotate_raw(&mut volume, Path::new(&source.path));
     }
 
     on_event(IngestQueueEvent::Progress {
@@ -831,7 +878,25 @@ fn run_ingest_inner(
         } else {
             volume.container.format_name.clone()
         };
-        if let Some(s) = latest.find_source_mut(source_id) {
+        {
+            let s = latest.find_source_mut(source_id)
+                .ok_or_else(|| format!("检材 {source_id} 已移除，取消发布索引。"))?;
+            // A verification may establish the baseline while the indexer is reading.
+            // Preserve it under the publication lock and reject conflicting new data.
+            if crate::hasher::is_pending_hash(&source.initial_sha256)
+                && !crate::hasher::is_pending_hash(&s.initial_sha256)
+            {
+                if !crate::hasher::is_pending_hash(&sha256_str)
+                    && !s.initial_sha256.eq_ignore_ascii_case(&sha256_str)
+                {
+                    return Err("入库期间检材 SHA-256 与已固定基线不一致。".into());
+                }
+                sha256_str = s.initial_sha256.clone();
+                md5_str = s.initial_md5.clone();
+                if !s.parts.is_empty() {
+                    parts_updated = s.parts.clone();
+                }
+            }
             s.container_format = eff_fmt;
             s.total_bytes = total_bytes;
             s.initial_sha256 = sha256_str.clone();
@@ -892,7 +957,7 @@ fn run_ingest_inner(
         &meta.actor,
         "SOURCE_INGEST",
         &format!(
-            "source_id={source_id} kind={} tier={} files={file_count} iocs={ioc_count} carved={carved_count} tl={timeline_count}",
+            "source_id={source_id} kind={} tier={} sha256={sha256_str} files={file_count} iocs={ioc_count} carved={carved_count} tl={timeline_count}",
             source.kind.as_str(),
             opts.tier.as_str(),
         ),

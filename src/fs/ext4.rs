@@ -748,12 +748,17 @@ pub fn scan_ext4_volume_full(
     let fast_metadata_only = skip_hash_above_bytes == Some(0);
     let mut entries = Vec::with_capacity(discovered.len());
     for (idx, (de, full_path, inode, is_hidden)) in discovered.into_iter().enumerate() {
+        let inode_reused = de.is_deleted_slack
+            && ((inode.mode & 0xF000) != 0x8000 || (inode.links_count > 0 && inode.dtime == 0));
         let is_deleted = de.is_deleted_slack || inode.links_count == 0 || inode.dtime != 0;
         let (parent_dir, disp_name, extension) = split_ext_and_parent(&full_path);
 
         let exts = inode_block_extents(dev, &sb, &inode)?;
-        let (runs, intact_blks, reallocated_blks) =
-            extents_to_disk_runs(&sb, &exts, inode.size, Some(&alloc_map), is_deleted);
+        let (runs, intact_blks, reallocated_blks) = if inode_reused {
+            (Vec::new(), 0, 0)
+        } else {
+            extents_to_disk_runs(&sb, &exts, inode.size, Some(&alloc_map), is_deleted)
+        };
         let extent_blob = encode_extents(&runs);
 
         if !is_deleted {
@@ -764,7 +769,7 @@ pub fn scan_ext4_volume_full(
             }
         }
 
-        let inspect = if fast_metadata_only {
+        let inspect = if inode_reused || fast_metadata_only {
             crate::fs::metadata_only_inspect(dev, inode.size, &extension)?
         } else {
             inspect_runs_streaming_for_path(
@@ -778,7 +783,9 @@ pub fn scan_ext4_volume_full(
             )?
         };
 
-        let (recoverability_state, integrity_pct) = if !is_deleted || inode.size == 0 {
+        let (recoverability_state, integrity_pct) = if inode_reused {
+            ("InodeReused".to_string(), 0u8)
+        } else if !is_deleted || inode.size == 0 {
             ("Intact".to_string(), 100u8)
         } else if intact_blks == 0 {
             ("Overwritten".to_string(), 0u8)
@@ -789,15 +796,23 @@ pub fn scan_ext4_volume_full(
             ("PartialReallocated".to_string(), ((intact_blks * 100) / tot).clamp(1, 99) as u8)
         };
 
+        let first_phys_block = exts.iter().find_map(|e| e.phys_block);
         let first_sector = runs
             .iter()
             .find(|r| r.1 != SPARSE_EXTENT_DISK_OFFSET)
             .map(|r| r.1 / 512);
-        let physical_location = match first_sector {
-            Some(sec) => format!("Inode #{} · 扇区 #{sec}", de.ino),
-            None => format!("Inode #{}", de.ino),
+        let physical_location = match (first_phys_block, first_sector) {
+            (Some(blk), Some(sec)) => format!("Inode #{} · 块 #{blk} · 扇区 #{sec}", de.ino),
+            (None, Some(sec)) => format!("Inode #{} · 扇区 #{sec}", de.ino),
+            (Some(blk), None) => format!("Inode #{} · 块 #{blk}", de.ino),
+            (None, None) => format!("Inode #{}", de.ino),
         };
-        let recoverability_note = if is_deleted {
+        let recoverability_note = if inode_reused {
+            format!(
+                "警告：已删除目录项关联的 Inode #{} 已被活动对象复用（mode=0o{:o}, links={}），原删除文件内容不可恢复。",
+                de.ino, inode.mode, inode.links_count
+            )
+        } else if is_deleted {
             format!(
                 "EXT4 目录 rec_len Slack / 已删除 Inode #{}，完整度 {}% ({recoverability_state})，创建时间 {}。",
                 de.ino, integrity_pct, inode.crtime_utc
@@ -1147,5 +1162,81 @@ mod tests {
         assert!(files[0].header_magic_desc.starts_with("待按需解析"));
         assert!(files[0].searchable_text.is_empty());
         assert_eq!(files[0].sha256, "Pending");
+    }
+
+    #[test]
+    fn ext4_active_dir_to_deleted_inode_reports_inode_reused_and_block_location() {
+        let bs = 4096usize;
+        let mut disk = vec![0u8; 64 * bs];
+        let sb = &mut disk[1024..2048];
+        sb[0x00..0x04].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        sb[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x28..0x2C].copy_from_slice(&64u32.to_le_bytes());
+        sb[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes());
+        sb[0x58..0x5A].copy_from_slice(&256u16.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&(0x0040u32 | 0x0002u32).to_le_bytes());
+
+        let bgdt = &mut disk[bs..bs + 32];
+        bgdt[0..4].copy_from_slice(&2u32.to_le_bytes());
+        bgdt[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bgdt[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let inode_off = |ino: usize| 4 * bs + (ino - 1) * 256;
+        {
+            let i2 = &mut disk[inode_off(2)..inode_off(2) + 256];
+            i2[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+            i2[4..8].copy_from_slice(&(bs as u32).to_le_bytes());
+            i2[0x1A..0x1C].copy_from_slice(&2u16.to_le_bytes());
+            i2[0x20..0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            write_extent_leaf(&mut i2[0x28..0x64], 0, 10, 1);
+        }
+        disk[11 * bs..11 * bs + 5].copy_from_slice(b"ALIVE");
+        {
+            let i12 = &mut disk[inode_off(12)..inode_off(12) + 256];
+            i12[0..2].copy_from_slice(&0x8000u16.to_le_bytes());
+            i12[4..8].copy_from_slice(&5u32.to_le_bytes());
+            i12[0x1A..0x1C].copy_from_slice(&1u16.to_le_bytes());
+            i12[0x20..0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            write_extent_leaf(&mut i12[0x28..0x64], 0, 11, 1);
+        }
+        {
+            // Reused live inode #13 (links_count=1, dtime=0) still referenced by deleted slack dir entry
+            let i13 = &mut disk[inode_off(13)..inode_off(13) + 256];
+            i13[0..2].copy_from_slice(&0x8000u16.to_le_bytes());
+            i13[4..8].copy_from_slice(&128u32.to_le_bytes());
+            i13[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+            i13[0x1A..0x1C].copy_from_slice(&1u16.to_le_bytes());
+            i13[0x20..0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+            write_extent_leaf(&mut i13[0x28..0x64], 0, 12, 1);
+        }
+        let dir = &mut disk[10 * bs..11 * bs];
+        dir[0..4].copy_from_slice(&12u32.to_le_bytes());
+        dir[4..6].copy_from_slice(&(bs as u16).to_le_bytes()); // alive.txt spans full block; tail at 20 is slack
+        dir[6] = 9;
+        dir[7] = 1;
+        dir[8..17].copy_from_slice(b"alive.txt");
+        dir[20..24].copy_from_slice(&13u32.to_le_bytes());
+        dir[24..26].copy_from_slice(&((bs - 20) as u16).to_le_bytes());
+        dir[26] = 10;
+        dir[27] = 1;
+        dir[28..38].copy_from_slice(b"reused.txt");
+
+        let dev = MemDev {
+            info: ContainerInfo {
+                format_name: "MEM".to_string(),
+                logical_size: disk.len() as u64,
+                ..Default::default()
+            },
+            data: disk,
+        };
+        let (files, _, _) = scan_ext4_volume_full(&dev, 0, 0, Some(0)).unwrap();
+        let alive = files.iter().find(|f| f.name == "alive.txt").unwrap();
+        assert!(alive.physical_location.contains("块 #11"), "{}", alive.physical_location);
+        let reused = files.iter().find(|f| f.name == "reused.txt").unwrap();
+        assert_eq!(reused.recoverability_state, "InodeReused");
+        assert!(reused.extent_blob.is_empty());
     }
 }

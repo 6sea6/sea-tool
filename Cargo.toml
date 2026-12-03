@@ -36,7 +36,7 @@ encoding_rs = "0.8"
 regex = "1.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 thiserror = "2.0"
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "hooks", "limits"] }
 blake3 = { version = "1", default-features = false, features = ["std"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
 flate2 = "1"
@@ -58,8 +58,8 @@ axum = "0.8"
 slint-build = "=1.18.1"
 
 [profile.release]
-lto = "thin"
-codegen-units = 16
+lto = "fat"
+codegen-units = 1
 strip = true
 panic = "abort"
 

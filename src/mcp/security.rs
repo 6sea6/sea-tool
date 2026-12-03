@@ -269,9 +269,15 @@ pub fn parse_redaction_mode(
                 ))
             }
         }
-        other => Err(McpError::invalid_argument(format!(
-            "Invalid redaction_mode '{other}': when allow_raw_pii=false, allowed values are 'masked' or 'hashed' (re-run with 'raw' only when allow_raw_pii=true on this server)."
-        ))),
+        other => Err(McpError::invalid_argument(if allow_raw_pii {
+            format!(
+                "Invalid redaction_mode '{other}': allowed values are 'masked', 'hashed', or 'raw'."
+            )
+        } else {
+            format!(
+                "Invalid redaction_mode '{other}': when allow_raw_pii=false, allowed values are 'masked' or 'hashed' (re-run with 'raw' only when allow_raw_pii=true on this server)."
+            )
+        })),
     }?;
     record_call_redaction_policy(parsed);
     Ok(parsed)
@@ -897,6 +903,10 @@ pub fn extract_strings_full_window(
             Vec::new(),
         );
     }
+    if let Some(clean) = crate::strings_ioc::try_decode_clean_text(bytes) {
+        let (cleaned, tags) = sanitize_and_redact_text(&clean, true, policy);
+        return (cleaned, true, tags);
+    }
     let mut segments = Vec::new();
     let mut any_visible = false;
     for chunk in bytes.chunks(PREVIEW_BYTES_LIMIT) {
@@ -1362,6 +1372,28 @@ pub fn resolve_case_dir(workspace_root: &Path, case_id: &str) -> Result<PathBuf,
 /// Validates a user-supplied filename for `seatool_export_markdown_report` (`reports/`).
 /// Blocks path traversal (`..`, `/`, `\`, `:`) with `ERR_PATH_TRAVERSAL_BLOCKED (-32016)`,
 /// and blocks `.html` / `.htm` unconditionally with `ERR_HTML_EXPORT_FORBIDDEN (-32015)`.
+pub fn validate_isolated_filename(filename: &str) -> Result<String, McpError> {
+    let name = filename.trim();
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if name.is_empty()
+        || name.len() > 240
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix|
+                matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+        })
+    {
+        return Err(McpError::path_traversal_blocked(
+            "Use a single safe output_name such as evidence-copy.bin.",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
 pub fn validate_report_filename(filename: &str, expected_format: &str) -> Result<String, McpError> {
     let trimmed = filename.trim();
     if trimmed.is_empty()

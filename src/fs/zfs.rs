@@ -573,6 +573,68 @@ fn parse_microzap_entries(buf: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+fn decode_zfs_keyformat_enum(val: u64) -> String {
+    match val {
+        0 => "none(0)".to_string(),
+        1 => "raw(1)".to_string(),
+        2 => "hex(2)".to_string(),
+        3 => "passphrase(3)".to_string(),
+        other => format!("enum({other})"),
+    }
+}
+
+fn is_valid_zfs_prop_value(key: &str, val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() || v.len() > 256 || !v.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return false;
+    }
+    match key {
+        "keylocation" => {
+            v == "prompt"
+                || v == "none"
+                || v.starts_with("file://")
+                || v.starts_with("http://")
+                || v.starts_with("https://")
+                || v.starts_with("pkcs11:")
+        }
+        "mountpoint" => v == "none" || v == "legacy" || v.starts_with('/'),
+        "encryption" => v == "off" || v == "on" || v.starts_with("aes-"),
+        "keyformat" => matches!(v, "none" | "raw" | "hex" | "passphrase"),
+        "canmount" => matches!(v, "on" | "off" | "noauto"),
+        "snapdir" => matches!(v, "hidden" | "visible"),
+        _ => false,
+    }
+}
+
+fn read_fatzap_chunk_array(
+    chunks: &[u8],
+    chunk_cnt: usize,
+    start_chunk: u16,
+    total_bytes: usize,
+) -> Option<Vec<u8>> {
+    if total_bytes == 0 || start_chunk == 0xFFFF {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total_bytes);
+    let mut cur = start_chunk as usize;
+    let mut hops = 0usize;
+    while cur < chunk_cnt && out.len() < total_bytes && hops < chunk_cnt {
+        let ch = &chunks[cur * 24..(cur + 1) * 24];
+        if ch[0] != 251 {
+            break;
+        }
+        let take = (total_bytes - out.len()).min(21);
+        out.extend_from_slice(&ch[1..1 + take]);
+        let nxt = u16::from_le_bytes([ch[22], ch[23]]);
+        if nxt == 0xFFFF {
+            break;
+        }
+        cur = nxt as usize;
+        hops += 1;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 fn parse_fatzap_string_hints(buf: &[u8]) -> Vec<(String, String)> {
     // FatZAP headers begin with block_type (0x8000000000000001 header, 0x8000000000000000 leaf)
     let mut out = Vec::new();
@@ -583,14 +645,93 @@ fn parse_fatzap_string_hints(buf: &[u8]) -> Vec<(String, String)> {
     if btype != ZAP_FAT_MAGIC && btype != 0x8000_0000_0000_0000 {
         return out;
     }
-    // Extract readable null-terminated property pairs / values (e.g., "keylocation", "prompt", "uri", "file://...")
+
+    // 1. Structured FatZAP leaf decoding when magic == ZAP_LEAF_MAGIC (0x02AB1EAF)
+    for page in buf.chunks(16 * 1024) {
+        if page.len() < 128 {
+            continue;
+        }
+        if u64_le(&page[0..8]) == 0x8000_0000_0000_0000 && u32_le_inline(&page[24..28]) == 0x02AB_1EAF
+        {
+            let hash_bytes = (page.len() / 16).max(64);
+            let chunks_off = 48 + hash_bytes;
+            if chunks_off + 24 <= page.len() {
+                let chunks = &page[chunks_off..];
+                let chunk_cnt = chunks.len() / 24;
+                for ci in 0..chunk_cnt {
+                    let ch = &chunks[ci * 24..(ci + 1) * 24];
+                    if ch[0] != 252 {
+                        continue;
+                    }
+                    let int_size = ch[1] as usize;
+                    let name_chunk = u16::from_le_bytes([ch[4], ch[5]]);
+                    let name_numints = u16::from_le_bytes([ch[6], ch[7]]) as usize;
+                    let val_chunk = u16::from_le_bytes([ch[8], ch[9]]);
+                    let val_numints = u16::from_le_bytes([ch[10], ch[11]]) as usize;
+                    if name_numints == 0 || name_numints > 128 {
+                        continue;
+                    }
+                    let Some(name_raw) =
+                        read_fatzap_chunk_array(chunks, chunk_cnt, name_chunk, name_numints)
+                    else {
+                        continue;
+                    };
+                    let nul = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+                    let Ok(raw_key) = std::str::from_utf8(&name_raw[..nul]) else {
+                        continue;
+                    };
+                    let base_key = raw_key.split('$').next().unwrap_or(raw_key).trim();
+                    if base_key.is_empty()
+                        || !base_key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    {
+                        continue;
+                    }
+                    if int_size == 8 && val_numints >= 1 && val_numints <= 4 {
+                        if let Some(vraw) =
+                            read_fatzap_chunk_array(chunks, chunk_cnt, val_chunk, val_numints * 8)
+                        {
+                            if vraw.len() >= 8 {
+                                let v = u64::from_be_bytes(vraw[..8].try_into().unwrap());
+                                let formatted = match base_key {
+                                    "encryption" => decode_zfs_encryption_enum(v),
+                                    "keylocation" => decode_zfs_keylocation_enum(v),
+                                    "keyformat" => decode_zfs_keyformat_enum(v),
+                                    _ => v.to_string(),
+                                };
+                                out.push((raw_key.to_string(), formatted));
+                            }
+                        }
+                    } else if int_size == 1 && val_numints > 0 && val_numints <= 512 {
+                        if let Some(vraw) =
+                            read_fatzap_chunk_array(chunks, chunk_cnt, val_chunk, val_numints)
+                        {
+                            let vnul = vraw.iter().position(|&b| b == 0).unwrap_or(vraw.len());
+                            if let Ok(vs) = std::str::from_utf8(&vraw[..vnul]) {
+                                if !vs.trim().is_empty() {
+                                    out.push((raw_key.to_string(), vs.trim().to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        return out;
+    }
+
+    // 2. Fallback strictly-validated printable property hints
     let mut strings = Vec::new();
     let mut cur = Vec::new();
     for &b in &buf[64..buf.len().min(32 * 1024)] {
         if (0x20..=0x7E).contains(&b) {
             cur.push(b);
         } else {
-            if cur.len() >= 3 {
+            if cur.len() >= 2 {
                 if let Ok(s) = std::str::from_utf8(&cur) {
                     strings.push(s.to_string());
                 }
@@ -598,15 +739,21 @@ fn parse_fatzap_string_hints(buf: &[u8]) -> Vec<(String, String)> {
             cur.clear();
         }
     }
-    if cur.len() >= 3 {
+    if cur.len() >= 2 {
         if let Ok(s) = std::str::from_utf8(&cur) {
             strings.push(s.to_string());
         }
     }
     for (i, s) in strings.iter().enumerate() {
-        if matches!(s.as_str(), "keylocation" | "encryption" | "keyformat" | "mountpoint") {
+        let base_key = s.split('$').next().unwrap_or(s).trim();
+        if matches!(
+            base_key,
+            "keylocation" | "encryption" | "keyformat" | "mountpoint" | "canmount" | "snapdir"
+        ) {
             if let Some(nxt) = strings.get(i + 1) {
-                out.push((s.clone(), nxt.clone()));
+                if is_valid_zfs_prop_value(base_key, nxt) {
+                    out.push((s.clone(), nxt.trim().to_string()));
+                }
             }
         }
     }
@@ -930,5 +1077,69 @@ mod tests {
         assert!(sum.spa_history_commands.iter().any(|c| c.contains("encryption=on")));
         assert!(sum.dsl_properties.iter().any(|(k, v)| k == "keylocation" && v.contains("prompt")));
         assert!(sum.dsl_properties.iter().any(|(k, v)| k == "encryption" && v.contains("aes-256-gcm")));
+    }
+
+    #[test]
+    fn fatzap_leaf_decodes_encryption_keylocation_and_rejects_noise() {
+        let mut leaf = vec![0u8; 4096];
+        // zap_leaf_phys_t header (little-endian ZFS on Linux)
+        leaf[0..8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes()); // ZBT_LEAF
+        leaf[24..28].copy_from_slice(&0x02AB_1EAFu32.to_le_bytes()); // ZAP_LEAF_MAGIC
+        let chunks_off = 0x30 + (leaf.len() / 32) * 2; // 48 + 256 = 304
+
+        fn write_entry(
+            leaf: &mut [u8],
+            chunks_off: usize,
+            chunk_idx: usize,
+            int_size: u8,
+            name_chunk: u16,
+            name_len: u16,
+            val_chunk: u16,
+            val_numints: u16,
+        ) {
+            let off = chunks_off + chunk_idx * 24;
+            leaf[off] = 252; // ZAP_CHUNK_ENTRY
+            leaf[off + 1] = int_size;
+            leaf[off + 2..off + 4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            leaf[off + 4..off + 6].copy_from_slice(&name_chunk.to_le_bytes());
+            leaf[off + 6..off + 8].copy_from_slice(&name_len.to_le_bytes());
+            leaf[off + 8..off + 10].copy_from_slice(&val_chunk.to_le_bytes());
+            leaf[off + 10..off + 12].copy_from_slice(&val_numints.to_le_bytes());
+        }
+        fn write_array(leaf: &mut [u8], chunks_off: usize, chunk_idx: usize, data: &[u8]) {
+            let off = chunks_off + chunk_idx * 24;
+            leaf[off] = 251; // ZAP_CHUNK_ARRAY
+            let n = data.len().min(21);
+            leaf[off + 1..off + 1 + n].copy_from_slice(&data[..n]);
+            leaf[off + 22..off + 24].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+
+        // Entry 0: encryption = 7 (aes-256-gcm, big-endian u64 integer)
+        write_entry(&mut leaf, chunks_off, 0, 8, 1, 11, 2, 1);
+        write_array(&mut leaf, chunks_off, 1, b"encryption\0");
+        write_array(&mut leaf, chunks_off, 2, &7u64.to_be_bytes());
+
+        // Entry 3: keylocation = 1 (prompt, big-endian u64 integer)
+        write_entry(&mut leaf, chunks_off, 3, 8, 4, 12, 5, 1);
+        write_array(&mut leaf, chunks_off, 4, b"keylocation\0");
+        write_array(&mut leaf, chunks_off, 5, &1u64.to_be_bytes());
+
+        // Inject raw string noise elsewhere in buffer ("keylocation\0i-J") that must be rejected
+        let noise = b"keylocation\0i-J\0";
+        leaf[3900..3900 + noise.len()].copy_from_slice(noise);
+
+        let props = parse_fatzap_string_hints(&leaf);
+        assert!(
+            props.iter().any(|(k, v)| k == "encryption" && v.contains("aes-256-gcm")),
+            "props={props:?}"
+        );
+        assert!(
+            props.iter().any(|(k, v)| k == "keylocation" && v.contains("prompt")),
+            "props={props:?}"
+        );
+        assert!(
+            !props.iter().any(|(_, v)| v.contains("i-J")),
+            "binary noise must be rejected: {props:?}"
+        );
     }
 }

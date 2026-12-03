@@ -70,6 +70,10 @@ export component LightInput inherits Rectangle {
 }
 
 export component PrimaryButton inherits Rectangle {
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled {root.clicked();} }
     in property <string> text;
     in property <bool> enabled: true;
     in property <length> font-size: 13px;
@@ -100,6 +104,10 @@ export component PrimaryButton inherits Rectangle {
 }
 
 export component SecondaryButton inherits Rectangle {
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled {root.clicked();} }
     in property <string> text;
     in property <bool> enabled: true;
     in property <length> font-size: 13px;
@@ -132,6 +140,9 @@ export component SecondaryButton inherits Rectangle {
 }
 
 export component FilterPill inherits Rectangle {
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     in property <string> label;
     in property <bool> active: false;
     callback clicked();
@@ -162,6 +173,9 @@ export component FilterPill inherits Rectangle {
 }
 
 export component ToggleButton inherits Rectangle {
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
     in property <string> label;
     in property <bool> active: false;
     callback clicked();
@@ -493,6 +507,10 @@ export component LightComboBox inherits Rectangle {
 }
 
 export component CopyMicroButton inherits Rectangle {
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.payload != "";
+    accessible-action-default => { ta.clicked(); }
     in property <string> payload;
     in property <string> label: "复制";
 

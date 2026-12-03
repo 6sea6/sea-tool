@@ -8,11 +8,11 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// Default and hard limits for MCP response budgets and read windows.
 pub const DEFAULT_PAGE_SIZE: usize = 25;
-pub const MAX_PAGE_SIZE: usize = 100;
+pub const MAX_PAGE_SIZE: usize = 200;
 pub const MIN_MAX_BYTES: usize = 2048;
 pub const DEFAULT_MAX_BYTES: usize = 32_768;
 pub const MAX_MAX_BYTES: usize = 131_072;
-pub const MAX_FILE_WINDOW_BYTES: usize = 32_768;
+pub const MAX_FILE_WINDOW_BYTES: usize = 65_536;
 pub const MAX_SECTOR_WINDOW_SECTORS: usize = 32;
 pub const MAX_EXPORT_COPY_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -278,12 +278,12 @@ fn tool_annotations(read_only: bool, destructive: bool, idempotent: bool) -> Val
     })
 }
 
-/// Returns all 30 Sea Tool MCP tool definitions with MCP 2025-03-26 JSON Schemas (`inputSchema`, `outputSchema`, and `annotations`).
+/// Returns the Sea Tool MCP definitions with input/output schemas and annotations.
 pub fn tool_definitions() -> Vec<Value> {
     tool_definitions_for_policy(true)
 }
 
-/// Returns all 35 Sea Tool MCP tool definitions dynamically tailored to whether `raw` PII output is enabled.
+/// Tailors tool definitions to the server's raw PII policy.
 pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
     let defs = shared_schema_defs();
     let tools = vec![
@@ -379,6 +379,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     "empty_volume_detected": { "type": "boolean" },
                     "has_boot_anomaly": { "type": "boolean" },
                     "active_dbr_sector": { "type": ["integer", "null"] },
+                    "structure_sector_bytes": { "const": 512, "description": "Unit for partition, DBR, and candidate sector offsets." },
                     "partitions": { "type": "array", "items": { "type": "object" } },
                     "partition_bpbs": { "type": "array", "items": { "type": "object" } },
                     "candidate_dbrs": { "type": "array", "items": { "type": "object" } },
@@ -398,8 +399,12 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id"],
                 "properties": {
                     "case_id": case_id_schema(),
-                    "file_id": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Direct single-file lookup by file_id." },
+                    "file_id": { "type": ["integer", "string", "null"], "minimum": 1, "description": "Single file ID (42, '42', or 'src-001:42')." },
                     "file_ids": { "type": ["array", "null"], "maxItems": 100, "items": { "type": "integer", "minimum": 1 }, "default": null, "description": "Direct batch lookup by up to 100 file_ids." },
+                    "name_contains": {"type": "string", "maxLength": 512, "description": "Literal filename substring, e.g. 'report'."},
+                    "filename_query": {"type": "string", "maxLength": 512, "description": "Alias for name_contains."},
+                    "path_contains": {"type": "string", "maxLength": 512, "description": "Literal indexed path substring, e.g. '/logs/'."},
+                    "page_size": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
                     "filter_pill": {
                         "type": "string",
                         "enum": ["all", "has_iocs", "deleted", "hidden", "ads", "sig_mismatch", "tagged"],
@@ -407,6 +412,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "description": "Anomaly filter pill ('all', 'deleted', 'hidden', 'ads', 'sig_mismatch', 'has_iocs', 'tagged')."
                     },
                     "deleted_only": { "type": "boolean", "default": false, "description": "Alias for filter_pill='deleted'." },
+                    "include_deleted": { "type": ["boolean", "null"], "default": null, "description": "Optional: false excludes deleted entries; true/null includes all." },
                     "partition_index": {
                         "type": ["integer", "null"],
                         "minimum": 0,
@@ -421,6 +427,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     },
                     "path_prefix": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Directory subtree prefix filter." },
                     "name_pattern": { "type": ["string", "null"], "maxLength": 256, "default": null, "description": "Glob filter (* / ?) on file name or path." },
+                    "pattern": { "type": ["string", "null"], "maxLength": 256, "default": null, "description": "Alias for 'name_pattern'." },
+                    "name_like": { "type": ["string", "null"], "maxLength": 256, "default": null, "description": "Alias for 'name_pattern'." },
                     "extension": {
                         "type": ["string", "null"],
                         "maxLength": 32,
@@ -439,6 +447,12 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "default": "",
                         "description": "FTS5/substring search across name, path, IOCs, and text."
                     },
+                    "query": {
+                        "type": ["string", "null"],
+                        "maxLength": 256,
+                        "default": null,
+                        "description": "Alias for 'search_query'."
+                    },
                     "sort_by": {
                         "type": "string",
                         "enum": ["id", "relevance", "hierarchy", "path", "size_desc", "mtime_desc"],
@@ -449,6 +463,11 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "If true, attaches a 240-byte redacted strings snippet inside each item's untrusted_artifact.payload."
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If true, omits optional/null metadata fields per row so more items fit in max_bytes."
                     },
                     "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "cursor": cursor_schema(),
@@ -509,7 +528,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
         json!({
             "name": "seatool_read_file_window",
             "title": "Read Arbitrary File Byte Window",
-            "description": "Reads up to 32768 bytes from an arbitrary file offset in hex, redacted strings, both, or extracted_text mode directly from the read-only image.",
+            "description": "Reads up to 65536 bytes from an arbitrary file offset in hex, redacted strings, both, or extracted_text mode (supports SQLite 3 with auto -wal merge & deleted/freeblock recovery, BoltDB/etcd, Windows PE version info, PCAP headers/HTTP, ESP32 Partition Table / LittleFS v2 / NVS, gzexe/gzip scripts, and Office/PDF/ZIP).",
             "annotations": tool_annotations(true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -517,9 +536,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "properties": {
                     "case_id": case_id_schema(),
                     "file_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Numeric file_id obtained from seatool_list_files (e.g. 1)."
+                        "type": ["integer", "string"],
+                        "description": "File ID from seatool_list_files (integer like 1 or 'src-001:1')."
                     },
                     "offset": {
                         "type": "integer",
@@ -527,34 +545,62 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "default": 0,
                         "description": "Zero-based byte offset into the file (or extracted_text UTF-8 buffer when mode='extracted_text')."
                     },
+                    "start_offset": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "default": null,
+                        "description": "Alias for 'offset'."
+                    },
                     "length": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_FILE_WINDOW_BYTES,
                         "default": 4096,
-                        "description": "Number of bytes to read (1..=32768, default 4096)."
+                        "description": "Number of bytes to read (1..=65536, default 4096)."
+                    },
+                    "size": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": MAX_FILE_WINDOW_BYTES,
+                        "default": null,
+                        "description": "Alias for 'length'."
+                    },
+                    "length_bytes": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": MAX_FILE_WINDOW_BYTES,
+                        "default": null,
+                        "description": "Alias for 'length'."
+                    },
+                    "limit": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": MAX_FILE_WINDOW_BYTES,
+                        "default": null,
+                        "description": "Alias for 'length'."
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["auto", "strings", "hex", "both", "extracted_text"],
+                        "enum": ["auto", "strings", "text", "hex", "both", "extracted_text", "raw", "utf8"],
                         "default": "auto",
-                        "description": "View: 'auto', 'strings', 'hex', 'both', or 'extracted_text' (Office/PDF/container text)."
+                        "description": "Use raw for hex, utf8 for UTF-8 strings, or extracted_text for structured artifacts and documents."
                     },
                     "view": {
                         "type": ["string", "null"],
-                        "enum": ["auto", "strings", "hex", "both", "extracted_text", null],
+                        "enum": ["auto", "strings", "text", "hex", "both", "extracted_text", "raw", "utf8", null],
                         "default": null,
                         "description": "Alias for 'mode'."
                     },
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_FILE_WINDOW_BYTES, "description": "Alias for length."},
                     "encoding": {
                         "type": "string",
-                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le"],
+                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", "hex"],
                         "default": "auto",
-                        "description": "Text decoding: 'auto', 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', or 'ascii'."
+                        "description": "Text decoding: 'auto', 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', 'ascii', or 'hex' (uses auto text + hex_view)."
                     },
                     "text_encoding": {
                         "type": ["string", "null"],
-                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
+                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", "hex", null],
                         "default": null,
                         "description": "Alias for 'encoding'."
                     },
@@ -623,13 +669,19 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     },
                     "encoding": {
                         "type": "string",
-                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le"],
+                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", "hex", "both", "text", "strings"],
                         "default": "auto",
-                        "description": "Text decoding: 'auto', 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', or 'ascii'."
+                        "description": "Text decoding: 'auto', 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', 'ascii', 'hex', or 'both' (returns hex_view + ascii_preview + decoded_text)."
+                    },
+                    "mode": {
+                        "type": ["string", "null"],
+                        "enum": ["auto", "hex", "both", "text", "strings", null],
+                        "default": null,
+                        "description": "Optional view alias ('both', 'hex', 'text', 'strings')."
                     },
                     "text_encoding": {
                         "type": ["string", "null"],
-                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
+                        "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", "hex", null],
                         "default": null,
                         "description": "Alias for 'encoding'."
                     },
@@ -671,6 +723,12 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "maxLength": 64,
                         "default": null,
                         "description": "Optional IOC category filter (e.g. 'IPv4', 'URL', 'Email', '电话', '银行卡', '身份证', 'KeywordHit')."
+                    },
+                    "ioc_type": {
+                        "type": ["string", "null"],
+                        "maxLength": 64,
+                        "default": null,
+                        "description": "Alias for 'category'."
                     },
                     "public_only": {
                         "type": "boolean",
@@ -772,6 +830,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "human_approved": {"type": "boolean", "description": "Optional caller metadata."},
                     "verify_image_hash": {
                         "type": "boolean",
                         "default": true,
@@ -863,9 +922,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "properties": {
                     "case_id": case_id_schema(),
                     "file_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Target file_id from seatool_list_files (e.g. 42)."
+                        "type": ["integer", "string"],
+                        "description": "Target file_id from seatool_list_files (e.g. 42 or 'src-001:42')."
                     },
                     "tag": {
                         "type": "string",
@@ -908,10 +966,11 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id", "file_id"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "output_name": {"type": "string", "description": "Optional unused filename under exports/, e.g. 'copy.bin'."},
+                    "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "file_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Indexed file_id to extract from the read-only image."
+                        "type": ["integer", "string"],
+                        "description": "Indexed file_id to extract from the read-only image (e.g. 1 or 'src-001:1')."
                     },
                     "offset": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Optional byte offset for sliced export." },
                     "length": { "type": ["integer", "null"], "minimum": 1, "maximum": MAX_EXPORT_COPY_BYTES, "default": null, "description": "Optional byte count (<= 256 MiB) for sliced export." },
@@ -1008,7 +1067,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "default": null,
                         "description": "Optional verified offset ('0x...'/'LBA #...') or path ('/...')."
                     },
-                    "redaction_mode": redaction_mode_schema(allow_raw_pii)
+                    "redaction_mode": redaction_mode_schema(allow_raw_pii),
+                    "response_format": response_format_schema()
                 },
                 "additionalProperties": false
             },
@@ -1035,6 +1095,8 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id"],
                 "properties": {
                     "case_id": case_id_schema(),
+                    "parent_path": {"type": "string", "description": "Alias for parent_dir."},
+                    "redaction_mode": redaction_mode_schema(allow_raw_pii),
                     "partition_index": {
                         "type": ["integer", "null"],
                         "minimum": 0,
@@ -1044,6 +1106,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                     "parent_dir": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Filter directories to this subtree." },
                     "path_prefix": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Filter directories by path prefix." },
                     "max_depth": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "default": null, "description": "Maximum directory depth relative to prefix root." },
+                    "depth": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "default": null, "description": "Alias for 'max_depth'." },
                     "cursor": cursor_schema(),
                     "limit": limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
                     "max_bytes": max_bytes_schema(DEFAULT_MAX_BYTES),
@@ -1054,11 +1117,13 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
             "outputSchema": {
                 "$defs": defs,
                 "type": "object",
-                "required": ["case_id", "total_nodes", "returned_count", "nodes", "page_info"],
+                "required": ["case_id", "total_nodes", "returned_count", "has_more", "next_cursor", "nodes", "page_info"],
                 "properties": {
                     "case_id": { "type": "string" },
                     "total_nodes": { "type": "integer", "minimum": 0 },
                     "returned_count": { "type": "integer", "minimum": 0 },
+                    "has_more": { "type": "boolean" },
+                    "next_cursor": { "type": ["string", "null"] },
                     "nodes": { "type": "array", "items": { "type": "object" } },
                     "page_info": { "$ref": "#/$defs/PageInfo" }
                 }
@@ -1862,7 +1927,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 "required": ["case_id", "title", "category", "raw_excerpt", "reasoning"],
                 "properties": {
                     "case_id": case_id_schema(),
-                    "file_id": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Indexed file_id anchor alternative to evidence_anchor." },
+                    "file_id": { "type": ["integer", "string", "null"], "default": null, "description": "Indexed file_id anchor alternative to evidence_anchor." },
                     "title": {
                         "type": "string",
                         "minLength": 1,
@@ -1873,7 +1938,7 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 64,
-                        "description": "Category: 'volume_anomaly'|'offset_hit'|'evidence_file'|'correlated_clue' (or Chinese '卷结构异常'|'关键偏移命中'|'涉案文件'|'关联线索')."
+                        "description": "Category: 'volume_anomaly'|'offset_hit'|'evidence_file'|'correlated_clue' (Chinese '卷结构异常'|'关键偏移命中'|'涉案文件'|'关联线索', plus common semantic aliases such as 'device_info', 'browser_history', 'app_crypto', 'threat_artifact', 'malware', 'config', 'database', 'network', 'memory', 'credential')."
                     },
                     "evidence_anchor": {
                         "type": ["string", "null"],
@@ -2437,11 +2502,72 @@ pub fn tool_definitions_for_policy(allow_raw_pii: bool) -> Vec<Value> {
                 }
             }
         }),
+        artifact_inspection_schema("seatool_query_sqlite", "Query SQLite", "List database objects or run a single read-only SQL statement with indexed WAL replay.", allow_raw_pii),
+        artifact_inspection_schema("seatool_search_text", "Search decoded text", "Search indexed files and extracted document text, one match per result.", allow_raw_pii),
+        artifact_inspection_schema("seatool_inspect_pcap", "Inspect packet capture", "Summarize PCAP/PCAPNG or inspect packets and directional TCP payloads.", allow_raw_pii),
     ];
 
     apply_tool_schema_middleware(tools)
 }
 
+fn excluded_paths_schema() -> Value {
+    json!({"type":"array","maxItems":32,"items":{"type":"string","maxLength":512},"description":"Skip indexed path subtrees, e.g. ['/logs/cache/']."})
+}
+
+fn artifact_inspection_schema(name: &str, title: &str, description: &str, allow_raw_pii: bool) -> Value {
+    let mut input = json!({
+        "type":"object","additionalProperties":false,"required":["case_id"],
+        "properties":{
+            "case_id":case_id_schema(), "source_id":source_id_schema(),
+            "limit":limit_schema(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+            "offset":{"type":"integer","minimum":0,"maximum":1000000,"description":"Zero-based result offset."},
+            "max_bytes":max_bytes_schema(DEFAULT_MAX_BYTES),
+            "response_format":response_format_schema(), "redaction_mode":redaction_mode_schema(allow_raw_pii)
+        }
+    });
+    let specific = match name {
+        "seatool_query_sqlite" => json!({
+            "action":{"enum":["schema","query"],"default":"schema","description":"List schema objects or run SQL."},
+            "sql":{"type":"string","description":"For query, e.g. SELECT id FROM events ORDER BY id. Also accepts WITH SELECT and PRAGMA table_info(events)."}
+        }),
+        "seatool_search_text" => json!({
+            "query":{"type":"string","description":"Literal text or line regex, e.g. '事件'."},
+            "pattern":{"type":"string","description":"Alias for query."},
+            "is_regex":{"type":"boolean","default":false,"description":"Interpret query as a line regex."},
+            "case_sensitive":{"type":"boolean","default":false,"description":"Match exact letter case."},
+            "path_prefix":{"type":"string","description":"Search this indexed subtree, e.g. '/logs'."},
+            "exclude_path_prefixes":excluded_paths_schema(),
+            "extension":{"type":"string","description":"File extension, e.g. 'log'."},
+            "max_file_size":{"type":"integer","minimum":1,"maximum":16777216,"description":"Skip files above this byte size (default 16 MiB)."},
+            "cursor":cursor_schema()
+        }),
+        _ => json!({
+            "mode":{"enum":["summary","packets","stream"],"default":"summary","description":"Count packets, read packet details, or inspect directional payloads."},
+            "ip":{"type":"string","description":"Filter either endpoint, e.g. '192.0.2.1'."},
+            "port":{"type":"integer","minimum":0,"maximum":65535,"description":"Filter either endpoint port."},
+            "protocol":{"enum":["tcp","udp","icmp","other"],"description":"Filter by protocol."},
+            "packet_index":{"type":"integer","minimum":0,"description":"Filter to one zero-based packet index."}
+        }),
+    };
+    input["properties"].as_object_mut().unwrap().extend(specific.as_object().unwrap().clone());
+    if name != "seatool_search_text" {
+        input["properties"]["file_id"] = json!({"type":["integer","string"],"description":"Indexed file ID, e.g. 42 or 'src-001:42'.", "minimum":1});
+        input["required"] = json!(["case_id", "file_id"]);
+    }
+    json!({
+        "name":name, "title":title, "description":description, "annotations":tool_annotations(true,false,true),
+        "inputSchema":input,
+        "outputSchema":{
+            "type":"object","required":["case_id","details","has_more","returned_count","untrusted_items"],
+            "properties":{
+                "details":{"type":"object"}, "has_more":{"type":"boolean"}, "returned_count":{"type":"integer"},
+                "total_count":{"type":["integer","null"]}, "next_offset":{"type":["integer","null"]},
+                "next_cursor":{"type":["string","null"]}, "max_bytes":{"type":"integer"},
+                "untrusted_items":{"type":"object"}
+            }
+        }
+    })
+}
 /// Middleware / decorator applied uniformly across all registered MCP tools:
 /// 1. Injects optional but strongly recommended `"intent"` into every tool's `inputSchema.properties`.
 /// 2. Normalizes standard MCP 2025-03-26 `annotations` (`readOnlyHint`, `destructiveHint`,
@@ -2511,7 +2637,7 @@ fn apply_tool_schema_middleware(tools: Vec<Value>) -> Vec<Value> {
                     json!({
                         "type": "string",
                         "maxLength": 240,
-                        "description": "用一句话简要说明本次调用的取证假设或目的，用于审计轨迹展示"
+                        "description": "取证目的或假设，记入审计。"
                     }),
                 );
             }
@@ -2606,6 +2732,12 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
     let input_props = json!({
         "case_id": case_id_schema(),
         "partition_index": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Restrict raw search to partition bounds." },
+        "path_prefix": { "type": ["string", "null"], "maxLength": 512, "default": null, "description": "Optional directory prefix to search only matching indexed files (works across DiskImage, BitLocker, ZIP)." },
+        "exclude_path_prefixes": excluded_paths_schema(),
+        "extension": { "type": ["string", "null"], "maxLength": 32, "default": null, "description": "Optional lowercase extension filter to search matching indexed files (e.g. 'java', 'db', 'py')." },
+        "max_file_size": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Max indexed file size to scan when path_prefix/extension or LogicalArchive is used (default 16 MiB)." },
+        "include_hex": { "type": ["boolean", "null"], "default": null, "description": "Include hex_context per hit (defaults true for mode='hex', false for mode='text')." },
+        "dedup_within_bytes": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Suppress repeated hits for the same query within N bytes to prevent dense clustering." },
         "query": {
             "type": ["string", "null"],
             "minLength": 1,
@@ -2622,6 +2754,7 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
             "description": "Batch list of up to 32 hex or text patterns scanned in one pass."
         },
         "pattern": { "type": ["string", "null"], "minLength": 1, "maxLength": 512, "default": null, "description": "Alias for 'query'." },
+        "pattern_hex": { "type": ["string", "null"], "minLength": 1, "maxLength": 512, "default": null, "description": "Alias for hex 'query' (sets mode='hex')." },
         "patterns": { "type": ["array", "null"], "default": null, "minItems": 1, "maxItems": 32, "items": { "type": "string", "minLength": 1, "maxLength": 512 }, "description": "Alias for 'queries'." },
         "mode": {
             "type": "string",
@@ -2631,13 +2764,13 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
         },
         "encoding": {
             "type": "string",
-            "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le"],
+            "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", "hex"],
             "default": "auto",
-            "description": "Text encoding: 'auto' (UTF-8+GBK+UTF-16LE), 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', or 'ascii'."
+            "description": "Text encoding: 'auto' (UTF-8+GBK+UTF-16LE), 'utf-8'/'utf8', 'gbk'/'gb18030', 'utf-16le'/'utf16le', 'ascii', or 'hex' when mode='hex'."
         },
         "text_encoding": {
             "type": ["string", "null"],
-            "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", null],
+            "enum": ["auto", "utf-8", "gbk", "utf-16le", "ascii", "utf8", "gb18030", "utf16le", "hex", null],
             "default": null,
             "description": "Alias for 'encoding'."
         },
@@ -2737,6 +2870,8 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
         "has_more": { "type": "boolean" },
         "next_offset": { "type": ["integer", "null"] },
         "scanned_end_offset": { "type": "integer", "minimum": 0 },
+        "scanned_percent": { "type": "number", "minimum": 0, "maximum": 100 },
+        "total_source_bytes": { "type": "integer", "minimum": 0, "description": "Device bytes, or total eligible indexed file bytes when filters select indexed mode." },
         "scan_limit_reached": { "type": "boolean" },
         "per_query_hits": { "type": "object" },
         "truncated": { "type": "boolean" },
@@ -2750,7 +2885,7 @@ fn seatool_search_raw_bytes_schema(defs: &Value, allow_raw_pii: bool) -> Value {
     json!({
         "name": "seatool_search_raw_bytes",
         "title": "Search Raw Disk Bytes / Hex / Multi-Encoding Text",
-        "description": "Streams disk image in 4 MiB chunks (skipping sparse zeros) for hex or text hits. Supports batch queries/patterns and encoding='auto' (UTF-8/GBK/UTF-16LE).",
+        "description": "Streams disk image in 4 MiB chunks (skipping sparse zeros) or indexed files in logical_archive/directory sources for hex or text hits. Supports batch queries/patterns and encoding='auto' (UTF-8/GBK/UTF-16LE).",
         "annotations": tool_annotations(true, false, true),
         "inputSchema": {
             "type": "object",

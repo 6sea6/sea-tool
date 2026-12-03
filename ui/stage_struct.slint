@@ -190,7 +190,7 @@ export component StageStruct inherits Rectangle {
                             root.open-sector-workbench();
                         }
                     }
-                    if root.struct-source-options.length > 1 : LightComboBox {
+                    if root.struct-source-options.length > 1 || (root.struct-source-options.length == 1 && root.struct-source-index < 0) : LightComboBox {
                         y: 7px;
                         height: 26px;
                         width: 220px;

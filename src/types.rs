@@ -162,7 +162,9 @@ impl BpbMetrics {
         if cluster < 2 {
             return None;
         }
-        Some(data_start + ((cluster as u64) - 2) * (self.sectors_per_cluster as u64))
+        let cluster_bytes = u64::from(self.sectors_per_cluster) * u64::from(self.bytes_per_sector);
+        let stride = cluster_bytes / crate::sector_probe::SECTOR_SIZE;
+        data_start.checked_add(u64::from(cluster - 2).checked_mul(stride)?)
     }
 }
 
@@ -896,11 +898,17 @@ impl FindingCategory {
             _ => {}
         }
         match trimmed.to_ascii_lowercase().as_str() {
-            "volume_anomaly" | "volumeanomaly" | "volume" => Ok(Self::VolumeAnomaly),
-            "offset_hit" | "offsethit" | "offset" => Ok(Self::OffsetHit),
-            "evidence_file" | "evidencefile" | "file" => Ok(Self::EvidenceFile),
+            "volume_anomaly" | "volumeanomaly" | "volume" | "partition" | "boot" => {
+                Ok(Self::VolumeAnomaly)
+            }
+            "offset_hit" | "offsethit" | "offset" | "sector_hit" | "raw_hit" => Ok(Self::OffsetHit),
+            "evidence_file" | "evidencefile" | "file" | "malware" | "config" | "database"
+            | "binary" | "artifact_file" => Ok(Self::EvidenceFile),
             "correlated_clue" | "correlatedclue" | "clue" | "ioc" | "host_artifact"
-            | "hostartifact" | "artifact" | "finding" | "indicator" => Ok(Self::CorrelatedClue),
+            | "hostartifact" | "artifact" | "finding" | "indicator" | "device_info"
+            | "deviceinfo" | "browser_history" | "browserhistory" | "app_crypto" | "appcrypto"
+            | "threat_artifact" | "threatartifact" | "credential" | "credentials"
+            | "network" | "memory" | "timeline" | "chat" | "log" => Ok(Self::CorrelatedClue),
             _ => Err(format!(
                 "Invalid finding category '{trimmed}': expected 'volume_anomaly'|'offset_hit'|'evidence_file'|'correlated_clue' (or Chinese '卷结构异常'|'关键偏移命中'|'涉案文件'|'关联线索')."
             )),

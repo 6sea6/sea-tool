@@ -19,6 +19,7 @@ pub mod sector_probe;
 pub mod sector_workbench;
 pub mod strings_ioc;
 pub mod timeline;
+mod tsk;
 pub mod types;
 
 pub use crate::block_dev::{read_source_entry_window, DevicePool};
@@ -49,13 +50,13 @@ use crate::case_store::{
 };
 use crate::container_scan::{scan_container_bytes, ZipBombLimits};
 use crate::fs_scanner::{
-    probe_tsk_status, read_entry_bytes_via_device, scan_all_partitions_with_options,
-    scan_partition_with_tz, FsScanOutput,
+    probe_tsk_status, read_entry_bytes_via_device, read_entry_bytes_via_device_with_bitlocker,
+    scan_all_partitions_with_options, scan_partition_with_tz, FsScanOutput,
 };
 use crate::hasher::{hash_parts_cancellable, image_paths};
 use crate::parsers::browser_parser::{parse_browser_history_sqlite, parse_chromium_bookmarks};
 use crate::parsers::evtx_parser::parse_evtx_bytes;
-use crate::parsers::linux_artifacts::inspect_linux_artifacts;
+use crate::parsers::linux_artifacts::inspect_linux_artifacts_with_bitlocker;
 use crate::parsers::lnk_parser::parse_lnk_to_forensic_records;
 use crate::parsers::prefetch_parser::parse_prefetch_to_forensic_records;
 use crate::parsers::reg_hive::parse_registry_hive;
@@ -497,6 +498,18 @@ pub(crate) fn inspect_os_artifacts(
     Vec<TimelineEvent>,
     Vec<HostArtifactRecord>,
 ) {
+    inspect_os_artifacts_with_bitlocker(dev, &[], files)
+}
+
+pub(crate) fn inspect_os_artifacts_with_bitlocker(
+    dev: &dyn VirtualBlockDevice,
+    bl_devs: &[(u64, std::sync::Arc<dyn VirtualBlockDevice>)],
+    files: &[ForensicFileEntry],
+) -> (
+    Option<TimezoneConfig>,
+    Vec<TimelineEvent>,
+    Vec<HostArtifactRecord>,
+) {
     let mut detected_tz: Option<TimezoneConfig> = None;
     let mut extra_events: Vec<TimelineEvent> = Vec::new();
     let mut artifacts: Vec<HostArtifactRecord> = Vec::new();
@@ -561,7 +574,9 @@ pub(crate) fn inspect_os_artifacts(
             continue;
         }
 
-        let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) else {
+        let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        else {
             continue;
         };
         if bytes.starts_with(b"regf") {
@@ -652,7 +667,9 @@ pub(crate) fn inspect_os_artifacts(
 
     for idx in evtx_candidates {
         let entry = &files[idx];
-        let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) else {
+        let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        else {
             continue;
         };
         if bytes.starts_with(b"ElfFile\0") {
@@ -668,7 +685,9 @@ pub(crate) fn inspect_os_artifacts(
 
     for idx in browser_sqlite_candidates {
         let entry = &files[idx];
-        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+        if let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        {
             let parsed = parse_browser_history_sqlite(
                 &bytes,
                 &entry.path,
@@ -682,7 +701,9 @@ pub(crate) fn inspect_os_artifacts(
 
     for idx in browser_bookmark_candidates {
         let entry = &files[idx];
-        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+        if let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        {
             let parsed = parse_chromium_bookmarks(
                 &bytes,
                 &entry.path,
@@ -710,7 +731,9 @@ pub(crate) fn inspect_os_artifacts(
     }
     for idx in lnk_candidates {
         let entry = &files[idx];
-        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+        if let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        {
             let (arts, evs) = parse_lnk_to_forensic_records(
                 &bytes,
                 &entry.path,
@@ -725,7 +748,9 @@ pub(crate) fn inspect_os_artifacts(
     pf_candidates.truncate(250);
     for idx in pf_candidates {
         let entry = &files[idx];
-        if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+        if let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        {
             let (arts, evs) = parse_prefetch_to_forensic_records(
                 &bytes,
                 &entry.path,
@@ -737,7 +762,8 @@ pub(crate) fn inspect_os_artifacts(
         }
     }
 
-    let (linux_tz, linux_evs, linux_arts) = inspect_linux_artifacts(dev, files);
+    let (linux_tz, linux_evs, linux_arts) =
+        inspect_linux_artifacts_with_bitlocker(dev, bl_devs, files);
     if detected_tz.is_none() {
         detected_tz = linux_tz;
     }
@@ -859,15 +885,42 @@ fn is_container_candidate(entry: &ForensicFileEntry) -> bool {
         )
 }
 
-fn is_structured_binary_candidate(entry: &ForensicFileEntry) -> bool {
+pub fn is_structured_binary_candidate(entry: &ForensicFileEntry) -> bool {
     entry.header_hex_16.starts_with("53 51 4C 69")
         || entry.header_hex_16.starts_with("4D 5A")
         || entry.header_hex_16.starts_with("D4 C3 B2 A1")
         || entry.header_hex_16.starts_with("A1 B2 C3 D4")
+        || entry.header_hex_16.starts_with("1F 8B 08")
+        || entry.header_hex_16.starts_with("23 21")
         || entry.name.eq_ignore_ascii_case("db")
         || matches!(
+            entry.name.to_ascii_lowercase().as_str(),
+            "history"
+                | "web data"
+                | "login data"
+                | "cookies"
+                | "favicons"
+                | "top sites"
+                | "shortcuts"
+                | "network action predictor"
+        )
+        || matches!(
             entry.extension.as_str(),
-            "sqlite" | "sqlite3" | "db" | "db3" | "bbolt" | "bolt" | "exe" | "dll" | "sys" | "pcap" | "cap" | "bin"
+            "sqlite"
+                | "sqlite3"
+                | "db"
+                | "db3"
+                | "bbolt"
+                | "bolt"
+                | "exe"
+                | "dll"
+                | "sys"
+                | "pcap"
+                | "cap"
+                | "bin"
+                | "gz"
+                | "tgz"
+                | "sh"
         )
 }
 
@@ -885,6 +938,16 @@ pub fn resolve_entry_extracted_text_with_bytes(
     dev: Option<&dyn VirtualBlockDevice>,
     entry: &ForensicFileEntry,
     preloaded_bytes: Option<&[u8]>,
+) -> (String, bool) {
+    resolve_entry_extracted_text_with_wal(dev, entry, preloaded_bytes, None)
+}
+
+/// Resolves human-readable extracted text for `entry` with an optional SQLite `-wal` sidecar buffer.
+pub fn resolve_entry_extracted_text_with_wal(
+    dev: Option<&dyn VirtualBlockDevice>,
+    entry: &ForensicFileEntry,
+    preloaded_bytes: Option<&[u8]>,
+    wal_bytes: Option<&[u8]>,
 ) -> (String, bool) {
     let is_container_ext = is_container_candidate(entry);
     let is_structured_bin = is_structured_binary_candidate(entry);
@@ -936,7 +999,11 @@ pub fn resolve_entry_extracted_text_with_bytes(
             }
         }
         if let Some(structured) =
-            crate::parsers::binary_inspect::try_extract_structured_binary(bytes, &entry.name)
+            crate::parsers::binary_inspect::try_extract_structured_binary_with_wal(
+                bytes,
+                wal_bytes,
+                &entry.name,
+            )
         {
             if !structured.trim().is_empty() {
                 return (structured, true);
@@ -968,6 +1035,16 @@ pub fn resolve_entry_extracted_text(
 
 pub(crate) fn enrich_documents_and_collect_iocs(
     dev: &dyn VirtualBlockDevice,
+    files: &mut [ForensicFileEntry],
+    rules_engine: &RulesEngine,
+    raw_stream_iocs: &[IocHitRecord],
+) -> Vec<IocHitRecord> {
+    enrich_documents_and_collect_iocs_with_bitlocker(dev, &[], files, rules_engine, raw_stream_iocs)
+}
+
+pub(crate) fn enrich_documents_and_collect_iocs_with_bitlocker(
+    dev: &dyn VirtualBlockDevice,
+    bl_devs: &[(u64, std::sync::Arc<dyn VirtualBlockDevice>)],
     files: &mut [ForensicFileEntry],
     rules_engine: &RulesEngine,
     raw_stream_iocs: &[IocHitRecord],
@@ -1016,7 +1093,9 @@ pub(crate) fn enrich_documents_and_collect_iocs(
         }
 
         if can_read && (is_container_ext || is_large_text_candidate) {
-            if let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) {
+            if let Ok(bytes) =
+                read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+            {
                 let first_disk_off = entry.first_sector.map(|s| s.saturating_mul(512));
                 if is_container_ext {
                     match scan_container_bytes(
@@ -1152,8 +1231,14 @@ pub(crate) fn enrich_documents_and_collect_iocs(
             });
             if !already {
                 if cached_bytes.is_none() && can_read {
-                    cached_bytes =
-                        read_entry_bytes_via_device(dev, entry, 0, entry.size as usize).ok();
+                    cached_bytes = read_entry_bytes_via_device_with_bitlocker(
+                        dev,
+                        bl_devs,
+                        entry,
+                        0,
+                        entry.size as usize,
+                    )
+                    .ok();
                 }
                 let file_offset = cached_bytes
                     .as_deref()
@@ -1275,6 +1360,15 @@ pub(crate) fn collect_fast_mode_user_iocs(
     files: &mut [ForensicFileEntry],
     rules_engine: &RulesEngine,
 ) -> Vec<IocHitRecord> {
+    collect_fast_mode_user_iocs_with_bitlocker(dev, &[], files, rules_engine)
+}
+
+pub(crate) fn collect_fast_mode_user_iocs_with_bitlocker(
+    dev: &dyn VirtualBlockDevice,
+    bl_devs: &[(u64, std::sync::Arc<dyn VirtualBlockDevice>)],
+    files: &mut [ForensicFileEntry],
+    rules_engine: &RulesEngine,
+) -> Vec<IocHitRecord> {
     const MAX_FAST_IOC_FILES: usize = 500;
     const MAX_FAST_IOC_FILE_BYTES: u64 = 512 * 1024;
 
@@ -1338,7 +1432,9 @@ pub(crate) fn collect_fast_mode_user_iocs(
 
     for (_, idx) in candidates {
         let entry = &mut files[idx];
-        let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) else {
+        let Ok(bytes) =
+            read_entry_bytes_via_device_with_bitlocker(dev, bl_devs, entry, 0, entry.size as usize)
+        else {
             continue;
         };
         let first_disk_off = entry.first_sector.map(|s| s.saturating_mul(512));
@@ -1442,7 +1538,7 @@ where
 
     let used_fast_mount = fast_volume_opt.is_some();
     let (
-        volume,
+        mut volume,
         mut fs_out,
         mut all_iocs,
         carved_hits,
@@ -1773,6 +1869,7 @@ where
     };
 
     check_cancel()?;
+    tsk::annotate_raw(&mut volume, evidence_path);
     let norm_ev_path = crate::case_store::normalize_existing_path(evidence_path)
         .to_string_lossy()
         .replace('\\', "/");
@@ -1832,9 +1929,9 @@ where
     append_log(
         case_dir,
         &meta.actor,
-        "SHA256_STREAM_FIX",
+        if used_fast_mount { "SHA256_DEFERRED" } else { "SHA256_STREAM_FIX" },
         &format!("SHA-256: {} ({} B)", hash_res.sha256, hash_res.total_bytes),
-        AuditStatus::Success,
+        if used_fast_mount { AuditStatus::Warn } else { AuditStatus::Success },
     )?;
     if volume.has_boot_anomaly {
         append_log(
@@ -1906,6 +2003,7 @@ pub fn relocate_virtual_dbr(
         tsk_status,
     )?;
 
+    tsk::annotate_raw(&mut volume, ev_path);
     let bpb = volume
         .bpb
         .as_ref()
@@ -2092,6 +2190,7 @@ pub fn relocate_source_virtual_dbr(
         cached_cands,
         tsk_status,
     )?;
+    tsk::annotate_raw(&mut volume, Path::new(&src.path));
     let bpb = volume
         .bpb
         .as_ref()

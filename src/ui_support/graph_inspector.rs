@@ -68,6 +68,7 @@ pub(crate) enum GraphPreviewSource {
     None,
     FileEntry(ForensicFileEntry),
     RawDiskRange {
+        source_id: Option<String>,
         byte_offset: u64,
         byte_len: u64,
     },
@@ -315,6 +316,7 @@ pub(crate) fn resolve_graph_quick_inspect(
                     };
                     if let Some(off) = f.resolved_byte_offset.or_else(|| sec.map(|s| s * sector_size.max(512))) {
                         preview = GraphPreviewSource::RawDiskRange {
+                            source_id: Some(f.source_id.clone()),
                             byte_offset: off,
                             byte_len: sector_size.max(512),
                         };
@@ -384,6 +386,7 @@ pub(crate) fn resolve_graph_quick_inspect(
                         {
                             data.has_finding_anchor_jump = true;
                             preview = GraphPreviewSource::RawDiskRange {
+                                source_id: Some(f.source_id.clone()),
                                 byte_offset: off,
                                 byte_len: sector_size.max(512),
                             };
@@ -450,6 +453,7 @@ pub(crate) fn resolve_graph_quick_inspect(
                         data.carved_id = cid as i32;
                     }
                     preview = GraphPreviewSource::RawDiskRange {
+                        source_id: Some(bm.source_id.clone()),
                         byte_offset: bm.anchor.byte_offset,
                         byte_len: bm.anchor.byte_len.clamp(512, 4096),
                     };
@@ -490,6 +494,7 @@ pub(crate) fn resolve_graph_quick_inspect(
                         format!("LBA #{} (0x{:08X})", hit.sector, hit.disk_offset),
                     ));
                     preview = GraphPreviewSource::RawDiskRange {
+                        source_id: Some(hit.source_id.clone()),
                         byte_offset: hit.disk_offset,
                         byte_len: hit.estimated_size.clamp(512, 16 * 1024 * 1024),
                     };
@@ -518,6 +523,7 @@ pub(crate) fn resolve_graph_quick_inspect(
                 data.narrative_title = "磁盘扇区信息".to_string();
                 data.narrative_body = format!("物理扇区 LBA #{sec}（字节偏移 0x{off:08X}）");
                 preview = GraphPreviewSource::RawDiskRange {
+                    source_id: None,
                     byte_offset: off,
                     byte_len: sector_size.max(512),
                 };
@@ -768,6 +774,7 @@ fn read_graph_preview_payload(
         GraphPreviewSource::RawDiskRange {
             byte_offset,
             byte_len,
+            ..
         } => {
             let Some(dev) = device else {
                 return GraphPreviewPayload {
@@ -1116,7 +1123,8 @@ mod tests {
             sec_src,
             GraphPreviewSource::RawDiskRange {
                 byte_offset: 8192,
-                byte_len: 512
+                byte_len: 512,
+                ..
             }
         ));
     }

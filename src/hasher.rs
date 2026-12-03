@@ -29,6 +29,7 @@ pub struct ReverifyResult {
     pub computed_blake3: String,
     pub total_bytes: u64,
     pub is_match: bool,
+    pub baseline_established: bool,
 }
 
 /// Computes SHA-256, MD5, and BLAKE3 over an in-memory byte slice.
@@ -226,7 +227,7 @@ pub fn reverify_source_cancellable(
     let composite =
         src.container_format.starts_with("EWF") || src.container_format == "Differencing VHD";
     if src.parts.is_empty() {
-        if composite {
+        if composite || src.kind == crate::types::EvidenceKind::CompositeDisk {
             return Err("旧案件未固定分段或父盘清单，请重新固定完整证据后复核。".into());
         }
         return reverify_file_hash_cancellable(path, &src.initial_sha256, cancel, progress);
@@ -236,7 +237,11 @@ pub fn reverify_source_cancellable(
             return Err(format!("证据不完整：缺少 {}", part.path.display()));
         }
     }
-    let paths = if src.container_format.starts_with("EWF") {
+    let paths = if src.kind == crate::types::EvidenceKind::CompositeDisk {
+        let config = src.composite_config.as_ref().ok_or("缺少复合卷成员清单")?;
+        let dev = crate::block_dev::CompositeBlockDevice::open(config)?;
+        image_paths(&dev, path)
+    } else if src.container_format.starts_with("EWF") {
         crate::block_dev::ewf_paged::discover_ewf_segments(path)?
             .iter()
             .map(|p| normalize_existing_path(p))
@@ -260,13 +265,10 @@ pub fn reverify_source_cancellable(
                 && (is_pending_hash(&expected.sha256)
                     || expected.sha256.eq_ignore_ascii_case(&actual.sha256))
         });
-    let is_match = if baseline_pending {
-        parts_match
-    } else {
-        parts_match && hash.sha256.eq_ignore_ascii_case(src.initial_sha256.trim())
-    };
+    let is_match = !baseline_pending && parts_match && hash.sha256.eq_ignore_ascii_case(src.initial_sha256.trim());
     Ok(ReverifyResult {
         is_match,
+        baseline_established: baseline_pending && parts_match,
         computed_sha256: hash.sha256,
         computed_md5: hash.md5,
         computed_blake3: hash.blake3,
@@ -307,7 +309,7 @@ pub(crate) fn record_verification(
             .format("%Y-%m-%d %H:%M:%S UTC")
             .to_string();
         let verified_sha = result.as_ref().ok().map(|r| r.computed_sha256.clone());
-        let passed = result.as_ref().ok().map(|r| r.is_match);
+        let passed = result.as_ref().ok().filter(|r| !r.baseline_established).map(|r| r.is_match);
         let err_msg = result.as_ref().err().cloned();
 
         let matched_sid = meta
@@ -317,7 +319,7 @@ pub(crate) fn record_verification(
             .map(|s| s.source_id.clone());
 
         let apply_to_entry = |current: &mut SourceEvidenceMeta| {
-            if let Ok(r) = result {
+            if let Some(r) = result.as_ref().ok().filter(|r| r.is_match || r.baseline_established) {
                 if is_pending_hash(&current.initial_sha256) {
                     current.initial_sha256 = r.computed_sha256.clone();
                 }
@@ -328,8 +330,8 @@ pub(crate) fn record_verification(
                     current.parts[0].sha256 = r.computed_sha256.clone();
                 }
             }
-            current.verified_at_utc = Some(now_utc.clone());
-            current.verified_sha256 = verified_sha.clone();
+            current.verified_at_utc = passed.map(|_| now_utc.clone());
+            current.verified_sha256 = passed.and(verified_sha.clone());
             current.verify_passed = passed;
             current.verification_error = err_msg.clone();
         };
@@ -425,19 +427,15 @@ where
     F: FnMut(u64, u64),
 {
     let result = stream_hash_file_cancellable(path, cancel, on_progress)?;
-    let is_match = if is_pending_hash(expected_sha256) {
-        true
-    } else {
-        result
-            .sha256
-            .eq_ignore_ascii_case(expected_sha256.trim())
-    };
+    let baseline_established = is_pending_hash(expected_sha256);
+    let is_match = !baseline_established && result.sha256.eq_ignore_ascii_case(expected_sha256.trim());
     Ok(ReverifyResult {
         computed_sha256: result.sha256,
         computed_md5: result.md5,
         computed_blake3: result.blake3,
         total_bytes: result.total_bytes,
         is_match,
+        baseline_established,
     })
 }
 

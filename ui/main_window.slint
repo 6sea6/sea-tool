@@ -47,6 +47,10 @@ component HudPhaseChip inherits Rectangle {
 }
 
 component RailButton inherits Rectangle {
+    accessible-role: button;
+    accessible-label: root.label-text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled {root.clicked();} }
     in property <string> num-text;
     in property <string> label-text;
     in property <bool> active: false;

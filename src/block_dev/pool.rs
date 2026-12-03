@@ -14,15 +14,15 @@ use crate::case_store::{check_physical_isolation, check_source_isolation, Source
 use crate::fs::embedded_ro::read_embedded_ro_window;
 use crate::types::{EvidenceKind, ForensicFileEntry, VirtualBlockDevice};
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const DEFAULT_POOL_CAPACITY: usize = 16;
 
 /// Bounded LRU pool of open read-only `VirtualBlockDevice` handles keyed by `(source_id, path)`.
 pub struct DevicePool {
-    cache: Mutex<LruMap<(String, String), Arc<dyn VirtualBlockDevice>>>,
-    bl_cache: Mutex<LruMap<(String, u64), Arc<dyn VirtualBlockDevice>>>,
+    cache: Mutex<LruMap<(PathBuf, String, String), Arc<dyn VirtualBlockDevice>>>,
+    bl_cache: Mutex<LruMap<(PathBuf, String, String, u64), Arc<dyn VirtualBlockDevice>>>,
 }
 
 impl Default for DevicePool {
@@ -71,7 +71,7 @@ impl DevicePool {
             ));
         }
 
-        let key = (source.source_id.clone(), source.path.clone());
+        let key = (case_dir.to_path_buf(), source.source_id.clone(), source.path.clone());
         if let Ok(mut g) = self.cache.lock() {
             if let Some(dev) = g.get(&key) {
                 return Ok(Arc::clone(dev));
@@ -119,7 +119,7 @@ impl DevicePool {
         source: &SourceEvidenceMeta,
         part_start_byte: u64,
     ) -> Result<Arc<dyn VirtualBlockDevice>, String> {
-        let key = (source.source_id.clone(), part_start_byte);
+        let key = (case_dir.to_path_buf(), source.source_id.clone(), source.path.clone(), part_start_byte);
         if let Ok(mut g) = self.bl_cache.lock() {
             if let Some(hit) = g.get(&key) {
                 return Ok(Arc::clone(hit));
@@ -128,28 +128,75 @@ impl DevicePool {
         let inner = self.get_or_open(case_dir, source)?;
         let creds = get_bitlocker_credentials(case_dir, &source.source_id);
         let part_start_sector = part_start_byte / inner.sector_size().max(512) as u64;
-        let cred = creds
-            .iter()
-            .find(|c| c.partition_start_sector == Some(part_start_sector))
-            .or_else(|| {
-                creds
-                    .iter()
-                    .find(|c| c.partition_index.is_none() && c.partition_start_sector.is_none())
-            })
-            .or_else(|| creds.first())
-            .ok_or_else(|| {
-                format!(
-                    "检材 {} 的 BitLocker 分区 (offset=0x{part_start_byte:X}) 尚未在当前进程缓存解锁密钥，请重新传入恢复密钥或 FVEK。",
-                    source.source_id
-                )
-            })?;
-        let part_len = inner.logical_size().saturating_sub(part_start_byte);
-        let bl = BitLockerBlockDevice::open(inner, part_start_byte, part_len, None, cred)?;
-        let arc: Arc<dyn VirtualBlockDevice> = Arc::new(bl);
-        if let Ok(mut g) = self.bl_cache.lock() {
-            g.put(key, Arc::clone(&arc));
+        if creds.is_empty() {
+            return Err(format!(
+                "检材 {} 的 BitLocker 分区 (offset=0x{part_start_byte:X}) 尚未在当前进程缓存解锁密钥，请重新传入恢复密钥或 FVEK。",
+                source.source_id
+            ));
         }
-        Ok(arc)
+
+        // Priority order:
+        // 1. Exact partition_start_sector match
+        // 2. Explicit partition_index match/entries without resolved sector yet (e.g. FVEK passed via bitlocker_partition_index)
+        // 3. Unscoped wildcard entries (neither partition_index nor partition_start_sector set)
+        // 4. All remaining cached credentials for this source (e.g. another partition's key)
+        let mut ordered = Vec::with_capacity(creds.len());
+        let mut used = vec![false; creds.len()];
+        for bucket in 0..4u8 {
+            for (idx, c) in creds.iter().enumerate() {
+                if used[idx] {
+                    continue;
+                }
+                let take = match bucket {
+                    0 => c.partition_start_sector == Some(part_start_sector),
+                    1 => c.partition_start_sector.is_none() && c.partition_index.is_some(),
+                    2 => c.partition_start_sector.is_none() && c.partition_index.is_none(),
+                    _ => true,
+                };
+                if take {
+                    used[idx] = true;
+                    ordered.push(c.clone());
+                }
+            }
+        }
+
+        let part_len = inner.logical_size().saturating_sub(part_start_byte);
+        let mut last_err: Option<String> = None;
+        for cand in &ordered {
+            match BitLockerBlockDevice::open(
+                Arc::clone(&inner),
+                part_start_byte,
+                part_len,
+                None,
+                cand,
+            ) {
+                Ok(bl) => {
+                    if cand.partition_start_sector != Some(part_start_sector) {
+                        let mut resolved = cand.clone();
+                        resolved.partition_start_sector = Some(part_start_sector);
+                        crate::block_dev::register_bitlocker_credential(
+                            case_dir,
+                            &source.source_id,
+                            resolved,
+                        );
+                    }
+                    let arc: Arc<dyn VirtualBlockDevice> = Arc::new(bl);
+                    if let Ok(mut g) = self.bl_cache.lock() {
+                        g.put(key, Arc::clone(&arc));
+                    }
+                    return Ok(arc);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            format!(
+                "检材 {} 的 BitLocker 分区 (offset=0x{part_start_byte:X}) 解锁失败。",
+                source.source_id
+            )
+        }))
     }
 }
 
@@ -185,13 +232,13 @@ pub fn read_source_entry_window(
     }
     if entry.extent_blob.starts_with(DIR_EXTENT_MAGIC) {
         check_source_isolation(case_dir, source)?;
-        return read_logical_dir_window(entry, offset, max_len);
+        return read_logical_dir_window(Path::new(&source.path), entry, offset, max_len);
     }
     if source.kind == EvidenceKind::LogicalArchive {
         check_source_isolation(case_dir, source)?;
         let p = Path::new(&source.path);
         if p.is_dir() {
-            return read_logical_dir_window(entry, offset, max_len);
+            return read_logical_dir_window(Path::new(&source.path), entry, offset, max_len);
         }
         return read_zip_entry_window(p, entry, offset, max_len);
     }
@@ -218,13 +265,13 @@ pub fn stream_source_entry_slice_to_writer(
     }
     if entry.extent_blob.starts_with(DIR_EXTENT_MAGIC) {
         check_source_isolation(case_dir, source)?;
-        return stream_logical_dir_slice_to_writer(entry, offset, length, writer);
+        return stream_logical_dir_slice_to_writer(Path::new(&source.path), entry, offset, length, writer);
     }
     if source.kind == EvidenceKind::LogicalArchive {
         check_source_isolation(case_dir, source)?;
         let p = Path::new(&source.path);
         if p.is_dir() {
-            return stream_logical_dir_slice_to_writer(entry, offset, length, writer);
+            return stream_logical_dir_slice_to_writer(Path::new(&source.path), entry, offset, length, writer);
         }
         return stream_zip_entry_slice_to_writer(p, entry, offset, length, writer);
     }
@@ -239,8 +286,8 @@ pub fn stream_source_entry_slice_to_writer(
     while written < target_len {
         let want = ((target_len - written) as usize).min(CHUNK);
         let buf = read_entry_window(dev.as_ref(), resolved_entry.as_ref(), offset + written, want)?;
-        if buf.is_empty() {
-            break;
+        if buf.is_empty() || buf.len() > want {
+            return Err(format!("导出不完整：应有 {target_len} 字节，已读取 {written} 字节"));
         }
         writer
             .write_all(&buf)

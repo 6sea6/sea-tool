@@ -5,7 +5,7 @@
 //! - Read-only container/partition conversion to standard RAW `.dd` with dual-hash verification
 
 use crate::audit_logger::{append_log, AuditStatus};
-use crate::case_store::{load_case_meta, update_source_meta, ExportRecord};
+use crate::case_store::{load_case_meta, update_source_meta, ExportRecord, SourceEvidenceMeta};
 use crate::fs::ntfs_ticks_to_utc;
 use crate::hasher::STREAM_CHUNK_BYTES;
 use crate::strings_ioc::TextEncoding;
@@ -16,7 +16,8 @@ use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+#[cfg(test)]
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -372,6 +373,25 @@ fn detect_auto_template(dev: &dyn VirtualBlockDevice, start_sector: u64, sec: &[
 
 fn parse_mbr_template(sec: &[u8], start_sector: u64, byte_offset: u64) -> ParsedSectorTemplate {
     let mut fields = Vec::new();
+    let is_all_ff = sec.iter().all(|&b| b == 0xFF);
+    let is_all_zero = sec.iter().all(|&b| b == 0x00);
+    if is_all_ff || is_all_zero {
+        let label = if is_all_ff {
+            "全 0xFF 擦除态扇区（常见于未写入 Flash/NVS，无有效 MBR/引导代码）"
+        } else {
+            "全零空扇区（无引导代码与分区表）"
+        };
+        push_field(&mut fields, 0, &sec[0..16], "扇区填充状态 (0x000..0x1FF)", label);
+        return ParsedSectorTemplate {
+            template_kind: SectorTemplateKind::Mbr,
+            template_label: SectorTemplateKind::Mbr.display_label().to_string(),
+            start_sector,
+            byte_offset,
+            summary: format!("扇区 #{start_sector} (0x{byte_offset:X}) · {label}"),
+            fields,
+        };
+    }
+
     let boot_non_zero = sec[0..440].iter().any(|&b| b != 0);
     push_field(
         &mut fields,
@@ -895,18 +915,13 @@ fn parse_ntfs_bpb_template(sec: &[u8], start_sector: u64, byte_offset: u64) -> P
     let total_sec = u64_le(&sec[40..48]);
     let mft_lcn = u64_le(&sec[48..56]);
     let mftmirr_lcn = u64_le(&sec[56..64]);
-    let raw_mft_rec = sec[64] as i8;
-    let mft_rec_bytes: u64 = if raw_mft_rec < 0 {
-        1u64 << ((-raw_mft_rec) as u32)
-    } else {
-        (raw_mft_rec as u64) * spc * bps.max(512)
+    let record_size = |encoded| {
+        crate::sector_probe::ntfs_record_bytes(encoded, (spc * bps) as u32)
+            .map(|n| format!("{n} B"))
+            .unwrap_or_else(|| "无效或不支持".to_string())
     };
-    let raw_idx_rec = sec[68] as i8;
-    let idx_rec_bytes: u64 = if raw_idx_rec < 0 {
-        1u64 << ((-raw_idx_rec) as u32)
-    } else {
-        (raw_idx_rec as u64) * spc * bps.max(512)
-    };
+    let mft_rec_bytes = record_size(sec[64] as i8);
+    let idx_rec_bytes = record_size(sec[68] as i8);
     let serial64 = u64_le(&sec[72..80]);
 
     let bps_eff = bps.max(512);
@@ -932,17 +947,17 @@ fn parse_ntfs_bpb_template(sec: &[u8], start_sector: u64, byte_offset: u64) -> P
         48,
         &sec[48..56],
         "$MFT 起始簇 / 物理扇区",
-        format!("LCN #{mft_lcn} => 物理 LBA #{mft_phys} (0x{:X})", mft_phys * bps_eff),
+        format!("LCN #{mft_lcn} => 物理 LBA #{mft_phys} (0x{:X})", mft_phys.saturating_mul(bps_eff)),
     );
     push_field(
         &mut fields,
         56,
         &sec[56..64],
         "$MFTMirr 起始簇 / 物理扇区",
-        format!("LCN #{mftmirr_lcn} => 物理 LBA #{mirr_phys} (0x{:X})", mirr_phys * bps_eff),
+        format!("LCN #{mftmirr_lcn} => 物理 LBA #{mirr_phys} (0x{:X})", mirr_phys.saturating_mul(bps_eff)),
     );
-    push_field(&mut fields, 64, &sec[64..65], "MFT 记录大小", format!("{mft_rec_bytes} B (原始 0x{:02X})", sec[64]));
-    push_field(&mut fields, 68, &sec[68..69], "索引缓冲区大小", format!("{idx_rec_bytes} B (原始 0x{:02X})", sec[68]));
+    push_field(&mut fields, 64, &sec[64..65], "MFT 记录大小", format!("{mft_rec_bytes} (原始 0x{:02X})", sec[64]));
+    push_field(&mut fields, 68, &sec[68..69], "索引缓冲区大小", format!("{idx_rec_bytes} (原始 0x{:02X})", sec[68]));
     push_field(&mut fields, 72, &sec[72..80], "卷序列号 (64-bit)", format!("0x{serial64:016X}"));
     let sig_ok = sec[510] == 0x55 && sec[511] == 0xAA;
     push_field(&mut fields, 510, &sec[510..512], "结束签名 (0x1FE)", if sig_ok { "55 AA (有效)" } else { "异常" });
@@ -953,7 +968,7 @@ fn parse_ntfs_bpb_template(sec: &[u8], start_sector: u64, byte_offset: u64) -> P
         start_sector,
         byte_offset,
         summary: format!(
-            "NTFS DBR @ LBA #{start_sector} · $MFT LBA #{mft_phys} · 每簇 {} B · MFT {mft_rec_bytes} B",
+            "NTFS DBR @ LBA #{start_sector} · $MFT LBA #{mft_phys} · 每簇 {} B · MFT {mft_rec_bytes}",
             spc * bps_eff
         ),
         fields,
@@ -1699,6 +1714,19 @@ pub struct RawSearchOutcome {
     pub scanned_end_offset: u64,
     pub scan_limit_reached: bool,
     pub per_query_hits: BTreeMap<String, u64>,
+    pub first_omitted_offset: Option<u64>,
+}
+
+pub(crate) fn raw_search_hit_quotas(queries: &[String], limit: usize) -> BTreeMap<String, usize> {
+    let mut quotas = BTreeMap::new();
+    for query in queries {
+        quotas.entry(query.clone()).or_insert(0);
+    }
+    let count = quotas.len().max(1);
+    for (i, quota) in quotas.values_mut().enumerate() {
+        *quota = (limit / count + usize::from(i < limit % count)).max(1);
+    }
+    quotas
 }
 
 /// Parses Hex string such as `"55 AA"`, `"F8FFFF0F"`, `"0x55, 0xAA"` into raw bytes.
@@ -1898,7 +1926,7 @@ where
     F: FnMut(u64, u64),
 {
     let specs = build_search_patterns(query)?;
-    run_search_specs_on_device(dev, specs, query, cancel, on_progress)
+    run_search_specs_on_device(dev, specs, query, None, cancel, on_progress)
 }
 
 /// Streams a `VirtualBlockDevice` once to concurrently match multiple queries (each across all
@@ -1908,6 +1936,29 @@ pub fn search_raw_bytes_multi_on_device<F>(
     dev: &dyn VirtualBlockDevice,
     queries: &[String],
     base_query: &RawSearchQuery,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<RawSearchOutcome, String>
+where
+    F: FnMut(u64, u64),
+{
+    search_raw_bytes_multi_on_device_with_dedup(
+        dev,
+        queries,
+        base_query,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Like [`search_raw_bytes_multi_on_device`], with optional per-query spatial deduplication window
+/// (`dedup_within_bytes`) to avoid micro-stepping in dense repeated structures.
+pub fn search_raw_bytes_multi_on_device_with_dedup<F>(
+    dev: &dyn VirtualBlockDevice,
+    queries: &[String],
+    base_query: &RawSearchQuery,
+    dedup_within_bytes: Option<u64>,
     cancel: Option<&AtomicBool>,
     on_progress: F,
 ) -> Result<RawSearchOutcome, String>
@@ -1930,13 +1981,21 @@ where
             }
         }
     }
-    run_search_specs_on_device(dev, specs, base_query, cancel, on_progress)
+    run_search_specs_on_device(
+        dev,
+        specs,
+        base_query,
+        dedup_within_bytes,
+        cancel,
+        on_progress,
+    )
 }
 
 fn run_search_specs_on_device<F>(
     dev: &dyn VirtualBlockDevice,
     specs: Vec<SearchPatternSpec>,
     query: &RawSearchQuery,
+    dedup_within_bytes: Option<u64>,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<RawSearchOutcome, String>
@@ -1979,6 +2038,7 @@ where
             scanned_end_offset: query.start_offset.min(logical_size),
             scan_limit_reached: false,
             per_query_hits: BTreeMap::new(),
+            first_omitted_offset: None,
         });
     }
 
@@ -1993,12 +2053,7 @@ where
         }
         seen
     };
-    let is_multi_query = distinct_queries.len() > 1;
-    let per_query_cap = if is_multi_query {
-        ((max_hits + distinct_queries.len() - 1) / distinct_queries.len()).max(1)
-    } else {
-        max_hits
-    };
+    let quotas = raw_search_hit_quotas(&distinct_queries, max_hits);
     let overlap = max_pat_len.saturating_sub(1);
     let mut first_byte_mask = [false; 256];
     for s in &specs {
@@ -2070,8 +2125,11 @@ where
     let mut hits = Vec::new();
     let mut total_hits: u64 = 0;
     let mut truncated = false;
+    let mut first_omitted_offset = None;
     let mut per_query_hits: BTreeMap<String, u64> = BTreeMap::new();
     let mut per_query_kept: BTreeMap<String, usize> = BTreeMap::new();
+    let mut last_emitted_by_query: BTreeMap<String, u64> = BTreeMap::new();
+    let dedup_win = dedup_within_bytes.filter(|&d| d > 0);
     let mut last_scanned_pos = query.start_offset;
     let mut stopped_by_hit_cap = false;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES + overlap];
@@ -2104,54 +2162,64 @@ where
                             .iter()
                             .find(|s| match_at(&buf[li..], &s.bytes, s.ascii_nocase))
                         {
-                            total_hits += 1;
+                            let abs_off = pos + local;
                             let qkey = matched
                                 .query_tag
                                 .clone()
                                 .unwrap_or_else(|| query.query.clone());
-                            *per_query_hits.entry(qkey.clone()).or_insert(0) += 1;
-                            let kept_for_q = per_query_kept.get(&qkey).copied().unwrap_or(0);
-                            if hits.len() < max_hits && kept_for_q < per_query_cap {
-                                let abs_off = pos + local;
-                                let (ctx_hex, ctx_preview) = format_hit_contexts(
-                                    &buf[..n],
-                                    li,
-                                    matched.bytes.len(),
-                                    matched.enc_label,
-                                    ctx_bytes,
-                                );
-                                let sec = abs_off / sec_size;
-                                hits.push(RawSearchHit {
-                                    hit_index: hits.len() + 1,
-                                    byte_offset: abs_off,
-                                    offset_hex: format!("0x{abs_off:08X}"),
-                                    offset_dec: abs_off,
-                                    sector: sec,
-                                    sector_index: sec,
-                                    sector_offset: abs_off % sec_size,
-                                    matched_encoding: matched.format_matched_encoding(),
-                                    matched_query: qkey.clone(),
-                                    matched_len: matched.bytes.len(),
-                                    hex_context: ctx_hex.clone(),
-                                    ascii_context: ctx_preview.clone(),
-                                    context_text: ctx_preview.clone(),
-                                    context_hex: ctx_hex,
-                                    context_preview: ctx_preview,
-                                });
-                                per_query_kept.insert(qkey, kept_for_q + 1);
-                            } else {
-                                truncated = true;
-                                let all_saturated = hits.len() >= max_hits
-                                    || distinct_queries.iter().all(|k| {
-                                        per_query_kept.get(k).copied().unwrap_or(0) >= per_query_cap
+                            let suppressed = dedup_win.is_some_and(|d| {
+                                last_emitted_by_query
+                                    .get(&qkey)
+                                    .is_some_and(|&prev| abs_off.saturating_sub(prev) < d)
+                            });
+                            if !suppressed {
+                                total_hits += 1;
+                                *per_query_hits.entry(qkey.clone()).or_insert(0) += 1;
+                                let kept_for_q = per_query_kept.get(&qkey).copied().unwrap_or(0);
+                                if hits.len() < max_hits && kept_for_q < quotas[&qkey] {
+                                    let (ctx_hex, ctx_preview) = format_hit_contexts(
+                                        &buf[..n],
+                                        li,
+                                        matched.bytes.len(),
+                                        matched.enc_label,
+                                        ctx_bytes,
+                                    );
+                                    let sec = abs_off / sec_size;
+                                    hits.push(RawSearchHit {
+                                        hit_index: hits.len() + 1,
+                                        byte_offset: abs_off,
+                                        offset_hex: format!("0x{abs_off:08X}"),
+                                        offset_dec: abs_off,
+                                        sector: sec,
+                                        sector_index: sec,
+                                        sector_offset: abs_off % sec_size,
+                                        matched_encoding: matched.format_matched_encoding(),
+                                        matched_query: qkey.clone(),
+                                        matched_len: matched.bytes.len(),
+                                        hex_context: ctx_hex.clone(),
+                                        ascii_context: ctx_preview.clone(),
+                                        context_text: ctx_preview.clone(),
+                                        context_hex: ctx_hex,
+                                        context_preview: ctx_preview,
                                     });
-                                if all_saturated
-                                    && (!continue_counting_after_cap
-                                        || total_hits >= MAX_COUNTED_TOTAL_HITS)
-                                {
-                                    stopped_by_hit_cap = true;
-                                    last_scanned_pos = pos + local + 1;
-                                    break 'outer;
+                                    per_query_kept.insert(qkey.clone(), kept_for_q + 1);
+                                    last_emitted_by_query.insert(qkey, abs_off);
+                                } else {
+                                    truncated = true;
+                                    first_omitted_offset.get_or_insert(abs_off);
+                                    let all_saturated = hits.len() >= max_hits
+                                        || distinct_queries.iter().all(|k| {
+                                            per_query_kept.get(k).copied().unwrap_or(0)
+                                                >= quotas[k]
+                                        });
+                                    if all_saturated
+                                        && (!continue_counting_after_cap
+                                            || total_hits >= MAX_COUNTED_TOTAL_HITS)
+                                    {
+                                        stopped_by_hit_cap = true;
+                                        last_scanned_pos = pos + local + 1;
+                                        break 'outer;
+                                    }
                                 }
                             }
                         }
@@ -2206,15 +2274,22 @@ where
 
                     for (li, s_idx) in candidates {
                         let matched = &specs[s_idx];
-                        total_hits += 1;
+                        let abs_off = pos + li as u64;
                         let qkey = matched
                             .query_tag
                             .clone()
                             .unwrap_or_else(|| query.query.clone());
+                        if dedup_win.is_some_and(|d| {
+                            last_emitted_by_query
+                                .get(&qkey)
+                                .is_some_and(|&prev| abs_off.saturating_sub(prev) < d)
+                        }) {
+                            continue;
+                        }
+                        total_hits += 1;
                         *per_query_hits.entry(qkey.clone()).or_insert(0) += 1;
                         let kept_for_q = per_query_kept.get(&qkey).copied().unwrap_or(0);
-                        if hits.len() < max_hits && kept_for_q < per_query_cap {
-                            let abs_off = pos + li as u64;
+                        if hits.len() < max_hits && kept_for_q < quotas[&qkey] {
                             let (ctx_hex, ctx_preview) = format_hit_contexts(
                                 &buf[..n],
                                 li,
@@ -2240,12 +2315,14 @@ where
                                 context_hex: ctx_hex,
                                 context_preview: ctx_preview,
                             });
-                            per_query_kept.insert(qkey, kept_for_q + 1);
+                            per_query_kept.insert(qkey.clone(), kept_for_q + 1);
+                            last_emitted_by_query.insert(qkey, abs_off);
                         } else {
                             truncated = true;
+                            first_omitted_offset.get_or_insert(abs_off);
                             let all_saturated = hits.len() >= max_hits
                                 || distinct_queries.iter().all(|k| {
-                                    per_query_kept.get(k).copied().unwrap_or(0) >= per_query_cap
+                                    per_query_kept.get(k).copied().unwrap_or(0) >= quotas[k]
                                 });
                             if all_saturated
                                 && (!continue_counting_after_cap
@@ -2279,6 +2356,7 @@ where
         scanned_end_offset: last_scanned_pos.min(logical_size),
         scan_limit_reached,
         per_query_hits,
+        first_omitted_offset,
     })
 }
 
@@ -2290,6 +2368,54 @@ fn is_slice_all_zero_fast(slice: &[u8]) -> bool {
 }
 
 /// Backward-compatible wrapper returning `(hits, truncated)` for desktop GUI / existing callers.
+struct SliceBlockDevice<'a> {
+    data: &'a [u8],
+    info: crate::types::ContainerInfo,
+}
+
+impl<'a> VirtualBlockDevice for SliceBlockDevice<'a> {
+    fn logical_size(&self) -> u64 {
+        self.data.len() as u64
+    }
+    fn sector_size(&self) -> u32 {
+        512
+    }
+    fn container_info(&self) -> &crate::types::ContainerInfo {
+        &self.info
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let off = offset as usize;
+        if off >= self.data.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let take = (self.data.len() - off).min(buf.len());
+        buf[..take].copy_from_slice(&self.data[off..off + take]);
+        Ok(take)
+    }
+}
+
+/// Searches an in-memory byte slice for one or more queries using the exact same engine as device raw search.
+pub fn search_raw_bytes_slice_multi(
+    data: &[u8],
+    queries: &[String],
+    base_query: &RawSearchQuery,
+) -> Result<RawSearchOutcome, String> {
+    let dev = SliceBlockDevice {
+        data,
+        info: crate::types::ContainerInfo {
+            format_name: "LogicalEntrySlice".to_string(),
+            logical_size: data.len() as u64,
+            logical_sector_size: 512,
+            ..Default::default()
+        },
+    };
+    if queries.len() > 1 {
+        search_raw_bytes_multi_on_device(&dev, queries, base_query, None, |_, _| {})
+    } else {
+        search_raw_bytes_extended_on_device(&dev, base_query, None, |_, _| {})
+    }
+}
+
 pub fn search_raw_bytes_on_device<F>(
     dev: &dyn VirtualBlockDevice,
     query: &RawSearchQuery,
@@ -2331,6 +2457,113 @@ fn sanitize_export_filename(raw: &str, fallback: &str) -> String {
     }
 }
 
+// Stream exactly the declared extent. A short successful read may be retried, but EOF
+// before the extent boundary must never produce a valid evidence copy.
+fn copy_device_range(
+    dev: &dyn VirtualBlockDevice,
+    start: u64,
+    length: u64,
+    buffer: &mut [u8],
+    mut consume: impl FnMut(&[u8], u64) -> Result<(), String>,
+) -> Result<(), String> {
+    if length == 0 || start.checked_add(length).is_none_or(|end| end > dev.logical_size()) {
+        return Err("导出范围为空或越过检材逻辑末尾".into());
+    }
+    let mut done = 0u64;
+    while done < length {
+        let n = (length - done).min(buffer.len() as u64) as usize;
+        dev.read_exact_at(start + done, &mut buffer[..n])?;
+        done += n as u64;
+        consume(&buffer[..n], done)?;
+    }
+    Ok(())
+}
+
+fn stage_export(case_dir: &Path, name: &str) -> Result<(tempfile::NamedTempFile, PathBuf), String> {
+    let dest = crate::mcp::security::resolve_sandboxed_output_path(&case_dir.join("exports"), name)
+        .map_err(|e| e.message)?;
+    let file = tempfile::NamedTempFile::new_in(dest.parent().ok_or("缺少导出目录")?)
+        .map_err(|e| format!("创建导出临时文件失败: {e}"))?;
+    Ok((file, dest))
+}
+
+fn published_rel_path(path: &Path) -> String {
+    format!("exports/{}", path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+fn carved_ext_for_kind(kind: &str) -> &'static str {
+    let lower = kind.to_ascii_lowercase();
+    if lower.contains("jpeg") || lower.contains("jpg") {
+        "jpg"
+    } else if lower.contains("png") {
+        "png"
+    } else if lower.contains("gif") {
+        "gif"
+    } else if lower.contains("bmp") {
+        "bmp"
+    } else if lower.contains("pdf") {
+        "pdf"
+    } else if lower.contains("zip") || lower.contains("ooxml") || lower.contains("docx") {
+        "zip"
+    } else if lower.contains("ole2") || lower.contains("doc") {
+        "doc"
+    } else if lower.contains("rar") {
+        "rar"
+    } else if lower.contains("7z") {
+        "7z"
+    } else if lower.contains("sqlite") {
+        "sqlite"
+    } else if lower.contains("elf") {
+        "elf"
+    } else if lower.contains("pe") || lower.contains("mz") || lower.contains("exe") {
+        "exe"
+    } else {
+        "bin"
+    }
+}
+
+/// Publishes a complete, hash-checked carved extent from its indexed source.
+pub fn export_carved_copy(
+    dev: &dyn VirtualBlockDevice,
+    case_dir: &Path,
+    source: &crate::case_store::SourceEvidenceMeta,
+    hit: &crate::types::CarvedHit,
+    actor: &str,
+    audit_action: &str,
+) -> Result<ExportRecord, String> {
+    if hit.estimated_size > MAX_RAW_EXPORT_BYTES {
+        return Err("雕复导出超过 256 MiB 上限".into());
+    }
+    let kind: String = hit.signature_kind.chars().map(|c| {
+        if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }
+    }).collect();
+    let filename = format!("carved_{}_{kind}.{}", hit.id, carved_ext_for_kind(&hit.signature_kind));
+    let (mut file, dest) = stage_export(case_dir, &filename)?;
+    let mut sha = Sha256::new();
+    copy_device_range(dev, hit.disk_offset, hit.estimated_size, &mut vec![0; 64 * 1024], |chunk, _| {
+        file.write_all(chunk).map_err(|e| format!("写入雕复导出文件失败: {e}"))?;
+        sha.update(chunk);
+        Ok(())
+    })?;
+    let digest = hex::encode(sha.finalize());
+    if hit.sha256.as_deref().is_some_and(|hash| hash.len() == 64 && !digest.eq_ignore_ascii_case(hash)) {
+        return Err("雕复导出内容与索引 SHA-256 不一致".into());
+    }
+    let dest = crate::fs_scanner::publish_export_copy(file, &dest)?;
+    let record = ExportRecord {
+        source_path: format!("[{}] carved://{}/sector_{}", source.source_id, hit.id, hit.sector),
+        export_rel_path: published_rel_path(&dest),
+        export_abs_path: dest.to_string_lossy().replace('\\', "/"),
+        size_bytes: hit.estimated_size,
+        sha256: digest,
+        exported_at_utc: Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+    };
+    update_source_meta(case_dir, source, |m| m.exported_files.push(record.clone()))?;
+    append_log(case_dir, actor, audit_action, &format!("{} -> {} ({} B, sha256={})",
+        record.source_path, record.export_rel_path, record.size_bytes, record.sha256), AuditStatus::Success)?;
+    Ok(record)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawRangeExportResult {
     pub record: ExportRecord,
@@ -2339,11 +2572,44 @@ pub struct RawRangeExportResult {
     pub start_sector: u64,
 }
 
+fn register_raw_export(case_dir: &Path, source: Option<&SourceEvidenceMeta>, record: &ExportRecord) -> Result<(), String> {
+    // Raw-device callers can supply an arbitrary device without registering it in a case.
+    // Never infer its identity from whichever evidence is currently selected in the UI.
+    if let Some(src) = source {
+        update_source_meta(case_dir, src, |m| m.exported_files.push(record.clone()))?;
+    } else if case_dir.join("case_meta.json").exists() || case_dir.join("case_index.db").exists() {
+        let _guard = crate::case_store::lock_case(case_dir)?;
+        let mut meta = load_case_meta(case_dir)?;
+        meta.exported_files.push(record.clone());
+        crate::case_store::save_meta_locked(case_dir, &meta)?;
+    }
+    Ok(())
+}
+
+fn raw_source_label(source: Option<&SourceEvidenceMeta>, locator: String) -> String {
+    match source {
+        Some(src) => format!("[{}] {locator}", src.source_id),
+        None => locator,
+    }
+}
+
 /// Strictly read-only copies `[start_offset, start_offset + length)` from `dev` into
 /// `case_dir/exports/<filename>`, computing SHA-256 + MD5 and appending an audit log entry.
 pub fn export_raw_range_from_device(
     dev: &dyn VirtualBlockDevice,
     case_dir: &Path,
+    actor: &str,
+    start_offset: u64,
+    length: u64,
+    output_name: Option<&str>,
+) -> Result<RawRangeExportResult, String> {
+    export_raw_range_for_source(dev, case_dir, None, actor, start_offset, length, output_name)
+}
+
+pub fn export_raw_range_for_source(
+    dev: &dyn VirtualBlockDevice,
+    case_dir: &Path,
+    source: Option<&SourceEvidenceMeta>,
     actor: &str,
     start_offset: u64,
     length: u64,
@@ -2364,51 +2630,28 @@ pub fn export_raw_range_from_device(
             "起始偏移 0x{start_offset:X} 超出镜像逻辑大小 (0x{logical_size:X})。"
         ));
     }
-    let actual_len = length.min(logical_size - start_offset);
+    let actual_len = length;
     let sec_size = dev.sector_size().max(512) as u64;
     let start_sector = start_offset / sec_size;
 
-    let exports_dir = case_dir.join("exports");
-    fs::create_dir_all(&exports_dir).map_err(|e| format!("创建 exports 目录失败: {e}"))?;
     let fallback = format!("block_0x{start_offset:08X}_{actual_len}B.bin");
     let safe_name = sanitize_export_filename(output_name.unwrap_or(""), &fallback);
-    let dest_abs = exports_dir.join(&safe_name);
-
+    let (mut file, dest) = stage_export(case_dir, &safe_name)?;
     let mut sha = Sha256::new();
     let mut md5 = Md5::new();
-    let write_res: Result<u64, String> = (|| {
-        let mut file = File::create(&dest_abs).map_err(|e| format!("创建选块导出文件失败: {e}"))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut written = 0u64;
-
-        while written < actual_len {
-            let to_read = ((actual_len - written) as usize).min(buf.len());
-            let n = dev.read_at(start_offset + written, &mut buf[..to_read])?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("写入选块导出文件失败: {e}"))?;
-            sha.update(&buf[..n]);
-            md5.update(&buf[..n]);
-            written += n as u64;
-        }
-        file.flush().map_err(|e| format!("刷新选块导出文件失败: {e}"))?;
-        Ok(written)
-    })();
-    let written = match write_res {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = fs::remove_file(&dest_abs);
-            return Err(e);
-        }
-    };
-
+    copy_device_range(dev, start_offset, actual_len, &mut vec![0; 64 * 1024], |chunk, _| {
+        file.write_all(chunk).map_err(|e| format!("写入选块导出文件失败: {e}"))?;
+        sha.update(chunk);
+        md5.update(chunk);
+        Ok(())
+    })?;
+    let dest_abs = crate::fs_scanner::publish_export_copy(file, &dest)?;
+    let written = actual_len;
     let sha256_hex = hex::encode(sha.finalize());
     let md5_hex = hex::encode(md5.finalize());
-    let rel_path = format!("exports/{safe_name}");
+    let rel_path = published_rel_path(&dest_abs);
     let rec = ExportRecord {
-        source_path: format!("raw://0x{start_offset:X}+{written}"),
+        source_path: raw_source_label(source, format!("raw://0x{start_offset:X}+{written}")),
         export_rel_path: rel_path.clone(),
         export_abs_path: dest_abs.to_string_lossy().replace('\\', "/"),
         size_bytes: written,
@@ -2416,21 +2659,18 @@ pub fn export_raw_range_from_device(
         exported_at_utc: Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
     };
 
-    if let Ok(meta) = load_case_meta(case_dir) {
-        if let Some(src) = meta.source_image.as_ref() {
-            let _ = update_source_meta(case_dir, src, |m| m.exported_files.push(rec.clone()));
-        }
-    }
-    let _ = append_log(
+    register_raw_export(case_dir, source, &rec)
+        .map_err(|e| format!("副本已写入 {rel_path}，登记台账失败: {e}"))?;
+    append_log(
         case_dir,
         actor,
         "EXPORT_RAW_RANGE",
         &format!(
-            "0x{start_offset:X}..0x{:X} ({written} B) -> {rel_path} sha256={sha256_hex} md5={md5_hex}",
-            start_offset + written
+            "{} ({written} B) -> {rel_path} sha256={sha256_hex} md5={md5_hex}",
+            rec.source_path
         ),
         AuditStatus::Success,
-    );
+    ).map_err(|e| format!("副本已登记为 {rel_path}，审计写入失败: {e}"))?;
 
     Ok(RawRangeExportResult {
         record: rec,
@@ -2491,12 +2731,31 @@ pub fn export_raw_dd_image_cancellable<F>(
     output_name: Option<&str>,
     verify_after_write: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: F,
+) -> Result<RawImageExportResult, String>
+where
+    F: FnMut(u64, u64, &'static str),
+{
+    export_raw_dd_image_for_source(dev, case_dir, None, actor, partition_range, output_name, verify_after_write, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_raw_dd_image_for_source<F>(
+    dev: &dyn VirtualBlockDevice,
+    case_dir: &Path,
+    source: Option<&SourceEvidenceMeta>,
+    actor: &str,
+    partition_range: Option<(usize, u64, u64)>,
+    output_name: Option<&str>,
+    verify_after_write: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> Result<RawImageExportResult, String>
 where
     F: FnMut(u64, u64, &'static str),
 {
-    let sec_size = dev.sector_size().max(512) as u64;
+    // PartitionInfo stores sector counts in normalized 512-byte units, including 4Kn.
+    let sec_size = crate::sector_probe::SECTOR_SIZE;
     let logical_size = dev.logical_size();
     let (part_idx_opt, start_sector, start_byte, total_bytes, default_name) = match partition_range {
         Some((pidx, s_sec, s_cnt)) => {
@@ -2504,7 +2763,7 @@ where
             if s_byte >= logical_size {
                 return Err(format!("分区 #{pidx} 起始扇区 #{s_sec} 超出镜像范围。"));
             }
-            let len = s_cnt.saturating_mul(sec_size).min(logical_size - s_byte);
+            let len = s_cnt.checked_mul(sec_size).ok_or("分区长度溢出")?;
             (Some(pidx), s_sec, s_byte, len, format!("partition_{pidx}_LBA{s_sec}.dd"))
         }
         None => (None, 0, 0, logical_size, "converted_image.dd".to_string()),
@@ -2513,8 +2772,6 @@ where
         return Err("待转存镜像区间为空（0 字节）。".to_string());
     }
 
-    let exports_dir = case_dir.join("exports");
-    fs::create_dir_all(&exports_dir).map_err(|e| format!("创建 exports 目录失败: {e}"))?;
     let mut safe_name = sanitize_export_filename(output_name.unwrap_or(""), &default_name);
     if !safe_name.to_ascii_lowercase().ends_with(".dd")
         && !safe_name.to_ascii_lowercase().ends_with(".img")
@@ -2522,116 +2779,84 @@ where
     {
         safe_name.push_str(".dd");
     }
-    let dest_abs: PathBuf = exports_dir.join(&safe_name);
-
+    let (mut file, dest) = stage_export(case_dir, &safe_name)?;
     let mut src_sha = Sha256::new();
     let mut src_md5 = Md5::new();
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-
+    let mut buf = vec![0; STREAM_CHUNK_BYTES];
+    let check_cancel = || {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            Err("任务已由取证人员取消".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     on_progress(0, total_bytes, "转存 RAW (.dd)");
-    let write_res: Result<u64, String> = (|| {
-        let mut out_file = File::create(&dest_abs).map_err(|e| format!("创建 RAW 镜像文件失败: {e}"))?;
-        let mut done = 0u64;
-        while done < total_bytes {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err("任务已由取证人员取消".to_string());
-            }
-            let step = ((total_bytes - done) as usize).min(buf.len());
-            let n = dev.read_at(start_byte + done, &mut buf[..step])?;
+    copy_device_range(dev, start_byte, total_bytes, &mut buf, |chunk, done| {
+        check_cancel()?;
+        file.write_all(chunk).map_err(|e| format!("写入 RAW 镜像失败: {e}"))?;
+        src_sha.update(chunk);
+        src_md5.update(chunk);
+        on_progress(done, total_bytes, "转存 RAW (.dd)");
+        Ok(())
+    })?;
+    let source_sha256 = hex::encode(src_sha.finalize());
+    let source_md5 = hex::encode(src_md5.finalize());
+    let (target_sha256, target_md5, verified_match) = if verify_after_write {
+        file.as_file().sync_all().map_err(|e| format!("刷盘 RAW 镜像失败: {e}"))?;
+        let mut reader = file.reopen().map_err(|e| format!("复核打开 RAW 镜像失败: {e}"))?;
+        let mut dst_sha = Sha256::new();
+        let mut dst_md5 = Md5::new();
+        let mut vdone = 0u64;
+        on_progress(0, total_bytes, "双哈希复核");
+        loop {
+            check_cancel()?;
+            let n = reader.read(&mut buf).map_err(|e| format!("复核读取 RAW 镜像失败: {e}"))?;
             if n == 0 {
                 break;
             }
-            out_file
-                .write_all(&buf[..n])
-                .map_err(|e| format!("写入 RAW 镜像失败: {e}"))?;
-            src_sha.update(&buf[..n]);
-            src_md5.update(&buf[..n]);
-            done += n as u64;
-            on_progress(done, total_bytes, "转存 RAW (.dd)");
+            dst_sha.update(&buf[..n]);
+            dst_md5.update(&buf[..n]);
+            vdone += n as u64;
+            on_progress(vdone, total_bytes, "双哈希复核");
         }
-        out_file.sync_all().map_err(|e| format!("刷盘 RAW 镜像失败: {e}"))?;
-        Ok(done)
-    })();
-    let done = match write_res {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = fs::remove_file(&dest_abs);
-            return Err(e);
+        let d_sha = hex::encode(dst_sha.finalize());
+        let d_md5 = hex::encode(dst_md5.finalize());
+        if vdone != total_bytes || d_sha != source_sha256 || d_md5 != source_md5 {
+            return Err("RAW 导出副本长度或回读哈希不一致".into());
         }
-    };
-
-    let source_sha256 = hex::encode(src_sha.finalize());
-    let source_md5 = hex::encode(src_md5.finalize());
-
-    let (target_sha256, target_md5, verified_match) = if verify_after_write {
-        let verify_res: Result<(Option<String>, Option<String>, Option<bool>), String> = (|| {
-            let mut reader = File::open(&dest_abs).map_err(|e| format!("复核打开 RAW 镜像失败: {e}"))?;
-            let mut dst_sha = Sha256::new();
-            let mut dst_md5 = Md5::new();
-            let mut vdone = 0u64;
-            on_progress(0, done, "双哈希复核");
-            loop {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                    return Err("任务已由取证人员取消".to_string());
-                }
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|e| format!("复核读取 RAW 镜像失败: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                dst_sha.update(&buf[..n]);
-                dst_md5.update(&buf[..n]);
-                vdone += n as u64;
-                on_progress(vdone, done, "双哈希复核");
-            }
-            let d_sha = hex::encode(dst_sha.finalize());
-            let d_md5 = hex::encode(dst_md5.finalize());
-            let ok = d_sha == source_sha256 && d_md5 == source_md5 && vdone == done;
-            Ok((Some(d_sha), Some(d_md5), Some(ok)))
-        })();
-        match verify_res {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = fs::remove_file(&dest_abs);
-                return Err(e);
-            }
-        }
+        (Some(d_sha), Some(d_md5), Some(true))
     } else {
         (None, None, None)
     };
-
-    let rel_path = format!("exports/{safe_name}");
+    check_cancel()?;
+    let dest_abs = crate::fs_scanner::publish_export_copy(file, &dest)?;
+    let done = total_bytes;
+    let rel_path = published_rel_path(&dest_abs);
     let src_tag = match part_idx_opt {
         Some(p) => format!("image://partition_{p}@LBA_{start_sector}"),
         None => "image://full_logical_disk".to_string(),
     };
     let rec = ExportRecord {
-        source_path: src_tag.clone(),
+        source_path: raw_source_label(source, src_tag),
         export_rel_path: rel_path.clone(),
         export_abs_path: dest_abs.to_string_lossy().replace('\\', "/"),
         size_bytes: done,
         sha256: source_sha256.clone(),
         exported_at_utc: Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string(),
     };
-    if let Ok(meta) = load_case_meta(case_dir) {
-        if let Some(src) = meta.source_image.as_ref() {
-            let _ = update_source_meta(case_dir, src, |m| m.exported_files.push(rec.clone()));
-        }
-    }
-    let _ = append_log(
+    register_raw_export(case_dir, source, &rec)
+        .map_err(|e| format!("副本已写入 {rel_path}，登记台账失败: {e}"))?;
+    append_log(
         case_dir,
         actor,
         "EXPORT_RAW_IMAGE",
         &format!(
-            "{src_tag} -> {rel_path} ({done} B) sha256={source_sha256} md5={source_md5} verified={verified_match:?}"
+            "{} -> {rel_path} ({done} B) sha256={source_sha256} md5={source_md5} verified={verified_match:?}",
+            rec.source_path
         ),
-        if verified_match == Some(false) {
-            AuditStatus::Warn
-        } else {
-            AuditStatus::Success
-        },
-    );
+        AuditStatus::Success,
+    ).map_err(|e| format!("副本已登记为 {rel_path}，审计写入失败: {e}"))?;
 
     Ok(RawImageExportResult {
         record: rec,
@@ -2779,6 +3004,46 @@ mod tests {
         disk[700 * 512 + 16..700 * 512 + 16 + needle_u16.len()].copy_from_slice(&needle_u16);
 
         disk
+    }
+
+    #[test]
+    fn truncated_exports_cannot_pass_readback_or_replace_an_existing_copy() {
+        struct ShortDevice {
+            readable: usize,
+            info: crate::types::ContainerInfo,
+        }
+        impl VirtualBlockDevice for ShortDevice {
+            fn sector_size(&self) -> u32 { 4096 }
+            fn logical_size(&self) -> u64 { 8192 }
+            fn container_info(&self) -> &crate::types::ContainerInfo { &self.info }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+                let n = self.readable.saturating_sub(offset as usize).min(buf.len()).min(37);
+                for (i, byte) in buf[..n].iter_mut().enumerate() {
+                    *byte = ((offset + i as u64) / 512) as u8;
+                }
+                Ok(n)
+            }
+        }
+        let mut dev = ShortDevice { readable: 1024, info: Default::default() };
+        let ws = TempDir::new().unwrap();
+        let meta = create_case(ws.path(), "export", "tester").unwrap();
+        let case_dir = PathBuf::from(meta.case_dir);
+        let exports = case_dir.join("exports");
+        fs::write(exports.join("prev.dd"), b"prior evidence").unwrap();
+
+        assert!(export_raw_dd_image(&dev, &case_dir, "tester", None, Some("prev.dd"), true, |_, _, _| {}).is_err());
+        assert!(export_raw_range_from_device(&dev, &case_dir, "tester", 512, 1024, None).is_err());
+        assert_eq!(fs::read(exports.join("prev.dd")).unwrap(), b"prior evidence");
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+
+        dev.readable = 8192;
+        let result = export_raw_dd_image(&dev, &case_dir, "tester", Some((1, 8, 2)), Some("prev.dd"), true, |_, _, _| {}).unwrap();
+        assert_eq!(result.verified_match, Some(true));
+        assert_eq!(result.total_bytes, 1024);
+        let bytes = fs::read(&result.record.export_abs_path).unwrap();
+        assert_eq!(&bytes[..512], &[8; 512]);
+        assert_eq!(&bytes[512..], &[9; 512]);
+        assert_eq!(fs::read(exports.join("prev.dd")).unwrap(), b"prior evidence");
     }
 
     #[test]
@@ -2974,5 +3239,24 @@ mod tests {
         assert_eq!(out.hits.len(), 2);
         assert_eq!(out.hits[0].sector, 40);
         assert_eq!(out.hits[1].sector, 200);
+    }
+
+    #[test]
+    fn all_ff_and_zero_sectors_do_not_misclassify_as_x86_mbr() {
+        let mut disk = vec![0xFFu8; 2 * 512];
+        disk[512..1024].fill(0x00);
+        let ws = TempDir::new().unwrap();
+        let raw_p = ws.path().join("erased.img");
+        fs::write(&raw_p, &disk).unwrap();
+        let dev = crate::block_dev::open_image_device(&raw_p).unwrap();
+
+        for lba in [0u64, 1u64] {
+            let auto_p = parse_sector_template(dev.as_ref(), lba, SectorTemplateKind::Auto).unwrap();
+            assert!(!auto_p.summary.contains("含有效 x86 引导代码"), "{auto_p:?}");
+            let mbr_p =
+                parse_sector_template(dev.as_ref(), lba, SectorTemplateKind::Mbr)
+                    .unwrap();
+            assert!(!mbr_p.summary.contains("含有效 x86 引导代码"), "{mbr_p:?}");
+        }
     }
 }

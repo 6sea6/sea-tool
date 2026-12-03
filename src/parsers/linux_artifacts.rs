@@ -1,6 +1,6 @@
 //! Pure-Rust Linux host, user, CUPS print, USB syslog, auth, and shell history artifact parser.
 
-use crate::fs_scanner::read_entry_bytes_via_device;
+use crate::fs_scanner::read_entry_bytes_via_device_with_bitlocker;
 use crate::types::{
     ForensicFileEntry, HostArtifactRecord, TimelineEvent, TimelineSource, TimezoneConfig,
     VirtualBlockDevice,
@@ -562,6 +562,19 @@ pub fn inspect_linux_artifacts(
     Vec<TimelineEvent>,
     Vec<HostArtifactRecord>,
 ) {
+    inspect_linux_artifacts_with_bitlocker(dev, &[], files)
+}
+
+/// BitLocker-aware variant of [`inspect_linux_artifacts`].
+pub fn inspect_linux_artifacts_with_bitlocker(
+    dev: &dyn VirtualBlockDevice,
+    bl_devs: &[(u64, std::sync::Arc<dyn VirtualBlockDevice>)],
+    files: &[ForensicFileEntry],
+) -> (
+    Option<TimezoneConfig>,
+    Vec<TimelineEvent>,
+    Vec<HostArtifactRecord>,
+) {
     let mut detected_tz: Option<TimezoneConfig> = None;
     let mut events = Vec::new();
     let mut artifacts = Vec::new();
@@ -580,7 +593,13 @@ pub fn inspect_linux_artifacts(
         let Some(kind) = classify_linux_artifact_path(&norm) else {
             continue;
         };
-        let Ok(bytes) = read_entry_bytes_via_device(dev, entry, 0, entry.size as usize) else {
+        let Ok(bytes) = read_entry_bytes_via_device_with_bitlocker(
+            dev,
+            bl_devs,
+            entry,
+            0,
+            entry.size as usize,
+        ) else {
             continue;
         };
         let fallback_year = fallback_year_from_mtime(&entry.mtime_utc);

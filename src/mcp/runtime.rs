@@ -417,6 +417,9 @@ fn build_sample_tool_arguments(tool: &Value, active_case_id: Option<&str>) -> St
                 args.insert("encoding".to_string(), json!("auto"));
                 args.insert("limit".to_string(), json!(25));
             }
+            "seatool_search_text" => {
+                args.insert("query".to_string(), json!("error"));
+            }
             "seatool_virtual_dbr_preview" => {
                 args.insert("dry_run".to_string(), json!(true));
             }
@@ -504,6 +507,18 @@ fn localize_tool_catalog_zh(name: &str) -> Option<(&'static str, &'static str)> 
         "seatool_search_raw_bytes" => Some((
             "物理全盘十六进制与多编码搜索",
             "按 4 MiB 分块（含跨边界重叠与零页跳过）只读扫盘，并行搜索 UTF-8 / GBK / UTF-16LE 与 Hex 序列。",
+        )),
+        "seatool_query_sqlite" => Some((
+            "只读查询 SQLite 工件",
+            "按文件 ID 查看数据库结构或执行单条只读 SQL，自动读取同目录 WAL。",
+        )),
+        "seatool_search_text" => Some((
+            "跨文件搜索解码文本",
+            "按目录、扩展名或正则过滤，返回匹配位置、行号和脱敏片段。",
+        )),
+        "seatool_inspect_pcap" => Some((
+            "只读检查网络抓包",
+            "检查 PCAP 或 PCAPNG 的包统计、帧字段、方向流及 HTTP 负载哈希。",
         )),
         // 04 线索与验真
         "seatool_verify_evidence_integrity" => Some((
@@ -1050,7 +1065,7 @@ mod tests {
         assert_eq!(mgr.bound_port(), Some(addr.port()));
 
         let res1 = run_loopback_self_check(addr.port(), &tok, None).unwrap();
-        assert!(res1.contains("37 个取证工具就绪"));
+        assert!(res1.contains("40 个取证工具就绪"));
         assert!(res1.contains("0 个案件"));
 
         // Dynamic workspace + active case switch
@@ -1083,7 +1098,7 @@ mod tests {
     #[test]
     fn structured_tool_catalog_covers_all_phases_permissions_and_sample_args() {
         let catalog = build_structured_tool_catalog(Some("002-DiskCase"));
-        assert_eq!(catalog.len(), 37);
+        assert_eq!(catalog.len(), 40);
 
         let mut phase_seen = [false; 5];
         let mut saw_readonly = false;
@@ -1145,7 +1160,7 @@ mod tests {
                 e.title.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
                     && e.description.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
             }),
-            "all 35 catalog tools must expose Chinese title and description"
+            "all catalog tools must expose Chinese title and description"
         );
     }
 

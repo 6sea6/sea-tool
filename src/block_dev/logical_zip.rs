@@ -169,14 +169,77 @@ pub fn scan_logical_zip(
     let mut timeline = Vec::new();
     let mut host_artifacts = Vec::new();
     let mut seen_iocs: HashSet<(usize, String, String, u64)> = HashSet::new();
+    let mut encrypted_count = 0usize;
 
     for idx in 0..archive.len() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("任务已由取证人员取消".to_string());
         }
-        let mut ze = match archive.by_index(idx) {
-            Ok(z) => z,
-            Err(_) => continue,
+        let ze_err = match archive.by_index(idx) {
+            Ok(z) => {
+                drop(z);
+                None
+            }
+            Err(open_err) => Some(open_err.to_string()),
+        };
+        if let Some(open_err) = ze_err {
+            if let Ok(raw_ze) = archive.by_index_raw(idx) {
+                if !raw_ze.is_dir() {
+                    encrypted_count += 1;
+                    let raw_name = raw_ze.name().to_string();
+                    let full_path = normalize_logical_path(&raw_name);
+                    let (parent_dir, disp_name, extension) = split_ext_and_parent(&full_path);
+                    let size = raw_ze.size();
+                    let (mtime_utc, mtime_ms) = zip_datetime_to_utc(raw_ze.last_modified(), tz);
+                    let physical_location =
+                        format!("ZIP#{} @0x{:X} (加密)", idx, raw_ze.data_start());
+                    let file_id = files.len() + 1;
+                    files.push(ForensicFileEntry {
+                        id: file_id,
+                        source_id: source_id.to_string(),
+                        path: full_path.clone(),
+                        parent_dir,
+                        name: disp_name,
+                        extension,
+                        size,
+                        mtime_utc: mtime_utc.clone(),
+                        is_deleted: false,
+                        status_label: "加密 (ZIP)".to_string(),
+                        recoverability_note: format!(
+                            "ZIP 条目受密码保护或压缩方式受限: {open_err}"
+                        ),
+                        physical_location: physical_location.clone(),
+                        header_magic_desc: "加密 ZIP 条目（需口令解密）".to_string(),
+                        sha256: "Pending".to_string(),
+                        fs_kind: "ZIP".to_string(),
+                        first_cluster: Some(idx as u32),
+                        recoverability_state: "Encrypted".to_string(),
+                        integrity_pct: 0,
+                        ..Default::default()
+                    });
+                    if let Some(ms) = mtime_ms {
+                        timeline.push(TimelineEvent {
+                            id: 0,
+                            source_id: source_id.to_string(),
+                            timestamp_utc: mtime_utc,
+                            epoch_millis: ms,
+                            source: TimelineSource::FilesystemMacb,
+                            macb_flags: "M...".to_string(),
+                            file_id: Some(file_id),
+                            partition_index: Some(0),
+                            path_or_subject: full_path,
+                            event_type: "ARCHIVE_ENTRY_MTIME".to_string(),
+                            detail: format!("加密 (ZIP) | size={size} B"),
+                            physical_location,
+                            is_timestomp_suspect: false,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(mut ze) = archive.by_index(idx) else {
+            continue;
         };
         if ze.is_dir() {
             continue;
@@ -410,7 +473,18 @@ pub fn scan_logical_zip(
         a.id = (i + 1) as u64;
     }
 
-    let volume = build_logical_volume("ZIP Logical Archive", archive_size, files.len(), tz);
+    let mut volume = build_logical_volume("ZIP Logical Archive", archive_size, files.len(), tz);
+    if encrypted_count > 0 {
+        let msg = format!(
+            "发现 {encrypted_count} 个加密 ZIP 条目（已保留元数据索引，读取内容需口令解密）"
+        );
+        volume.has_boot_anomaly = true;
+        volume.anomaly_message = msg.clone();
+        volume.struct_params.push(crate::types::KeyValuePair {
+            key: "加密条目诊断".to_string(),
+            value: msg,
+        });
+    }
     Ok(LogicalScanOutput {
         volume,
         files,
@@ -689,15 +763,19 @@ pub fn stream_zip_entry_slice_to_writer(
         .map_err(|e| format!("打开 ZIP 逻辑包失败 ({}): {e}", zip_path.display()))?;
     let mut ze = open_zip_entry_reader(&mut archive, &raw_name)?;
 
+    let target_len = entry.size.saturating_sub(offset).min(length);
+    if ze.size() != entry.size {
+        return Err("ZIP 条目长度与案件索引不一致".into());
+    }
     let mut buf = vec![0u8; 256 * 1024];
     let mut skipped = 0u64;
-    while skipped < offset {
+    while target_len > 0 && skipped < offset {
         let step = ((offset - skipped) as usize).min(buf.len());
         let n = ze
             .read(&mut buf[..step])
             .map_err(|e| format!("读取 ZIP 条目跳过偏移失败: {e}"))?;
         if n == 0 {
-            break;
+            return Err("ZIP 条目读取提前结束".into());
         }
         skipped += n as u64;
     }
@@ -705,13 +783,13 @@ pub fn stream_zip_entry_slice_to_writer(
     let mut sha = sha2::Sha256::new();
     let mut b3 = blake3::Hasher::new();
     let mut written = 0u64;
-    while written < length {
-        let step = ((length - written) as usize).min(buf.len());
+    while written < target_len {
+        let step = ((target_len - written) as usize).min(buf.len());
         let n = ze
             .read(&mut buf[..step])
             .map_err(|e| format!("流式读取 ZIP 条目失败: {e}"))?;
         if n == 0 {
-            break;
+            return Err("ZIP 条目读取提前结束".into());
         }
         writer
             .write_all(&buf[..n])
@@ -719,6 +797,13 @@ pub fn stream_zip_entry_slice_to_writer(
         sha.update(&buf[..n]);
         b3.update(&buf[..n]);
         written += n as u64;
+    }
+    if skipped + written == entry.size {
+        // zip checks the CRC only on the final non-empty read that returns EOF.
+        let n = ze.read(&mut buf[..1]).map_err(|e| format!("ZIP 条目 CRC 校验失败: {e}"))?;
+        if n != 0 {
+            return Err("ZIP 条目超出登记长度".into());
+        }
     }
     writer
         .flush()
@@ -739,8 +824,23 @@ pub fn hash_zip_entry_streaming(
     stream_zip_entry_slice_to_writer(zip_path, entry, 0, u64::MAX, &mut sink)
 }
 
+fn open_logical_dir_entry(root: &Path, entry: &ForensicFileEntry) -> Result<std::fs::File, String> {
+    let path = if let Some(bytes) = entry.extent_blob.strip_prefix(DIR_EXTENT_MAGIC) {
+        std::str::from_utf8(bytes).map_err(|e| format!("目录文件路径编码无效: {e}"))?
+    } else {
+        entry.physical_location.as_str()
+    };
+    let root = fs::canonicalize(root).map_err(|e| format!("定位逻辑检材目录失败: {e}"))?;
+    let file = fs::canonicalize(path).map_err(|e| format!("定位目录文件失败: {e}"))?;
+    if file == root || !file.starts_with(&root) {
+        return Err("目录文件已离开登记的检材根目录".into());
+    }
+    open_readonly(&file)
+}
+
 /// Reads an arbitrary byte window from a `DIR0`-anchored local file strictly read-only.
 pub fn read_logical_dir_window(
+    root: &Path,
     entry: &ForensicFileEntry,
     offset: u64,
     max_len: usize,
@@ -748,12 +848,7 @@ pub fn read_logical_dir_window(
     if max_len == 0 || entry.size == 0 || offset >= entry.size {
         return Ok(Vec::new());
     }
-    let path_str = if entry.extent_blob.starts_with(DIR_EXTENT_MAGIC) {
-        String::from_utf8_lossy(&entry.extent_blob[DIR_EXTENT_MAGIC.len()..]).to_string()
-    } else {
-        entry.physical_location.clone()
-    };
-    let f = open_readonly(Path::new(&path_str))?;
+    let f = open_logical_dir_entry(root, entry)?;
     let want = (entry.size - offset).min(max_len as u64) as usize;
     let mut out = vec![0u8; want];
     let n = crate::block_dev::positioned_read(&f, offset, &mut out)
@@ -764,6 +859,7 @@ pub fn read_logical_dir_window(
 
 /// Streams `[offset, offset + length)` of a `DIR0`-anchored local file directly into `writer`.
 pub fn stream_logical_dir_slice_to_writer(
+    root: &Path,
     entry: &ForensicFileEntry,
     offset: u64,
     length: u64,
@@ -771,12 +867,7 @@ pub fn stream_logical_dir_slice_to_writer(
 ) -> Result<(u64, String, String), String> {
     use sha2::Digest;
 
-    let path_str = if entry.extent_blob.starts_with(DIR_EXTENT_MAGIC) {
-        String::from_utf8_lossy(&entry.extent_blob[DIR_EXTENT_MAGIC.len()..]).to_string()
-    } else {
-        entry.physical_location.clone()
-    };
-    let f = open_readonly(Path::new(&path_str))?;
+    let f = open_logical_dir_entry(root, entry)?;
     let mut sha = sha2::Sha256::new();
     let mut b3 = blake3::Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -787,7 +878,7 @@ pub fn stream_logical_dir_slice_to_writer(
         let n = crate::block_dev::positioned_read(&f, offset + written, &mut buf[..step])
             .map_err(|e| format!("流式读取逻辑目录文件失败: {e}"))?;
         if n == 0 {
-            break;
+            return Err(format!("逻辑目录文件读取提前结束：应有 {avail_total} 字节，实际 {written} 字节"));
         }
         writer
             .write_all(&buf[..n])
@@ -804,4 +895,92 @@ pub fn stream_logical_dir_slice_to_writer(
         hex::encode(sha.finalize()),
         b3.finalize().to_hex().to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// Builds a minimal valid ZIP containing one ZipCrypto-encrypted entry (`flag bit 0 = 1`)
+    /// so `archive.by_index` returns an error while `archive.by_index_raw` succeeds.
+    fn build_minimal_encrypted_zip(filename: &str, ciphertext: &[u8]) -> Vec<u8> {
+        let name = filename.as_bytes();
+        let mut out = Vec::new();
+        // Local file header (30 bytes + name)
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0001u16.to_le_bytes()); // bit 0 = encrypted
+        out.extend_from_slice(&0u16.to_le_bytes()); // store
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes()); // comp size
+        out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes()); // uncomp size
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name);
+        out.extend_from_slice(ciphertext);
+
+        let cd_offset = out.len() as u32;
+        // Central directory header (46 bytes + name)
+        out.extend_from_slice(b"PK\x01\x02");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0001u16.to_le_bytes()); // bit 0 = encrypted
+        out.extend_from_slice(&0u16.to_le_bytes()); // store
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(ciphertext.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name);
+        let cd_size = (out.len() as u32) - cd_offset;
+
+        // End of central directory
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn encrypted_zip_indexes_entries_as_encrypted_with_volume_anomaly() {
+        let tmp = TempDir::new().unwrap();
+        let zip_path = tmp.path().join("locked.zip");
+        let bytes = build_minimal_encrypted_zip("secret/flag.txt", b"123456789012CIPHERTEXT");
+        fs::write(&zip_path, &bytes).unwrap();
+
+        let out = scan_logical_zip(
+            &zip_path,
+            "src-zip",
+            &TimezoneConfig::default(),
+            IngestTier::L1FastStructure,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.files.len(), 1, "{:?}", out.files);
+        assert_eq!(out.files[0].name, "flag.txt");
+        assert_eq!(out.files[0].recoverability_state, "Encrypted");
+        assert!(out.volume.has_boot_anomaly);
+        assert!(out.volume.anomaly_message.contains("加密 ZIP"), "{}", out.volume.anomaly_message);
+        assert!(out
+            .volume
+            .struct_params
+            .iter()
+            .any(|p| p.key == "加密条目诊断" && p.value.contains("1 个加密 ZIP 条目")));
+    }
 }

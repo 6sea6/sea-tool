@@ -812,13 +812,11 @@ enum DetailWorkerCmd {
     LoadDetail {
         gen: u64,
         file_id: usize,
-        dev: Option<Arc<dyn VirtualBlockDevice>>,
         encoding: TextEncoding,
     },
     LoadWindow {
         gen: u64,
         entry: ForensicFileEntry,
-        dev: Option<Arc<dyn VirtualBlockDevice>>,
         offset: u64,
         encoding: TextEncoding,
     },
@@ -1898,7 +1896,6 @@ impl CaseQueryRuntime {
                         DetailWorkerCmd::LoadDetail {
                             gen,
                             file_id,
-                            dev,
                             encoding,
                         } => {
                             if dgen.load(Ordering::SeqCst) != gen {
@@ -1919,20 +1916,9 @@ impl CaseQueryRuntime {
                                 (Arc::clone(&st.device_pool), st.active_case.clone())
                             };
                             let source_opt = entry.as_ref().and_then(|e| {
-                                case_meta_opt.as_ref().and_then(|m| {
-                                    if e.source_id.trim().is_empty() {
-                                        m.active_source().cloned()
-                                    } else {
-                                        m.find_source(&e.source_id)
-                                            .or_else(|| m.active_source())
-                                            .cloned()
-                                    }
-                                })
+                                case_meta_opt.as_ref()?.entry_source(&e.source_id).cloned()
                             });
-                            let resolved_dev = source_opt
-                                .as_ref()
-                                .and_then(|s| pool.get_or_open(&cdir, s).ok())
-                                .or_else(|| dev.clone());
+                            let resolved_dev = source_opt.as_ref().and_then(|s| pool.get_or_open(&cdir, s).ok());
                             if let (Some(e), Some(d)) = (entry.as_mut(), resolved_dev.as_ref()) {
                                 if e.sha256 == "Pending" || e.header_hex_16.is_empty() || e.md5.is_none() {
                                     inspect_entry_on_demand(d.as_ref(), e);
@@ -1967,7 +1953,7 @@ impl CaseQueryRuntime {
                             let cdir_ui = cdir.clone();
                             let st_ui = Arc::clone(&st_rc);
                             let gen_check = Arc::clone(&dgen);
-                            let dev_ui = resolved_dev.or(dev);
+                            let dev_ui = resolved_dev;
                             let _ = weak_ui.upgrade_in_event_loop(move |ui| {
                                 if gen_check.load(Ordering::SeqCst) != gen
                                     || !showing_case(&ui, &cdir_ui)
@@ -1980,7 +1966,6 @@ impl CaseQueryRuntime {
                         DetailWorkerCmd::LoadWindow {
                             gen,
                             entry,
-                            dev,
                             offset,
                             encoding,
                         } => {
@@ -1991,21 +1976,13 @@ impl CaseQueryRuntime {
                                 let st = st_rc.lock().unwrap();
                                 (Arc::clone(&st.device_pool), st.active_case.clone())
                             };
-                            let source_opt = case_meta_opt.as_ref().and_then(|m| {
-                                if entry.source_id.trim().is_empty() {
-                                    m.active_source().cloned()
-                                } else {
-                                    m.find_source(&entry.source_id)
-                                        .or_else(|| m.active_source())
-                                        .cloned()
-                                }
-                            });
+                            let source_opt = case_meta_opt.as_ref().and_then(|m| m.entry_source(&entry.source_id));
                             let payload = compute_window_preview_off_thread(
                                 &cdir,
                                 &entry,
                                 Some(pool.as_ref()),
-                                source_opt.as_ref(),
-                                dev.as_ref(),
+                                source_opt,
+                                None,
                                 offset,
                                 encoding,
                             );
@@ -2127,14 +2104,12 @@ impl CaseQueryRuntime {
     pub fn request_file_detail(
         &self,
         file_id: usize,
-        dev: Option<Arc<dyn VirtualBlockDevice>>,
         encoding: TextEncoding,
     ) {
         let gen = self.detail_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.detail_tx.send(DetailWorkerCmd::LoadDetail {
             gen,
             file_id,
-            dev,
             encoding,
         });
     }
@@ -2142,7 +2117,6 @@ impl CaseQueryRuntime {
     pub fn request_file_window(
         &self,
         entry: ForensicFileEntry,
-        dev: Option<Arc<dyn VirtualBlockDevice>>,
         offset: u64,
         encoding: TextEncoding,
     ) {
@@ -2150,7 +2124,6 @@ impl CaseQueryRuntime {
         let _ = self.detail_tx.send(DetailWorkerCmd::LoadWindow {
             gen,
             entry,
-            dev,
             offset,
             encoding,
         });
