@@ -69,11 +69,12 @@ smoke: release
 	./dist/SeaTool --smoke-check
 
 package: test release
-	rm -f $(ZIP_NAME)
-	python3 -c "import os, zipfile; root='.'; z=zipfile.ZipFile('$(ZIP_NAME)', 'w', zipfile.ZIP_DEFLATED); \
-		[z.write(f, f'SeaTool/{f}') for f in ['Cargo.toml','Cargo.lock','build.rs','Makefile','README.md','.gitignore'] if os.path.isfile(f)]; \
-		[z.write(os.path.join(r,fn), 'SeaTool/' + os.path.relpath(os.path.join(r,fn), root).replace(os.sep, '/')) for d in ['src','ui','tests','scripts'] for r,_,fs in os.walk(d) for fn in sorted(fs)]; \
-		z.close()"
+	python3 -c "import subprocess, zipfile, os, hashlib; \
+		files = os.fsdecode(subprocess.check_output(['git','ls-files','-z','--','Cargo.toml','Cargo.lock','build.rs','Makefile','src','ui','scripts','tests/*.rs','tests/mcp_multi_source_evaluation.xml'])).split('\0')[:-1]; \
+		z = zipfile.ZipFile('$(ZIP_NAME).tmp', 'w', zipfile.ZIP_DEFLATED, compresslevel=9); \
+		[z.write(f, 'SeaTool/' + f) for f in files]; z.close(); \
+		z = zipfile.ZipFile('$(ZIP_NAME).tmp'); assert len(z.infolist()) == len(files) and all(hashlib.sha256(z.read('SeaTool/' + f)).digest() == hashlib.sha256(open(f,'rb').read()).digest() for f in files); \
+		z.close(); os.replace('$(ZIP_NAME).tmp', '$(ZIP_NAME)')"
 
 clean:
 	cargo clean

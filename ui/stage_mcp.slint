@@ -389,6 +389,7 @@ export component StageMcp inherits Rectangle {
     in property <string> phase4-caption: "";
     in property <string> direction-headline: "等待 AI 客户端连接或工具调用...";
     in property <string> trajectory-text: "尚未形成分析轨迹";
+    in property <bool> case-open;
     in property <string> active-case-hint: "";
     in property <bool> has-live-progress: false;
     in property <float> live-progress-ratio: 0.0;
@@ -654,6 +655,7 @@ export component StageMcp inherits Rectangle {
 
         // Zone 2: AI 实时执行方向仪表盘（Live Direction Compass — 空闲时折叠为 36px 状态条）
         Rectangle {
+            vertical-stretch: 0;
             background: #FFFFFF;
             border-radius: 6px;
             border-width: 1px;
@@ -1053,7 +1055,7 @@ export component StageMcp inherits Rectangle {
                     if root.left-main-tab == 0 && root.trace-rows.length == 0 : Rectangle {
                         vertical-stretch: 1;
                         Text {
-                            text: root.mcp-running ? "暂无调用记录" : "MCP 未启动";
+                            text: !root.case-open ? "请先在「01 案件」选择或创建案件" : root.mcp-running ? "暂无调用记录" : "MCP 未启动";
                             font-size: 12.5px;
                             color: #64748B;
                             horizontal-alignment: center;
@@ -1847,7 +1849,7 @@ export component StageMcp inherits Rectangle {
                                     height: 24px;
                                     font-size: 11px;
                                     text: root.manual-tool-running ? "执行中..." : "▶ 执行单测";
-                                    enabled: !root.manual-tool-running;
+                                    enabled: root.case-open && !root.manual-tool-running;
                                     clicked => { root.run-manual-tool-clicked(root.manual-tool-args-json); }
                                 }
                             }

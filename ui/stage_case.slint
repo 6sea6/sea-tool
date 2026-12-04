@@ -73,6 +73,7 @@ export component StageCase inherits Rectangle {
     // 多检材证据池与队列调度属性
     in property <[SourceRowItem]> source-rows: [];
     in-out property <string> selected-source-id: "";
+    in property <string> ingest-elapsed;
     in property <bool> ingest-queue-running: false;
     in property <bool> ingest-queue-paused: false;
     in property <float> ingest-queue-progress: 0.0;
@@ -150,8 +151,7 @@ export component StageCase inherits Rectangle {
                             }
 
                             VerticalLayout {
-                                vertical-stretch: 1;
-                                alignment: space-between;
+                                vertical-stretch: 0;
                                 spacing: 14px;
 
                                 VerticalLayout {
@@ -463,6 +463,7 @@ export component StageCase inherits Rectangle {
         spacing: 16px;
 
         Rectangle {
+            vertical-stretch: 0;
             height: 46px;
             background: #FFFFFF;
             border-radius: 6px;
@@ -604,6 +605,14 @@ export component StageCase inherits Rectangle {
                                         }
                                     }
 
+                                    if root.ingest-elapsed != "" : Text {
+                                        vertical-stretch: 0;
+                                        text: root.ingest-elapsed;
+                                        horizontal-alignment: center;
+                                        font-family: "Consolas";
+                                        font-size: 13px;
+                                        color: #0F766E;
+                                    }
                                     if root.is-busy : VerticalLayout {
                                         spacing: 8px;
                                         padding-top: 10px;
@@ -667,16 +676,19 @@ export component StageCase inherits Rectangle {
 
         // 上半全宽卡片：当前案件工作区
         Rectangle {
+            vertical-stretch: 0;
             background: #FFFFFF;
             border-radius: 8px;
             border-width: 1px;
             border-color: #E2E8F0;
 
             VerticalLayout {
+                vertical-stretch: 0;
                 padding: 20px;
                 spacing: 12px;
 
                 HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 12px;
                     Text {
                         horizontal-stretch: 1;
@@ -696,30 +708,37 @@ export component StageCase inherits Rectangle {
                 Rectangle { height: 1px; background: #E2E8F0; }
 
                 HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 28px;
                     VerticalLayout {
+                        vertical-stretch: 0;
                         horizontal-stretch: 1;
                         spacing: 10px;
                         HorizontalLayout {
+                            vertical-stretch: 0;
                             spacing: 10px;
                             Text { width: 84px; text: "案件编号"; font-size: 13px; color: #64748B; }
                             Text { horizontal-stretch: 1; text: root.active-case-name; font-family: "Consolas"; font-size: 12.5px; font-weight: 600; color: #0F172A; overflow: elide; }
                         }
                         HorizontalLayout {
+                            vertical-stretch: 0;
                             spacing: 10px;
                             Text { width: 84px; text: "取证对象"; font-size: 13px; color: #64748B; }
                             Text { horizontal-stretch: 1; text: root.active-target-object; font-size: 13px; color: #0F172A; overflow: elide; }
                         }
                     }
                     VerticalLayout {
+                        vertical-stretch: 0;
                         horizontal-stretch: 1.4;
                         spacing: 10px;
                         HorizontalLayout {
+                            vertical-stretch: 0;
                             spacing: 10px;
                             Text { width: 84px; text: "取证人员"; font-size: 13px; color: #64748B; }
                             Text { horizontal-stretch: 1; text: root.active-actor + "  (" + root.active-created-at + ")"; font-family: "Consolas"; font-size: 12px; color: #0F172A; overflow: elide; }
                         }
                         HorizontalLayout {
+                            vertical-stretch: 0;
                             spacing: 10px;
                             Text { width: 84px; text: "隔离目录"; font-size: 13px; color: #64748B; }
                             Text { horizontal-stretch: 1; text: root.active-case-dir; font-size: 12px; font-family: "Consolas"; color: #334155; overflow: elide; }
@@ -742,6 +761,7 @@ export component StageCase inherits Rectangle {
                 spacing: 14px;
 
                 HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 10px;
                     Text {
                         horizontal-stretch: 1;
@@ -776,6 +796,7 @@ export component StageCase inherits Rectangle {
                 Rectangle { height: 1px; background: #E2E8F0; }
 
                 if root.pending-replace-evidence-path != "" : Rectangle {
+                    vertical-stretch: 0;
                     background: #FFFBEB;
                     border-radius: 6px;
                     border-width: 1px;
@@ -807,31 +828,37 @@ export component StageCase inherits Rectangle {
                 }
 
                 VerticalLayout {
+                    vertical-stretch: 0;
                     spacing: 10px;
                     HorizontalLayout {
+                        vertical-stretch: 0;
                         spacing: 12px;
                         Text { width: 112px; text: "源文件路径"; font-size: 13px; color: #64748B; vertical-alignment: center; }
                         Text { horizontal-stretch: 1; text: root.source-path; font-size: 12.5px; font-family: "Consolas"; color: #0F172A; overflow: elide; vertical-alignment: center; }
                         CopyMicroButton { payload: root.source-path; label: "复制"; }
                     }
                     HorizontalLayout {
+                        vertical-stretch: 0;
                         spacing: 12px;
                         Text { width: 112px; text: "容器与规模"; font-size: 13px; color: #64748B; }
                         Text { horizontal-stretch: 1; text: root.source-format-size; font-size: 13px; color: #0F172A; overflow: elide; }
                     }
                     HorizontalLayout {
+                        vertical-stretch: 0;
                         spacing: 12px;
                         Text { width: 112px; text: "初算 SHA-256"; font-size: 13px; color: #64748B; vertical-alignment: center; }
                         Text { horizontal-stretch: 1; text: root.source-sha256; font-size: 12.5px; font-family: "Consolas"; color: #0F172A; overflow: elide; vertical-alignment: center; }
                         CopyMicroButton { payload: root.source-sha256; label: "复制"; }
                     }
                     HorizontalLayout {
+                        vertical-stretch: 0;
                         spacing: 12px;
                         Text { width: 112px; text: "初算 MD5"; font-size: 13px; color: #64748B; vertical-alignment: center; }
                         Text { horizontal-stretch: 1; text: root.source-md5; font-size: 12.5px; font-family: "Consolas"; color: #334155; overflow: elide; vertical-alignment: center; }
                         CopyMicroButton { payload: root.source-md5; label: "复制"; }
                     }
                     HorizontalLayout {
+                        vertical-stretch: 0;
                         spacing: 12px;
                         Text {
                             width: 112px;
@@ -861,6 +888,7 @@ export component StageCase inherits Rectangle {
                 }
 
                 if root.is-busy : VerticalLayout {
+                    vertical-stretch: 0;
                     spacing: 6px;
                     padding-top: 6px;
                     LightProgressBar {
@@ -887,6 +915,7 @@ export component StageCase inherits Rectangle {
                 }
 
                 if root.verify-status-text != "" : Rectangle {
+                    vertical-stretch: 0;
                     background: root.verify-state == 1 ? #DFF5F2 : #FEF2F2;
                     border-width: 1px;
                     border-color: root.verify-state == 1 ? #99F6E4 : #FECACA;
@@ -910,78 +939,101 @@ export component StageCase inherits Rectangle {
                     vertical-stretch: 1;
                     spacing: 8px;
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: "多检材证据池 (" + root.source-rows.length + ")";
-                            font-size: 14px;
-                            font-weight: 700;
-                            color: #0F172A;
-                            vertical-alignment: center;
-                        }
-                        PrimaryButton {
+                    pool-tools := Rectangle {
+                        property <bool> stacked: self.width < 1090px;
+                        height: self.stacked ? 60px : 28px;
+                        HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
                             height: 28px;
-                            font-size: 12px;
-                            text: "+ 添加单检材";
-                            enabled: !root.is-busy;
-                            clicked => { root.add-single-source-clicked(); }
+                            width: self.preferred-width;
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 0;
+                                text: "多检材证据池 (" + root.source-rows.length + ")";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: #0F172A;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.ingest-elapsed;
+                                font-family: "Consolas";
+                                font-size: 13px;
+                                color: #0F766E;
+                                vertical-alignment: center;
+                            }
                         }
-                        SecondaryButton {
+                        HorizontalLayout {
                             height: 28px;
-                            font-size: 12px;
-                            text: "导入目录";
-                            enabled: !root.is-busy;
-                            clicked => { root.import-folder-sources-clicked(); }
-                        }
-                        ToggleButton {
-                            height: 28px;
-                            label: "组建阵列";
-                            active: root.show-composite-panel;
-                            clicked => { root.show-composite-panel = !root.show-composite-panel; }
-                        }
-                        SecondaryButton {
-                            height: 28px;
-                            font-size: 12px;
-                            text: "批量入库";
-                            enabled: !root.is-busy && root.source-rows.length > 0;
-                            clicked => { root.start-batch-ingest-clicked(); }
-                        }
-                        if root.ingest-queue-running : SecondaryButton {
-                            height: 28px;
-                            font-size: 12px;
-                            text: root.ingest-queue-paused ? "继续队列" : "暂停队列";
-                            clicked => { root.toggle-pause-ingest-clicked(); }
-                        }
-                        if root.ingest-queue-running : SecondaryButton {
-                            height: 28px;
-                            font-size: 12px;
-                            text: "取消队列";
-                            clicked => { root.cancel-ingest-clicked(); }
-                        }
-                        LightComboBox {
-                            width: 112px;
-                            height: 28px;
-                            model: root.source-tz-options;
-                            current-index <=> root.source-tz-select-index;
-                        }
-                        SecondaryButton {
-                            height: 28px;
-                            font-size: 12px;
-                            text: "校准时区";
-                            enabled: root.selected-source-id != "" && !root.is-busy;
-                            clicked => { root.calibrate-source-tz-clicked(root.selected-source-id, root.source-tz-select-index); }
-                        }
-                        SecondaryButton {
-                            height: 28px;
-                            font-size: 12px;
-                            text: "移除选中";
-                            enabled: root.selected-source-id != "" && !root.is-busy;
-                            clicked => { root.remove-source-clicked(root.selected-source-id); }
+                            width: self.preferred-width;
+                            x: pool-tools.stacked ? 0px : parent.width - self.width;
+                            y: pool-tools.stacked ? 32px : 0px;
+                            spacing: 6px;
+                            PrimaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "+ 添加单检材";
+                                enabled: !root.is-busy;
+                                clicked => { root.add-single-source-clicked(); }
+                            }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "导入目录";
+                                enabled: !root.is-busy;
+                                clicked => { root.import-folder-sources-clicked(); }
+                            }
+                            ToggleButton {
+                                height: 28px;
+                                label: "组建阵列";
+                                active: root.show-composite-panel;
+                                clicked => { root.show-composite-panel = !root.show-composite-panel; }
+                            }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "批量入库";
+                                enabled: !root.is-busy && root.source-rows.length > 0;
+                                clicked => { root.start-batch-ingest-clicked(); }
+                            }
+                            if root.ingest-queue-running : SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: root.ingest-queue-paused ? "继续队列" : "暂停队列";
+                                clicked => { root.toggle-pause-ingest-clicked(); }
+                            }
+                            if root.ingest-queue-running : SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "取消队列";
+                                clicked => { root.cancel-ingest-clicked(); }
+                            }
+                            LightComboBox {
+                                width: 112px;
+                                height: 28px;
+                                model: root.source-tz-options;
+                                current-index <=> root.source-tz-select-index;
+                            }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "校准时区";
+                                enabled: root.selected-source-id != "" && !root.is-busy;
+                                clicked => { root.calibrate-source-tz-clicked(root.selected-source-id, root.source-tz-select-index); }
+                            }
+                            SecondaryButton {
+                                height: 28px;
+                                font-size: 12px;
+                                text: "移除选中";
+                                enabled: root.selected-source-id != "" && !root.is-busy;
+                                clicked => { root.remove-source-clicked(root.selected-source-id); }
+                            }
                         }
                     }
 
                     if root.show-composite-panel : Rectangle {
+                        vertical-stretch: 0;
                         background: #F8FAFC;
                         border-radius: 6px;
                         border-width: 1px;
@@ -1033,6 +1085,7 @@ export component StageCase inherits Rectangle {
                     }
 
                     if root.ingest-queue-running : VerticalLayout {
+                        vertical-stretch: 0;
                         spacing: 4px;
                         LightProgressBar {
                             progress: root.ingest-queue-progress;
@@ -1135,7 +1188,8 @@ export component StageCase inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     Text {
-                                        width: 116px;
+                                        width: 182px;
+                                        overflow: elide;
                                         text: src.file-count + " 文件 / " + src.ioc-count + " IOC";
                                         font-family: "Consolas";
                                         font-size: 11px;

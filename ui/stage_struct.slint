@@ -222,6 +222,7 @@ export component StageStruct inherits Rectangle {
 
                 // 仅在检出引导损坏/空卷异常时渲染浅红告警横条与引导扇区切换器
                 if root.has-boot-anomaly : Rectangle {
+                    vertical-stretch: 0;
                     background: #FEF2F2;
                     border-width: 1px;
                     border-color: #FECACA;
@@ -270,6 +271,7 @@ export component StageStruct inherits Rectangle {
 
                 // 健康多分区或存在多候选引导扇区时的浅色切换条
                 if !root.has-boot-anomaly && (root.dbr-options.length > 1 || root.partitions.length > 1) : Rectangle {
+                    vertical-stretch: 0;
                     background: #FFFFFF;
                     border-width: 1px;
                     border-color: #E2E8F0;
@@ -390,6 +392,7 @@ export component StageStruct inherits Rectangle {
 
                 // 单分区紧凑摘要条 + 直接定位工作台
                 if root.partitions.length == 1 : Rectangle {
+                    vertical-stretch: 0;
                     background: #FFFFFF;
                     border-radius: 8px;
                     border-width: 1px;
@@ -547,6 +550,7 @@ export component StageStruct inherits Rectangle {
 
             // 顶部扇区导航与快捷锚点条
             Rectangle {
+                vertical-stretch: 0;
                 background: #FFFFFF;
                 border-radius: 6px;
                 border-width: 1px;

@@ -38,6 +38,14 @@ $BuildSlot = if ([string]::IsNullOrWhiteSpace($rawSlot)) {
     if ([string]::IsNullOrEmpty($sanitized)) { 'default' } else { $sanitized }
 }
 
+if ($Action -eq 'package' -and $PSVersionTable.PSVersion.Major -lt 7) {
+    $modernHost = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($modernHost) {
+        & $modernHost.Source -NoProfile -File $PSCommandPath @rawCli
+        exit $LASTEXITCODE
+    }
+}
+
 if ($Action -eq 'clean') {
     if ($BuildSlot -ne '') {
         $slotDir = Join-Path $BuildDir ("slot-$BuildSlot")
@@ -141,6 +149,7 @@ function New-VerifiedZip {
 
         $zip = [System.IO.Compression.ZipFile]::OpenRead($tempZip)
         try {
+            if ($zip.Entries.Count -ne $RelativePaths.Count) { throw "Unexpected archive entry count" }
             $sha = [Security.Cryptography.SHA256]::Create()
             try {
                 foreach ($rel in $RelativePaths) {
@@ -167,11 +176,8 @@ function New-VerifiedZip {
 }
 
 function Publish-Archives {
-    $sourcePaths = @('Cargo.toml', 'Cargo.lock', 'build.rs', 'Makefile', 'README.md', '.gitignore')
-    foreach ($dir in @('src', 'ui', 'tests', 'scripts')) {
-        $files = Get-ChildItem -LiteralPath (Join-Path $ProjectRoot $dir) -Recurse -File | Sort-Object FullName
-        $sourcePaths += @($files | ForEach-Object { $_.FullName.Substring($ProjectRoot.Length + 1) })
-    }
+    $sourcePaths = @(& git -C $ProjectRoot -c core.quotepath=false ls-files -- Cargo.toml Cargo.lock build.rs Makefile src ui scripts 'tests/*.rs' tests/mcp_multi_source_evaluation.xml)
+    if ($LASTEXITCODE -ne 0 -or $sourcePaths.Count -eq 0) { throw 'Cannot enumerate tracked source files.' }
     New-VerifiedZip -RootDir $ProjectRoot -RelativePaths $sourcePaths -DestZip $ZipPath -Prefix 'SeaTool/'
     # dist is also a live workspace. Only publish the two release executables.
     New-VerifiedZip -RootDir $DistDir -RelativePaths @('SeaTool.exe', 'seatool-mcp.exe') -DestZip (Join-Path $DistDir 'SeaTool-Windows-x64.zip')
@@ -411,8 +417,7 @@ Invoke-WithBuildEnv {
         'smoke' {
             & cargo build --release --bin SeaTool --bin seatool-mcp @ExtraArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $published = Publish-DistBinaries -TargetDir $TargetDir
-            $smokeProc = Start-Process -FilePath $published[0] -ArgumentList '--smoke-check' -Wait -PassThru
+            $smokeProc = Start-Process -WindowStyle Hidden -FilePath (Join-Path $TargetDir 'release\SeaTool.exe') -ArgumentList '--smoke-check' -Wait -PassThru
             if ($smokeProc.ExitCode -ne 0) { exit $smokeProc.ExitCode }
             Write-Host 'Smoke check passed.'
         }

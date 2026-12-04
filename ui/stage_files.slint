@@ -532,6 +532,7 @@ export component StageFiles inherits Rectangle {
 
             // 顶部两行紧凑筛选工具栏（窄屏下无溢出裁剪）
             Rectangle {
+                vertical-stretch: 0;
                 background: #FFFFFF;
                 border-radius: 6px;
                 border-width: 1px;
@@ -2659,6 +2660,7 @@ export component StageFiles inherits Rectangle {
 
                                     // 抽屉头部：类型徽章 + 节点 ID + 状态 + 收起按钮
                                     Rectangle {
+                                        vertical-stretch: 0;
                                         background: #F8FAFC;
                                         VerticalLayout {
                                             padding: 10px;

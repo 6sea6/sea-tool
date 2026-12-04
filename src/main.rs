@@ -24,9 +24,8 @@ use sea_tool::fs_scanner::{
     export_source_entry_copy, publish_export_copy, stage_readonly_preview_copy, validate_safe_open_entry,
 };
 use sea_tool::hasher::verify_case_source_cancellable;
-use sea_tool::mcp::handlers::McpServer;
 use sea_tool::mcp::history::{
-    find_most_recent_mcp_case, load_case_mcp_tracker, McpCaseRecorder, MCP_TRACES_FILENAME,
+    load_case_mcp_tracker, McpCaseRecorder, MCP_TRACES_FILENAME,
 };
 use sea_tool::mcp::http_transport::generate_random_bearer_token;
 use sea_tool::mcp::runtime::{
@@ -34,7 +33,7 @@ use sea_tool::mcp::runtime::{
     build_tool_catalog_summary, resolve_bridge_binary_path, run_loopback_self_check,
     EmbeddedMcpManager, McpToolCatalogEntry,
 };
-use sea_tool::mcp::security::{mask_raw_preview_bytes, resolve_case_dir, RedactionPolicy};
+use sea_tool::mcp::security::{mask_raw_preview_bytes, RedactionPolicy};
 use sea_tool::mcp::telemetry::{
     collect_fold_paths_at_depth, current_hms_utc, format_hex_compare_rows, format_size_human,
     render_foldable_json_lines, ForensicPhase, McpActivityEvent, McpActivityObserver,
@@ -110,6 +109,52 @@ use ui_support::hex_rows::build_structured_hex_rows;
 use ui_support::nav_history::{NavHistory, NavSnapshot};
 use ui_support::win_platform::{win_clipboard, win_shell_open};
 
+#[derive(Default)]
+struct ImportClock {
+    elapsed: Duration,
+    since: Option<Instant>,
+    single: bool,
+    queue: bool,
+    paused: bool,
+    failed: bool,
+    started: bool,
+    queue_errors_at_start: usize,
+}
+
+impl ImportClock {
+    fn update(&mut self, now: Instant, change: impl FnOnce(&mut Self)) {
+        if let Some(since) = self.since.take() {
+            self.elapsed += now.duration_since(since);
+        }
+        change(self);
+        if self.single || (self.queue && !self.paused) { self.since = Some(now); }
+    }
+
+    fn start(&mut self, now: Instant, queue: bool) {
+        if !self.single && !self.queue { *self = Self::default(); }
+        self.update(now, |c| {
+            c.started = true;
+            if queue { c.queue = true; } else { c.single = true; }
+        });
+    }
+
+    fn finish(&mut self, now: Instant, queue: bool, failed: bool) {
+        self.update(now, |c| {
+            c.failed |= failed;
+            if queue { c.queue = false; c.paused = false; } else { c.single = false; }
+        });
+    }
+
+    fn label(&self, now: Instant) -> String {
+        if !self.started { return String::new(); }
+        let t = (self.elapsed + self.since.map(|s| now.duration_since(s)).unwrap_or_default()).as_secs();
+        let status = if self.since.is_some() { "导入中" } else if self.queue { "已暂停" }
+            else if self.failed { "已中止" } else { "导入完成" };
+        if t >= 3600 { format!("{status} {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) }
+        else { format!("{status} {:02}:{:02}", t / 60, t % 60) }
+    }
+}
+
 pub(crate) struct AppState {
     config_path: PathBuf,
     config: AppConfig,
@@ -120,6 +165,7 @@ pub(crate) struct AppState {
     active_volume: Option<VolumeAnalysis>,
     active_device: Option<Arc<dyn VirtualBlockDevice>>,
     pub(crate) device_pool: Arc<DevicePool>,
+    import_clock: ImportClock,
     ingest_queue: Option<IngestQueueManager>,
     ingest_event_rx: Option<std::sync::mpsc::Receiver<IngestQueueEvent>>,
     scope_choices: Vec<(Option<String>, Option<String>)>,
@@ -1566,6 +1612,15 @@ fn ensure_case_ingest_queue(state: &mut AppState, case_dir: &Path) {
     state.ingest_event_rx = Some(rx);
 }
 
+fn start_queue_clock(st: &mut AppState, now: Instant) {
+    if !st.import_clock.queue {
+        let snapshot = st.ingest_queue.as_ref().map(|q| q.snapshot()).unwrap_or_default();
+        st.import_clock.start(now, true);
+        st.import_clock.queue_errors_at_start = snapshot.failed_count + snapshot.cancelled_count;
+        st.import_clock.update(now, |c| c.paused = snapshot.paused);
+    }
+}
+
 /// Registers one or more user-selected evidence files into the active case pool and enqueues them.
 fn register_and_enqueue_picked_files(
     win: &MainWindow,
@@ -1583,6 +1638,7 @@ fn register_and_enqueue_picked_files(
         return;
     };
 
+    start_queue_clock(&mut st, Instant::now());
     let mut added_ids: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut isolation_err: Option<String> = None;
@@ -1606,7 +1662,9 @@ fn register_and_enqueue_picked_files(
         win.set_isolation_error(SharedString::from(&iso));
     }
 
+    if !errors.is_empty() { st.import_clock.failed = true; }
     if added_ids.is_empty() {
+        if !win.get_ingest_queue_running() { st.import_clock.finish(Instant::now(), true, true); }
         let msg = errors
             .into_iter()
             .next()
@@ -1640,7 +1698,7 @@ fn register_and_enqueue_picked_files(
         format!("批量入库排队中：共 {} 个检材", added_ids.len())
     };
     win.set_ingest_queue_running(true);
-    win.set_ingest_queue_paused(false);
+    win.set_ingest_queue_paused(st.import_clock.paused);
     win.set_ingest_queue_status(SharedString::from(&status_msg));
     win.set_case_state(2);
     sync_multi_source_ui(win, &mut st);
@@ -2310,6 +2368,7 @@ fn apply_loaded_case_ui(
         sync_nav_chrome_ui(win, state);
         win.set_pending_replace_evidence_path(SharedString::from(""));
         win.set_active_case_name(SharedString::from(""));
+        win.set_active_case_id("".into());
         win.set_active_case_dir(SharedString::from(""));
         win.set_source_filename(SharedString::from(""));
         win.set_source_path(SharedString::from(""));
@@ -2460,6 +2519,7 @@ fn run_load_evidence_async(
         let Some(case_dir_str) = st.active_case.as_ref().map(|m| m.case_dir.clone()) else {
             return;
         };
+        st.import_clock.start(Instant::now(), false);
         let flag = begin_cancellable_busy(win, &mut st, "正在装载并解析镜像...");
         (case_dir_str, flag)
     };
@@ -2537,6 +2597,7 @@ fn run_load_evidence_async(
             if !showing_case(&w, &case_dir) {
                 return;
             }
+            state_handle.lock().unwrap().import_clock.finish(Instant::now(), false, result.is_err());
             match result {
                 Ok((volume, _files)) => {
                     let has_anomaly = volume.has_boot_anomaly;
@@ -2714,6 +2775,8 @@ fn open_case_from_dir(
         .active_source()
         .or(meta.source_image.as_ref())
         .and_then(|s| st.device_pool.get_or_open(case_dir, s).ok());
+    st.import_clock = Default::default();
+    win.set_ingest_elapsed("".into());
     st.ingest_queue = None;
     st.ingest_event_rx = None;
     st.active_scope_source_id = None;
@@ -2753,39 +2816,7 @@ fn open_case_from_dir(
     }
     mcp_ctx.manager.set_active_case_id(Some(meta.case_id.clone()));
     mcp_ctx.recorder.set_fallback_case_dir(Some(case_dir.to_path_buf()));
-    let (same_loaded, prev_mtime) = {
-        let lm = mcp_ctx.loaded_meta.lock().unwrap();
-        let same = lm
-            .loaded_case_dir
-            .as_deref()
-            .map(|d| same_case_path(d, case_dir))
-            .unwrap_or(false);
-        (same, lm.loaded_file_mtime)
-    };
-    let disk_mtime = read_mcp_traces_mtime(case_dir);
-    if !same_loaded || disk_mtime != prev_mtime {
-        if let Some(res) = load_and_apply_case_mcp(case_dir, Some(&meta.case_id), mcp_ctx) {
-            if !same_loaded {
-                MCP_INSPECTOR_UI_STATE.with(|cell| {
-                    cell.borrow_mut().pinned_preview_record = None;
-                });
-                win.set_mcp_selected_call_id(-1);
-                win.set_mcp_inspector_mode(0);
-            }
-            sync_mcp_telemetry_ui(win, &res.snapshot);
-            {
-                let st_sync = state_rc.lock().unwrap();
-                sync_mcp_findings_and_assets_ui(win, &st_sync, &res.snapshot.active_case_hint);
-            }
-            if res.has_activity {
-                persist_last_mcp_case_dir(state_rc, case_dir);
-            }
-        }
-    } else if disk_mtime.is_some()
-        || !mcp_ctx.tracker.lock().unwrap().records.is_empty()
-    {
-        persist_last_mcp_case_dir(state_rc, case_dir);
-    }
+    bind_mcp_view(win, state_rc, mcp_ctx, Some((&meta.case_id, case_dir)));
     Ok(meta)
 }
 
@@ -2882,34 +2913,14 @@ fn finding_phase_label(cat: FindingCategory) -> &'static str {
 }
 
 fn resolve_mcp_target_case(
-    win: &MainWindow,
+    _win: &MainWindow,
     state: &AppState,
-    active_case_hint: &str,
+    _hint: &str,
 ) -> Option<(PathBuf, CaseMeta, Option<VolumeAnalysis>)> {
-    if let Some(meta) = &state.active_case {
-        let dir = PathBuf::from(&meta.case_dir);
-        let vol = state.active_volume.clone().or_else(|| active_source_volume(&dir, meta));
-        return Some((dir, meta.clone(), vol));
-    }
-
-    let ws_root = resolve_default_workspace_root(&state.config);
-    let hint = active_case_hint.trim();
-    let ui_hint = win.get_mcp_active_case_hint().to_string();
-    let fallback_label = win.get_mcp_findings_case_label().to_string();
-    let candidate = if !hint.is_empty() {
-        hint
-    } else if !ui_hint.trim().is_empty() {
-        ui_hint.trim()
-    } else if !fallback_label.trim().is_empty() {
-        fallback_label.trim()
-    } else {
-        return None;
-    };
-
-    let dir = resolve_case_dir(&ws_root, candidate).ok()?;
-    let meta = load_case_meta(&dir).ok()?;
-    let vol = active_source_volume(&dir, &meta);
-    Some((dir, meta, vol))
+    let meta = state.active_case.as_ref()?;
+    let dir = PathBuf::from(&meta.case_dir);
+    let vol = state.active_volume.clone().or_else(|| active_source_volume(&dir, meta));
+    Some((dir, meta.clone(), vol))
 }
 
 fn apply_selected_catalog_tool_ui(
@@ -3093,7 +3104,12 @@ fn sync_mcp_findings_and_assets_ui(
     }
 
     // 2. 同步 Tab C 工具目录（单源自 tool_definitions + classify_mcp_request）
-    let catalog = build_structured_tool_catalog(target_case_id.as_deref());
+    let catalog = target_case_id.as_deref()
+        .map(|id| build_structured_tool_catalog(Some(id))).unwrap_or_default();
+    if catalog.is_empty() {
+        win.set_mcp_selected_tool_idx(-1);
+        win.set_mcp_sel_tool_catalog_name("".into());
+    }
     win.set_mcp_tool_total_count(catalog.len() as i32);
     apply_tool_phase_filter_ui(win, &catalog);
     let cur_tool_idx = win.get_mcp_selected_tool_idx();
@@ -3606,8 +3622,6 @@ fn export_case_file_copy(
 fn execute_mcp_record_jump(
     w: &MainWindow,
     st_rc: &Arc<Mutex<AppState>>,
-    mgr: &Arc<EmbeddedMcpManager>,
-    mcp: &McpPersistenceCtx,
     rec: &McpTraceRecord,
     fallback_finding_id: Option<i32>,
 ) {
@@ -3620,19 +3634,8 @@ fn execute_mcp_record_jump(
                 .unwrap_or(false)
         };
         if !already_open {
-            let ws_root = mgr.server().workspace_root_path();
-            match resolve_case_dir(&ws_root, cid) {
-                Ok(case_dir) => {
-                    if let Err(e) = open_case_from_dir(w, st_rc, mcp, &case_dir, false) {
-                        show_toast(w, &e, true);
-                        return;
-                    }
-                }
-                Err(e) => {
-                    show_toast(w, &e.message, true);
-                    return;
-                }
-            }
+            show_toast(w, "该记录不属于当前案件", true);
+            return;
         }
     }
 
@@ -4931,6 +4934,8 @@ fn sync_mutated_case_into_ui(
 
 #[derive(Debug, Default)]
 struct McpLoadedCaseMeta {
+    case_id: Option<String>,
+    calls: BTreeSet<u64>,
     loaded_case_dir: Option<PathBuf>,
     loaded_file_mtime: Option<std::time::SystemTime>,
 }
@@ -4979,147 +4984,84 @@ fn persist_last_mcp_case_dir(state_rc: &Arc<Mutex<AppState>>, case_dir: &Path) {
     }
 }
 
-struct McpLoadApplyResult {
-    snapshot: McpDirectionTracker,
-    has_activity: bool,
+fn bind_mcp_view(win: &MainWindow, state_rc: &Arc<Mutex<AppState>>, ctx: &McpPersistenceCtx, case: Option<(&str, &Path)>) {
+    let mut binding = ctx.loaded_meta.lock().unwrap();
+    let mut tracker = ctx.tracker.lock().unwrap();
+    if let Some(max_id) = binding.bind(case, &mut tracker) {
+        if let Some(dir) = binding.loaded_case_dir.as_deref() {
+            ctx.recorder.note_loaded_case(dir, binding.loaded_file_mtime, max_id);
+        }
+        ctx.manager.ensure_min_call_id(max_id);
+    }
+    let snap = tracker.clone();
+    drop(tracker);
+    drop(binding);
+    MCP_INSPECTOR_UI_STATE.with(|cell| *cell.borrow_mut() = Default::default());
+    win.set_mcp_selected_call_id(-1);
+    win.set_mcp_selected_tool_idx(-1);
+    win.set_mcp_inspector_mode(0);
+    win.set_mcp_inspector_tab(0);
+    win.set_mcp_manual_tool_running(false);
+    win.set_mcp_selected_finding_card_id(-1);
+    win.set_mcp_manual_tool_status("".into());
+    win.set_mcp_selfcheck_result("".into());
+    win.set_mcp_manual_tool_args_json("{}".into());
+    sync_mcp_telemetry_ui(win, &snap);
+    sync_mcp_findings_and_assets_ui(win, &state_rc.lock().unwrap(), &snap.active_case_hint);
 }
 
-fn load_and_apply_case_mcp(
-    case_dir: &Path,
-    fallback_case_hint: Option<&str>,
-    mcp_ctx: &McpPersistenceCtx,
-) -> Option<McpLoadApplyResult> {
-    let loaded = load_case_mcp_tracker(case_dir).ok()?;
-    let has_activity = loaded.has_persisted_file
-        || !loaded.tracker.records.is_empty()
-        || loaded.tracker.total_calls > 0;
-    let loaded_hint = loaded.tracker.active_case_hint.clone();
-    let max_call_id = loaded.max_call_id;
-    let file_mtime = loaded.file_mtime;
-
-    let snapshot = {
-        let mut guard = mcp_ctx.tracker.lock().unwrap();
-        if guard.has_in_flight() {
-            return None;
-        }
-        guard.replace_telemetry_preserving_runtime(loaded.tracker);
-        if !loaded_hint.trim().is_empty() {
-            guard.active_case_hint = loaded_hint;
-        } else {
-            guard.active_case_hint = fallback_case_hint.unwrap_or("").trim().to_string();
-        }
-        guard.clone()
-    };
-
-    {
-        let mut lm = mcp_ctx.loaded_meta.lock().unwrap();
-        lm.loaded_case_dir = Some(case_dir.to_path_buf());
-        lm.loaded_file_mtime = file_mtime;
+fn maybe_refresh_mcp_on_focus(win: &MainWindow, state_rc: &Arc<Mutex<AppState>>, ctx: &McpPersistenceCtx) {
+    let mut binding = ctx.loaded_meta.lock().unwrap();
+    let Some(dir) = binding.loaded_case_dir.clone() else { return };
+    if read_mcp_traces_mtime(&dir) == binding.loaded_file_mtime { return; }
+    let mut tracker = ctx.tracker.lock().unwrap();
+    if tracker.has_in_flight() { return; }
+    if dir.join(MCP_TRACES_FILENAME).is_file() {
+        let Ok(loaded) = load_case_mcp_tracker(&dir) else { return };
+        tracker.replace_telemetry_preserving_runtime(loaded.tracker);
+        binding.loaded_file_mtime = loaded.file_mtime;
+        ctx.manager.ensure_min_call_id(loaded.max_call_id);
+    } else {
+        tracker.clear_view();
+        binding.loaded_file_mtime = None;
     }
-    mcp_ctx
-        .recorder
-        .note_loaded_case(case_dir, file_mtime, max_call_id);
-    mcp_ctx.manager.ensure_min_call_id(max_call_id);
-
-    Some(McpLoadApplyResult {
-        snapshot,
-        has_activity,
-    })
+    tracker.active_case_hint = binding.case_id.clone().unwrap_or_default();
+    let snap = tracker.clone();
+    drop(tracker);
+    drop(binding);
+    sync_mutated_case_into_ui(win, state_rc, &snap.active_case_hint);
+    sync_mcp_telemetry_ui(win, &snap);
+    sync_mcp_findings_and_assets_ui(win, &state_rc.lock().unwrap(), &snap.active_case_hint);
 }
 
-fn maybe_refresh_mcp_on_focus(
-    win: &MainWindow,
-    state_rc: &Arc<Mutex<AppState>>,
-    mcp_ctx: &McpPersistenceCtx,
-) {
-    if mcp_ctx.tracker.lock().unwrap().has_in_flight() {
-        return;
-    }
-    let (loaded_dir_opt, loaded_mtime) = {
-        let lm = mcp_ctx.loaded_meta.lock().unwrap();
-        (lm.loaded_case_dir.clone(), lm.loaded_file_mtime)
-    };
-    let has_active_case = state_rc.lock().unwrap().active_case.is_some();
-
-    if let Some(loaded_dir) = loaded_dir_opt.as_ref() {
-        let disk_mtime = read_mcp_traces_mtime(loaded_dir);
-        if disk_mtime != loaded_mtime {
-            let hint_fallback = loaded_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string());
-            if let Some(res) =
-                load_and_apply_case_mcp(loaded_dir, hint_fallback.as_deref(), mcp_ctx)
-            {
-                let active_cid = if has_active_case {
-                    state_rc
-                        .lock()
-                        .unwrap()
-                        .active_case
-                        .as_ref()
-                        .map(|m| m.case_id.clone())
-                } else {
-                    None
-                };
-                if let Some(ref cid) = active_cid {
-                    sync_mutated_case_into_ui(win, state_rc, cid);
-                }
-                sync_mcp_telemetry_ui(win, &res.snapshot);
-                let st = state_rc.lock().unwrap();
-                sync_mcp_findings_and_assets_ui(win, &st, &res.snapshot.active_case_hint);
-            }
-            return;
-        }
-        if has_active_case {
-            return;
-        }
+impl McpLoadedCaseMeta {
+    fn bind(&mut self, case: Option<(&str, &Path)>, tracker: &mut McpDirectionTracker) -> Option<u64> {
+        *self = Self::default();
+        tracker.clear_view();
+        tracker.active_client.clear();
+        let (id, dir) = case?;
+        self.loaded_case_dir = Some(sea_tool::case_store::normalize_existing_path(dir));
+        self.case_id = Some(id.to_owned());
+        tracker.active_case_hint = id.to_owned();
+        if !dir.join(MCP_TRACES_FILENAME).is_file() { return None; }
+        let loaded = load_case_mcp_tracker(dir).ok()?;
+        self.loaded_file_mtime = loaded.file_mtime;
+        tracker.replace_telemetry_preserving_runtime(loaded.tracker);
+        tracker.active_case_hint = id.to_owned();
+        Some(loaded.max_call_id)
     }
 
-    let (ws_root, preferred, cfg_mtime) = {
-        let st = state_rc.lock().unwrap();
-        let ws = resolve_default_workspace_root(&st.config);
-        let pref = (!st.config.last_mcp_case_dir.trim().is_empty())
-            .then(|| PathBuf::from(st.config.last_mcp_case_dir.trim()));
-        let mtime = std::fs::metadata(&st.config_path)
-            .and_then(|m| m.modified())
-            .ok();
-        (ws, pref, mtime)
-    };
-    if let Some(recent_dir) = find_most_recent_mcp_case(&ws_root, preferred.as_deref(), cfg_mtime) {
-        let already_same = loaded_dir_opt
-            .as_ref()
-            .map(|d| same_case_path(d, &recent_dir))
-            .unwrap_or(false);
-        if already_same {
-            return;
-        }
-        let recent_mtime = read_mcp_traces_mtime(&recent_dir);
-        if loaded_dir_opt.is_some()
-            && match (recent_mtime, loaded_mtime) {
-                (Some(r), Some(l)) => r <= l,
-                (None, _) => true,
-                _ => false,
+    fn accepts(&mut self, event: &McpActivityEvent) -> bool {
+        match event {
+            McpActivityEvent::CallStarted { case_id: Some(id), call_id, .. } if Some(id) == self.case_id.as_ref() => {
+                self.calls.insert(*call_id);
+                true
             }
-        {
-            return;
-        }
-        let hint_fallback = recent_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string());
-        if let Some(res) = load_and_apply_case_mcp(&recent_dir, hint_fallback.as_deref(), mcp_ctx)
-        {
-            MCP_INSPECTOR_UI_STATE.with(|cell| {
-                cell.borrow_mut().pinned_preview_record = None;
-            });
-            win.set_mcp_selected_call_id(-1);
-            win.set_mcp_inspector_mode(0);
-            if res.has_activity {
-                persist_last_mcp_case_dir(state_rc, &recent_dir);
-            }
-            sync_mcp_telemetry_ui(win, &res.snapshot);
-            let st = state_rc.lock().unwrap();
-            sync_mcp_findings_and_assets_ui(win, &st, &res.snapshot.active_case_hint);
+            McpActivityEvent::CallFinished { call_id, .. } => self.calls.remove(call_id),
+            McpActivityEvent::CallProgress { call_id, .. } => self.calls.contains(call_id),
+            McpActivityEvent::CaseDataMutated { case_id } => Some(case_id) == self.case_id.as_ref(),
+            McpActivityEvent::ServerStateChanged { .. } | McpActivityEvent::SessionConnected { .. } | McpActivityEvent::SessionDisconnected { .. } => true,
+            _ => false,
         }
     }
 }
@@ -5129,93 +5071,37 @@ struct UiMcpObserver {
     tracker: Arc<Mutex<McpDirectionTracker>>,
     loaded_meta: Arc<Mutex<McpLoadedCaseMeta>>,
     recorder: Arc<McpCaseRecorder>,
-    server_ref: Arc<std::sync::OnceLock<Arc<McpServer>>>,
     pending_mutated_case: Arc<Mutex<BTreeSet<String>>>,
-    pending_written_case: Arc<Mutex<Option<PathBuf>>>,
     state_rc: Arc<Mutex<AppState>>,
     refresh_queued: Arc<AtomicBool>,
 }
 
 impl McpActivityObserver for UiMcpObserver {
-    fn on_event(&self, event: McpActivityEvent) {
-        if let McpActivityEvent::CallStarted {
-            call_id,
-            case_id: Some(cid),
-            ..
-        } = &event
-        {
-            if let Some(target_dir) = self.recorder.resolve_case_dir_for_id(cid) {
-                self.recorder.prepare_case_before_call(&target_dir);
-                let needs_reload = {
-                    let lm = self.loaded_meta.lock().unwrap();
-                    match lm.loaded_case_dir.as_deref() {
-                        Some(cur) if same_case_path(cur, &target_dir) => {
-                            read_mcp_traces_mtime(&target_dir) != lm.loaded_file_mtime
-                        }
-                        _ => true,
-                    }
-                };
-                if needs_reload && !self.tracker.lock().unwrap().has_in_flight() {
-                    if let Ok(loaded) = load_case_mcp_tracker(&target_dir) {
-                        let loaded_hint = loaded.tracker.active_case_hint.clone();
-                        let max_call_id = loaded.max_call_id;
-                        let file_mtime = loaded.file_mtime;
-                        let applied = {
-                            let mut guard = self.tracker.lock().unwrap();
-                            if !guard.has_in_flight() {
-                                guard.replace_telemetry_preserving_runtime(loaded.tracker);
-                                guard.avoid_call_id_collision(*call_id);
-                                if !loaded_hint.trim().is_empty() {
-                                    guard.active_case_hint = loaded_hint;
-                                } else {
-                                    guard.active_case_hint = cid.clone();
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if applied {
-                            {
-                                let mut lm = self.loaded_meta.lock().unwrap();
-                                lm.loaded_case_dir = Some(target_dir.clone());
-                                lm.loaded_file_mtime = file_mtime;
-                            }
-                            self.recorder.note_loaded_case(
-                                &target_dir,
-                                file_mtime,
-                                max_call_id,
-                            );
-                            if let Some(server) = self.server_ref.get() {
-                                server.ensure_min_call_id(max_call_id);
-                            }
-                        }
-                    }
-                }
-            }
+    fn on_event(&self, mut event: McpActivityEvent) {
+        let mut binding = self.loaded_meta.lock().unwrap();
+        // Only calls with a case established at start can produce desktop case records.
+        if matches!(event, McpActivityEvent::CallStarted { case_id: Some(_), .. } | McpActivityEvent::CallFinished { .. }) {
+            self.recorder.on_event(&event);
         }
-
-        if let Some(written_dir) = self.recorder.on_event(&event) {
-            let new_mtime = read_mcp_traces_mtime(&written_dir);
-            {
-                let mut lm = self.loaded_meta.lock().unwrap();
-                let is_same = lm
-                    .loaded_case_dir
-                    .as_deref()
-                    .map(|d| same_case_path(d, &written_dir))
-                    .unwrap_or(false);
-                if is_same || lm.loaded_case_dir.is_none() {
-                    lm.loaded_case_dir = Some(written_dir.clone());
-                    lm.loaded_file_mtime = new_mtime;
-                }
-            }
-            *self.pending_written_case.lock().unwrap() = Some(written_dir);
-        }
-
-        let mutated_opt = {
-            let mut guard = self.tracker.lock().unwrap();
-            guard.apply_event(event)
+        let event_case = match &mut event {
+            McpActivityEvent::CallStarted { case_id: Some(id), .. }
+            | McpActivityEvent::CaseDataMutated { case_id: id } => Some(id),
+            _ => None,
         };
+        if let Some(id) = event_case {
+            let Some(dir) = self.recorder.resolve_case_dir_for_id(id) else { return };
+            if !binding.loaded_case_dir.as_ref().is_some_and(|bound| same_case_path(bound, &dir)) { return; }
+            let Some(bound_id) = &binding.case_id else { return };
+            id.clone_from(bound_id);
+        }
+        if !binding.accepts(&event) { return; }
+        let mut tracker = self.tracker.lock().unwrap();
+        if let McpActivityEvent::CallStarted { call_id, .. } = &event {
+            tracker.avoid_call_id_collision(*call_id);
+        }
+        let mutated_opt = tracker.apply_event(event);
+        drop(tracker);
+        drop(binding);
         if let Some(cid) = mutated_opt {
             self.pending_mutated_case.lock().unwrap().insert(cid);
         }
@@ -5224,15 +5110,11 @@ impl McpActivityObserver for UiMcpObserver {
             let weak = self.win_weak.clone();
             let tracker_rc = Arc::clone(&self.tracker);
             let mutated_rc = Arc::clone(&self.pending_mutated_case);
-            let written_rc = Arc::clone(&self.pending_written_case);
             let state_rc = Arc::clone(&self.state_rc);
             let queued_flag = Arc::clone(&self.refresh_queued);
 
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 queued_flag.store(false, Ordering::SeqCst);
-                if let Some(written_dir) = written_rc.lock().unwrap().take() {
-                    persist_last_mcp_case_dir(&state_rc, &written_dir);
-                }
                 let snap = tracker_rc.lock().unwrap().clone();
                 sync_mcp_telemetry_ui(&ui, &snap);
 
@@ -5525,6 +5407,7 @@ fn main() -> Result<(), slint::PlatformError> {
         active_volume: None,
         active_device: None,
         device_pool: Arc::new(DevicePool::default()),
+        import_clock: ImportClock::default(),
         ingest_queue: None,
         ingest_event_rx: None,
         scope_choices: vec![(None, None)],
@@ -5559,18 +5442,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let mcp_tracker = Arc::new(Mutex::new(McpDirectionTracker::default()));
     let mcp_loaded_meta = Arc::new(Mutex::new(McpLoadedCaseMeta::default()));
     let mcp_recorder = Arc::new(McpCaseRecorder::new(PathBuf::from(&default_ws)));
-    let mcp_server_ref = Arc::new(std::sync::OnceLock::new());
     let mcp_pending_mutated = Arc::new(Mutex::new(BTreeSet::new()));
-    let mcp_pending_written = Arc::new(Mutex::new(None));
     let mcp_refresh_queued = Arc::new(AtomicBool::new(false));
     let mcp_observer: Arc<dyn McpActivityObserver> = Arc::new(UiMcpObserver {
         win_weak: win.as_weak(),
         tracker: Arc::clone(&mcp_tracker),
         loaded_meta: Arc::clone(&mcp_loaded_meta),
         recorder: Arc::clone(&mcp_recorder),
-        server_ref: Arc::clone(&mcp_server_ref),
         pending_mutated_case: Arc::clone(&mcp_pending_mutated),
-        pending_written_case: Arc::clone(&mcp_pending_written),
         state_rc: Arc::clone(&state),
         refresh_queued: Arc::clone(&mcp_refresh_queued),
     });
@@ -5579,42 +5458,12 @@ fn main() -> Result<(), slint::PlatformError> {
         config.mcp_allow_raw_pii,
         mcp_observer,
     ));
-    let _ = mcp_server_ref.set(Arc::clone(mcp_manager.server()));
     let mcp_ctx = McpPersistenceCtx {
         tracker: Arc::clone(&mcp_tracker),
         loaded_meta: Arc::clone(&mcp_loaded_meta),
         recorder: Arc::clone(&mcp_recorder),
         manager: Arc::clone(&mcp_manager),
     };
-    {
-        let (preferred_opt, cfg_mtime) = {
-            let st = state.lock().unwrap();
-            let pref = (!st.config.last_mcp_case_dir.trim().is_empty())
-                .then(|| PathBuf::from(st.config.last_mcp_case_dir.trim()));
-            let mtime = std::fs::metadata(&st.config_path)
-                .and_then(|m| m.modified())
-                .ok();
-            (pref, mtime)
-        };
-        if let Some(recent_dir) = find_most_recent_mcp_case(
-            Path::new(&default_ws),
-            preferred_opt.as_deref(),
-            cfg_mtime,
-        ) {
-            let hint_fallback = recent_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string());
-            if let Some(res) =
-                load_and_apply_case_mcp(&recent_dir, hint_fallback.as_deref(), &mcp_ctx)
-            {
-                if res.has_activity {
-                    persist_last_mcp_case_dir(&state, &recent_dir);
-                }
-            }
-        }
-    }
-
     sync_mcp_config_ui(&win, &config, config.mcp_port);
     win.set_mcp_workspace_root(SharedString::from(&default_ws));
     if config.mcp_auto_start && !smoke_check {
@@ -5960,50 +5809,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     st.active_case.is_some()
                 };
                 if !has_active_case {
+                    mcp.manager.set_active_case_id(None);
                     mcp.recorder.set_fallback_case_dir(None);
-                    if !mcp.tracker.lock().unwrap().has_in_flight() {
-                        MCP_INSPECTOR_UI_STATE.with(|cell| {
-                            cell.borrow_mut().pinned_preview_record = None;
-                        });
-                        w.set_mcp_selected_call_id(-1);
-                        w.set_mcp_inspector_mode(0);
-                        if let Some(recent_dir) = find_most_recent_mcp_case(&dir, None, None) {
-                            let hint_fallback = recent_dir
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .map(|s| s.to_string());
-                            if let Some(res) = load_and_apply_case_mcp(
-                                &recent_dir,
-                                hint_fallback.as_deref(),
-                                &mcp,
-                            ) {
-                                if res.has_activity {
-                                    persist_last_mcp_case_dir(&st_rc, &recent_dir);
-                                }
-                                sync_mcp_telemetry_ui(&w, &res.snapshot);
-                                let st = st_rc.lock().unwrap();
-                                sync_mcp_findings_and_assets_ui(
-                                    &w,
-                                    &st,
-                                    &res.snapshot.active_case_hint,
-                                );
-                            }
-                        } else {
-                            let snap = {
-                                let mut guard = mcp.tracker.lock().unwrap();
-                                guard.clear_view();
-                                guard.clone()
-                            };
-                            {
-                                let mut lm = mcp.loaded_meta.lock().unwrap();
-                                lm.loaded_case_dir = None;
-                                lm.loaded_file_mtime = None;
-                            }
-                            sync_mcp_telemetry_ui(&w, &snap);
-                            let st = st_rc.lock().unwrap();
-                            sync_mcp_findings_and_assets_ui(&w, &st, "");
-                        }
-                    }
+                    bind_mcp_view(&w, &st_rc, &mcp, None);
                 }
             }
         });
@@ -6044,28 +5852,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     mcp.recorder.set_workspace_root(PathBuf::from(ws.trim()));
                     mcp.recorder.set_fallback_case_dir(Some(case_dir.clone()));
-                    if !mcp.tracker.lock().unwrap().has_in_flight() {
-                        MCP_INSPECTOR_UI_STATE.with(|cell| {
-                            cell.borrow_mut().pinned_preview_record = None;
-                        });
-                        w.set_mcp_selected_call_id(-1);
-                        w.set_mcp_inspector_mode(0);
-                        let snap = {
-                            let mut guard = mcp.tracker.lock().unwrap();
-                            guard.clear_view();
-                            guard.active_case_hint = case_id;
-                            guard.clone()
-                        };
-                        {
-                            let mut lm = mcp.loaded_meta.lock().unwrap();
-                            lm.loaded_case_dir = Some(case_dir.clone());
-                            lm.loaded_file_mtime = None;
-                        }
-                        mcp.recorder.note_loaded_case(&case_dir, None, 0);
-                        sync_mcp_telemetry_ui(&w, &snap);
-                        let st = st_rc.lock().unwrap();
-                        sync_mcp_findings_and_assets_ui(&w, &st, &snap.active_case_hint);
-                    }
+                    bind_mcp_view(&w, &st_rc, &mcp, Some((&case_id, &case_dir)));
                     w.set_active_stage(0);
                     w.set_new_case_code(SharedString::from(""));
                     w.set_new_target_object(SharedString::from(""));
@@ -6136,11 +5923,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let st_rc = state.clone();
         let mgr = Arc::clone(&mcp_manager);
         let mcp_rec = Arc::clone(&mcp_recorder);
+        let mcp = mcp_ctx.clone();
         let back_home = move || {
             let Some(w) = weak.upgrade() else { return };
             mgr.set_active_case_id(None);
             mcp_rec.set_fallback_case_dir(None);
             let mut st = st_rc.lock().unwrap();
+            st.import_clock = Default::default();
+            w.set_ingest_elapsed("".into());
             st.active_case = None;
             st.active_volume = None;
             st.active_device = None;
@@ -6149,6 +5939,8 @@ fn main() -> Result<(), slint::PlatformError> {
             st.verify_report_chain = false;
             apply_loaded_case_ui(&w, &st_rc, &mut st);
             refresh_case_list_ui(&w, &mut st);
+            drop(st);
+            bind_mcp_view(&w, &st_rc, &mcp, None);
         };
         let back_home2 = back_home.clone();
         win.on_switch_case_clicked(back_home);
@@ -9181,21 +8973,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 let st = st_rc.lock().unwrap();
                 (
                     st.config.mcp_bearer_token.clone(),
-                    st.active_case.as_ref().map(|m| m.case_name.clone()),
+                    st.active_case.as_ref().map(|m| m.case_id.clone()),
                 )
             };
             w.set_mcp_selfcheck_result(SharedString::from("正在执行本地回环 JSON-RPC 连通性自检..."));
             let weak_bg = w.as_weak();
+            let state = st_rc.clone();
             std::thread::spawn(move || {
                 let res = run_loopback_self_check(port, &token, active_cid.as_deref());
-                let _ = weak_bg.upgrade_in_event_loop(move |ui| match res {
-                    Ok(msg) => {
-                        ui.set_mcp_selfcheck_result(SharedString::from(&msg));
-                        show_toast(&ui, &msg, false);
-                    }
-                    Err(e) => {
-                        ui.set_mcp_selfcheck_result(SharedString::from(&e));
-                        show_toast(&ui, &e, true);
+                let _ = weak_bg.upgrade_in_event_loop(move |ui| {
+                    if state.lock().unwrap().active_case.as_ref().map(|m| &m.case_id) != active_cid.as_ref() { return; }
+                    match res {
+                        Ok(msg) => {
+                            ui.set_mcp_selfcheck_result(SharedString::from(&msg));
+                            show_toast(&ui, &msg, false);
+                        }
+                        Err(e) => {
+                            ui.set_mcp_selfcheck_result(SharedString::from(&e));
+                            show_toast(&ui, &e, true);
+                        }
                     }
                 });
             });
@@ -9208,20 +9004,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let mcp = mcp_ctx.clone();
         win.on_mcp_clear_monitor(move || {
             let Some(w) = weak.upgrade() else { return };
-            let loaded_dir_opt = mcp.loaded_meta.lock().unwrap().loaded_case_dir.clone();
-            let target_dir_opt = loaded_dir_opt
-                .or_else(|| {
-                    let hint = mcp.tracker.lock().unwrap().active_case_hint.clone();
-                    mcp.recorder.resolve_case_dir_for_id(&hint)
-                })
-                .or_else(|| {
-                    st_rc
-                        .lock()
-                        .unwrap()
-                        .active_case
-                        .as_ref()
-                        .map(|m| PathBuf::from(&m.case_dir))
-                });
+            let target_dir_opt = st_rc.lock().unwrap().active_case.as_ref().map(|m| PathBuf::from(&m.case_dir));
             MCP_INSPECTOR_UI_STATE.with(|cell| {
                 cell.borrow_mut().pinned_preview_record = None;
             });
@@ -9363,8 +9146,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = win.as_weak();
         let st_rc = state.clone();
         let tracker_rc = Arc::clone(&mcp_tracker);
-        let mgr = Arc::clone(&mcp_manager);
-        let mcp = mcp_ctx.clone();
         win.on_mcp_jump_to_target(move || {
             let Some(w) = weak.upgrade() else { return };
             let sel_id = w.get_mcp_selected_call_id();
@@ -9382,7 +9163,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let card_id = w.get_mcp_selected_finding_card_id();
             let fallback_finding = (rec.target_name == "finding_anchor_preview" && card_id > 0)
                 .then_some(card_id);
-            execute_mcp_record_jump(&w, &st_rc, &mgr, &mcp, &rec, fallback_finding);
+            execute_mcp_record_jump(&w, &st_rc, &rec, fallback_finding);
         });
     }
     {
@@ -9535,8 +9316,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let weak = win.as_weak();
             let st_rc = state.clone();
             let tracker_rc = Arc::clone(&mcp_tracker);
-            let mgr = Arc::clone(&mcp_manager);
-            let mcp = mcp_ctx.clone();
             win.on_mcp_finding_direct_jump_clicked(move |card_id, milestone_kind, milestone_index| {
                 let Some(w) = weak.upgrade() else { return };
                 if let Some(rec) = pin_mcp_finding_preview(
@@ -9550,8 +9329,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     execute_mcp_record_jump(
                         &w,
                         &st_rc,
-                        &mgr,
-                        &mcp,
                         &rec,
                         (card_id > 0).then_some(card_id),
                     );
@@ -9637,6 +9414,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if tool_name.trim().is_empty() {
                 return;
             }
+            let Some(case_id) = st_rc.lock().unwrap().active_case.as_ref().map(|m| m.case_id.clone()) else { show_toast(&w, "请先打开案件", true); return };
             let parsed_val: serde_json::Value =
                 match serde_json::from_str::<serde_json::Value>(raw_args.as_str()) {
                 Ok(v) if v.is_object() => v,
@@ -9656,6 +9434,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             };
 
+            if let Some(id) = parsed_val.get("case_id") {
+                if id.as_str() != Some(case_id.as_str()) {
+                    show_toast(&w, "工具参数必须绑定当前案件", true);
+                    return;
+                }
+            }
             w.set_mcp_manual_tool_running(true);
             w.set_mcp_manual_tool_is_error(false);
             w.set_mcp_manual_tool_status(SharedString::from(format!("正在执行 {tool_name}...")));
@@ -9667,6 +9451,7 @@ fn main() -> Result<(), slint::PlatformError> {
             std::thread::spawn(move || {
                 let outcome = mgr_bg.invoke_local_tool_call(&tool_name, parsed_val);
                 let _ = weak_bg.upgrade_in_event_loop(move |ui| {
+                    if !st_bg.lock().unwrap().active_case.as_ref().is_some_and(|m| m.case_id == case_id) { return; }
                     ui.set_mcp_manual_tool_running(false);
                     match outcome {
                         Ok((call_id, resp)) => {
@@ -9745,14 +9530,23 @@ fn main() -> Result<(), slint::PlatformError> {
                 .set_title("选择包含多个嫌疑人/服务器证据目录的根文件夹")
                 .pick_folder();
             let Some(root_dir) = picked else { return };
+            let started = Instant::now();
+            let fail_import = |st: &mut AppState| {
+                let already_queued = st.import_clock.queue;
+                start_queue_clock(st, started);
+                st.import_clock.failed = true;
+                if !already_queued { st.import_clock.finish(Instant::now(), true, true); }
+            };
             let cands = match discover_directory_sources(&root_dir) {
                 Ok(c) => c,
                 Err(e) => {
+                    fail_import(&mut st_rc.lock().unwrap());
                     show_toast(&w, &e, true);
                     return;
                 }
             };
             if cands.is_empty() {
+                fail_import(&mut st_rc.lock().unwrap());
                 show_toast(&w, "该目录下未发现可识别的取证证据文件", true);
                 return;
             }
@@ -9763,6 +9557,7 @@ fn main() -> Result<(), slint::PlatformError> {
             match register_sources_batch(&case_dir, &cands) {
                 Ok((meta, added)) => {
                     let count = added.len();
+                    if count > 0 { start_queue_clock(&mut st, started); }
                     let jobs: Vec<(String, SourceIngestOptions)> = added
                         .iter()
                         .map(|s| {
@@ -9783,13 +9578,13 @@ fn main() -> Result<(), slint::PlatformError> {
                         q.enqueue_batch(jobs);
                     }
                     w.set_case_state(2);
-                    w.set_ingest_queue_running(count > 0);
-                    w.set_ingest_queue_paused(false);
+                    w.set_ingest_queue_running(st.import_clock.queue);
+                    w.set_ingest_queue_paused(st.import_clock.paused);
                     w.set_ingest_queue_status(SharedString::from(format!("批量入库排队中：共 {count} 个检材")));
                     sync_multi_source_ui(&w, &mut st);
                     show_toast(&w, &format!("已登记 {count} 个检材并启动队列解析"), false);
                 }
-                Err(e) => show_toast(&w, &e, true),
+                Err(e) => { fail_import(&mut st); show_toast(&w, &e, true); }
             }
         });
     }
@@ -9845,6 +9640,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 member_source_ids: Vec::new(),
             };
             let display = format!("{}-阵列({}盘)", layout.display_label(), cfg.member_paths.len());
+            start_queue_clock(&mut st, Instant::now());
             match register_composite_source(
                 &case_dir,
                 &display,
@@ -9873,7 +9669,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     sync_multi_source_ui(&w, &mut st);
                     show_toast(&w, &format!("已组建逻辑阵列源 {sid} 并加入入库队列"), false);
                 }
-                Err(e) => show_toast(&w, &e, true),
+                Err(e) => {
+                    st.import_clock.failed = true;
+                    if !w.get_ingest_queue_running() { st.import_clock.finish(Instant::now(), true, true); }
+                    show_toast(&w, &e, true);
+                }
             }
         });
     }
@@ -9928,13 +9728,14 @@ fn main() -> Result<(), slint::PlatformError> {
             if target_jobs.is_empty() {
                 return;
             }
+            start_queue_clock(&mut st, Instant::now());
             let n = target_jobs.len();
             ensure_case_ingest_queue(&mut st, &case_dir);
             if let Some(ref q) = st.ingest_queue {
                 q.enqueue_batch(target_jobs);
             }
             w.set_ingest_queue_running(true);
-            w.set_ingest_queue_paused(false);
+            w.set_ingest_queue_paused(st.import_clock.paused);
             w.set_ingest_queue_status(SharedString::from(format!("已启动批量队列 ({n} 个检材)")));
             show_toast(&w, &format!("已提交 {n} 个检材入库"), false);
         });
@@ -9945,14 +9746,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let st_rc = state.clone();
         win.on_toggle_pause_ingest_clicked(move || {
             let Some(w) = weak.upgrade() else { return };
-            let st = st_rc.lock().unwrap();
+            let mut st = st_rc.lock().unwrap();
             if let Some(ref q) = st.ingest_queue {
                 let paused = w.get_ingest_queue_paused();
                 if paused {
                     q.resume();
+                    st.import_clock.update(Instant::now(), |c| c.paused = false);
                     w.set_ingest_queue_paused(false);
                 } else {
                     q.pause();
+                    st.import_clock.update(Instant::now(), |c| c.paused = true);
                     w.set_ingest_queue_paused(true);
                 }
             }
@@ -9964,9 +9767,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let st_rc = state.clone();
         win.on_cancel_ingest_clicked(move || {
             let Some(w) = weak.upgrade() else { return };
-            let st = st_rc.lock().unwrap();
+            let mut st = st_rc.lock().unwrap();
             if let Some(ref q) = st.ingest_queue {
                 q.cancel_all();
+                q.resume();
+                w.set_ingest_queue_running(false);
+                st.import_clock.finish(Instant::now(), true, true);
                 w.set_ingest_queue_status(SharedString::from("正在取消剩余入库任务..."));
             }
         });
@@ -10184,6 +9990,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 snap_opt = st.ingest_queue.as_ref().map(|q| q.snapshot());
             }
+            {
+                let mut st = st_rc.lock().unwrap();
+                let clock = &mut st.import_clock;
+                if clock.queue {
+                    clock.failed |= events.iter().any(|e| matches!(e, IngestQueueEvent::Failed { .. } | IngestQueueEvent::Cancelled { .. }));
+                    if let Some(snap) = &snap_opt {
+                        clock.failed |= snap.failed_count + snap.cancelled_count > clock.queue_errors_at_start;
+                        if snap.active_source_id.is_none() && snap.queued_source_ids.is_empty() {
+                            clock.finish(Instant::now(), true, false);
+                        }
+                    }
+                }
+                w.set_ingest_elapsed(clock.label(Instant::now()).into());
+            }
             if events.is_empty() {
                 return;
             }
@@ -10229,6 +10049,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let Some(snap) = snap_opt {
                 let busy = snap.active_source_id.is_some() || !snap.queued_source_ids.is_empty();
+                queue_drained &= !busy;
                 w.set_ingest_queue_running(busy);
                 w.set_ingest_queue_paused(snap.paused);
             } else if queue_drained {
@@ -10276,7 +10097,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 );
                                 sync_audit_count_and_report_ui(&w, &st);
                                 w.set_ingest_queue_running(false);
-                                w.set_ingest_queue_status(SharedString::from("多检材队列入库已完成"));
+                                w.set_ingest_queue_status(if st.import_clock.failed { "队列结束，部分任务已中止" } else { "多检材队列入库已完成" }.into());
                             }
                         }
                     }
@@ -10308,6 +10129,62 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn case_binding_isolates_history_and_pending_calls() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let history = serde_json::json!({
+            "kind": "summary", "total_calls": 7, "blocked_calls": 0, "mutating_calls": 0,
+            "phase_counts": [7,0,0,0,0], "phase_captions": ["","","","",""],
+            "trajectory_runs": [], "current_phase": null, "direction_headline": "A",
+            "active_client": "", "active_case_hint": "A", "last_event_was_block": false
+        });
+        std::fs::write(a.path().join(MCP_TRACES_FILENAME), history.to_string()).unwrap();
+        let mut binding = McpLoadedCaseMeta::default();
+        let mut tracker = McpDirectionTracker::default();
+        let started = |id: &str| McpActivityEvent::CallStarted {
+            call_id: 42, timestamp_hms: String::new(), actor: String::new(), rpc_method: String::new(),
+            target_name: String::new(), phase: sea_tool::mcp::telemetry::ForensicPhase::Discovery,
+            direction_title: String::new(), phase_caption: String::new(), case_id: Some(id.into()),
+            file_id: None, sector: None, args_summary: String::new(), client_intent: None,
+            request_json_redacted: serde_json::Value::Null, is_mutating: false,
+        };
+        binding.bind(None, &mut tracker);
+        assert_eq!(tracker.total_calls, 0);
+        assert!(!binding.accepts(&started("A")));
+        binding.bind(Some(("A", a.path())), &mut tracker);
+        assert_eq!(tracker.total_calls, 7);
+        assert!(binding.accepts(&started("A")));
+        binding.bind(Some(("B", b.path())), &mut tracker);
+        assert_eq!(tracker.phase_counts, [0; 5]);
+        assert!(tracker.records.is_empty());
+        assert!(!binding.accepts(&McpActivityEvent::CallProgress { call_id: 42, done: 1, total: None, message: String::new() }));
+        assert!(!binding.accepts(&started("A")));
+        assert!(binding.accepts(&started("B")));
+        binding.bind(None, &mut tracker);
+        assert!(tracker.active_case_hint.is_empty());
+        assert!(binding.calls.is_empty());
+        assert!(binding.loaded_case_dir.is_none());
+    }
+
+    #[test]
+    fn import_clock_lifecycle() {
+        let base = Instant::now();
+        let at = |seconds| base + Duration::from_secs(seconds);
+        let mut clock = ImportClock::default();
+        assert_eq!(clock.label(at(0)), "");
+        clock.start(at(0), true);
+        assert_eq!(clock.label(at(10)), "导入中 00:10");
+        clock.update(at(12), |c| c.paused = true);
+        assert_eq!(clock.label(at(30)), "已暂停 00:12");
+        clock.update(at(30), |c| c.paused = false);
+        clock.finish(at(3620), true, false);
+        assert_eq!(clock.label(at(8000)), "导入完成 01:00:02");
+        clock.start(at(8100), false);
+        clock.finish(at(8111), false, true);
+        assert_eq!(clock.label(at(9000)), "已中止 00:11");
+    }
+
     use sea_tool::types::EvidenceEdge;
 
     #[test]
@@ -10361,6 +10238,7 @@ mod tests {
             active_volume: None,
             active_device: None,
             device_pool: Arc::new(DevicePool::default()),
+            import_clock: ImportClock::default(),
             ingest_queue: None,
             ingest_event_rx: None,
             scope_choices: vec![(None, None)],
@@ -10539,6 +10417,26 @@ mod tests {
             "expected col 1 text to be left-aligned near x={col1_left}..{}, got first ink at x={first_ink_x}",
             col1_right
         );
+
+        if let Ok(dir) = std::env::var("SEA_TOOL_TEST_CASE_LAYOUT_DIR") {
+            win.set_case_state(2);
+            win.set_active_stage(0);
+            win.set_active_case_name("案件 A".into());
+            win.set_ingest_queue_running(true);
+            win.set_ingest_elapsed("导入中 01:23:45".into());
+            win.set_ingest_queue_status("src-001: 正在提交索引".into());
+            win.set_source_rows(ModelRc::new(VecModel::from(vec![SourceRowItem {
+                source_id: "src-001".into(), display_name: "evidence.dd".into(),
+                file_count: 1_234_567, ioc_count: 123_456, status_label: "已登记".into(),
+                ..Default::default()
+            }])));
+            for (width, height) in [(1280, 780), (1920, 1080)] {
+                sw.set_size(slint::PhysicalSize::new(width, height));
+                let frame = win.window().take_snapshot().unwrap();
+                image::save_buffer(Path::new(&dir).join(format!("case-{width}.png")),
+                    frame.as_bytes(), frame.width(), frame.height(), image::ColorType::Rgba8).unwrap();
+            }
+        }
 
         if let Ok(graph_png) = std::env::var("SEA_TOOL_TEST_GRAPH_PNG") {
             let case_004 = Path::new("dist/CASES/004-2");
@@ -10747,6 +10645,7 @@ mod tests {
                 active_volume: None,
                 active_device: None,
                 device_pool: Arc::new(DevicePool::default()),
+                import_clock: ImportClock::default(),
                 ingest_queue: None,
                 ingest_event_rx: None,
                 scope_choices: vec![(None, None)],

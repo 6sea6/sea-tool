@@ -58,6 +58,7 @@ axum = "0.8"
 slint-build = "=1.18.1"
 
 [profile.release]
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true

@@ -939,6 +939,7 @@ pub fn find_most_recent_mcp_case(
 }
 
 struct InFlightEntry {
+    target_dir: Option<PathBuf>,
     timestamp_hms: String,
     actor: String,
     rpc_method: String,
@@ -1159,17 +1160,17 @@ impl McpCaseRecorder {
                     0
                 };
 
-                if let Some(cid) = case_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                    let ws = g.workspace_root.clone();
-                    if let Ok(dir) = resolve_case_dir(&ws, cid) {
-                        let norm = normalize_existing_path(&dir);
-                        g.ensure_hydrated_once(&norm);
-                    }
+                let target_dir = case_id.as_deref()
+                    .and_then(|id| resolve_case_dir(&g.workspace_root, id).ok())
+                    .map(|dir| normalize_existing_path(&dir));
+                if let Some(dir) = &target_dir {
+                    g.ensure_hydrated_once(dir);
                 }
 
                 g.in_flight.insert(
                     *call_id,
                     InFlightEntry {
+                        target_dir,
                         timestamp_hms: timestamp_hms.clone(),
                         actor: actor.clone(),
                         rpc_method: rpc_method.clone(),
@@ -1254,14 +1255,7 @@ impl McpCaseRecorder {
                     detail: detail_arc,
                 };
 
-                let explicit_dir = rec
-                    .case_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .and_then(|cid| resolve_case_dir(&g.workspace_root, cid).ok())
-                    .map(|p| normalize_existing_path(&p));
-
-                if let Some(target_dir) = explicit_dir {
+                if let Some(target_dir) = start.target_dir {
                     g.ensure_hydrated_once(&target_dir);
                     let mut batch = std::mem::take(&mut g.pending_unscoped);
                     batch.push(rec);
